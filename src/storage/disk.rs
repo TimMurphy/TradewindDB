@@ -117,7 +117,13 @@ impl Disk for RealDisk {
     }
 
     fn sync(&mut self, file: FileId) -> io::Result<()> {
-        self.file(file)?.sync_all()
+        let file_handle = self.file(file)?;
+        match file {
+            FileId::Main => file_handle.sync_all(),
+            // Leaves out what isn't needed to read the data back, such as
+            // when the file was changed. This runs for every commit.
+            FileId::Log => file_handle.sync_data(),
+        }
     }
 
     #[cfg(unix)]

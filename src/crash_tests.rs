@@ -366,9 +366,11 @@ fn disk_with_log() -> (SimDisk, Vec<Contents>) {
 fn damage_to_the_log_is_noticed() {
     let (disk, states) = disk_with_log();
     let log = disk.content(FileId::Log);
-    // Each commit changes one page.
-    let frame = (log.len() - 36) / 3;
-    assert_eq!(frame, 28 + PAGE_SIZE);
+    // Each commit changes one page. Zeros follow the last.
+    let frame = 28 + PAGE_SIZE;
+    let end = 36 + 3 * frame;
+    assert!(log[end - PAGE_SIZE..end].iter().any(|&byte| byte != 0));
+    assert!(log.len() > end && log[end..].iter().all(|&byte| byte == 0));
     for at in (0..log.len()).step_by(7).chain(0..100) {
         let disk = SimDisk::with_content(disk.content(FileId::Main), log.clone());
         disk.damage(FileId::Log, at, log[at] ^ 0x40);
@@ -378,7 +380,8 @@ fn damage_to_the_log_is_noticed() {
         } else {
             // This looks the same as a commit that was never finished.
             let found = contents(&mut result.unwrap());
-            assert_eq!(found, states[2], "byte {at}");
+            let expected = if at < end { &states[2] } else { &states[3] };
+            assert_eq!(found, *expected, "byte {at}");
         }
     }
 }

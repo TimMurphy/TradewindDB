@@ -468,17 +468,18 @@ mod tests {
             (0, true),
             (1, false),
             (2, false),
-            (3, true),
             (4, true),
-            (5, false),
+            (5, true),
+            (6, false),
         ] {
             let disk = SimDisk::new();
             let mut pager = open(&disk);
             let no = pager.allocate().unwrap();
             pager.set_catalog_root(no);
             pager.commit().unwrap();
-            // Create the log, sync the main file, sync the directory, write
-            // the log's header, write a frame, sync the log.
+            // Create the log, sync the main file, sync the directory, make the
+            // log longer (which may fail), write its header, write a frame,
+            // sync the log.
             pager.page_mut(no).unwrap()[0] = 1;
             disk.set_fault(disk.operations() + operation, Fault::Error);
             assert!(matches!(pager.commit(), Err(Error::Io(_))));

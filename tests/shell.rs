@@ -173,3 +173,79 @@ fn running_out_of_space_keeps_the_existing_data() {
     let (output, errors, _) = shell(&file.0, "SELECT * FROM t;");
     assert!(output.ends_with("(100 rows)\n"), "{output}{errors}");
 }
+
+#[test]
+fn transactions_in_a_script() {
+    let file = TempFile::new("transaction");
+    let script = format!("{CREATE}BEGIN; INSERT INTO t VALUES (1, 'a'); COMMIT;");
+    let (output, errors, success) = shell(&file.0, &script);
+    assert_eq!(
+        output,
+        "Table created.\nTransaction started.\nInserted 1 row.\nTransaction committed.\n"
+    );
+    assert_eq!((errors.as_str(), success), ("", true));
+
+    // Neither of these gets to its COMMIT.
+    for (script, message) in [
+        ("BEGIN; INSERT INTO t VALUES (2, 'b');", "was rolled back"),
+        (
+            "BEGIN; INSERT INTO t VALUES (3, 'c'); SELEC; COMMIT;",
+            "syntax error",
+        ),
+    ] {
+        let (_, errors, success) = shell(&file.0, script);
+        assert!(errors.contains(message), "{errors}");
+        assert!(!success);
+        let (output, ..) = shell(&file.0, "SELECT * FROM t;");
+        assert!(output.ends_with("(1 row)\n"), "{output}");
+    }
+}
+
+/// Kills the shell while it is busy, and checks that every insert it had
+/// confirmed is there.
+#[test]
+fn a_killed_shell_loses_nothing() {
+    let file = TempFile::new("killed");
+    assert!(shell(&file.0, CREATE).2);
+    let mut confirmed = 0;
+    for replies in [1, 10, 100] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_tradewind"))
+            .arg(&file.0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        // Small enough for the pipe, and more than it gets to run.
+        let script = "INSERT INTO t VALUES (1, 'text');\n".repeat(1500);
+        let writer = std::thread::spawn(move || {
+            // This fails when the shell is killed first.
+            let _ = stdin.write_all(script.as_bytes());
+            stdin
+        });
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        for _ in 0..replies {
+            line.clear();
+            stdout.read_line(&mut line).unwrap();
+            assert_eq!(line, "Inserted 1 row.\n");
+        }
+        child.kill().unwrap();
+        child.wait().unwrap();
+        drop(writer.join().unwrap());
+        let mut rest = String::new();
+        stdout.read_to_string(&mut rest).unwrap();
+        confirmed += replies + rest.lines().count();
+
+        let (output, errors, success) = shell(&file.0, "SELECT id FROM t;");
+        assert!(success, "{errors}");
+        // Subtract the heading, the rule and the count.
+        let found = output.lines().count() - 3;
+        // One more may have been committed but not confirmed yet.
+        assert!(
+            found == confirmed || found == confirmed + 1,
+            "found {found} rows, but {confirmed} were confirmed"
+        );
+        confirmed = found;
+    }
+}

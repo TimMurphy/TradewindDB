@@ -147,7 +147,14 @@ fn run(
                     "the last statement was not run, because it doesn't end with a semicolon"
                 );
             }
-            return Ok(complete || interactive);
+            let ended = !db.in_transaction();
+            if !ended {
+                let _ = writeln!(
+                    errors,
+                    "the transaction was rolled back, because it wasn't ended with COMMIT"
+                );
+            }
+            return Ok((complete && ended) || interactive);
         }
         let Ok(text) = std::str::from_utf8(&line) else {
             let _ = writeln!(errors, "a line was ignored, because it isn't valid UTF-8");
@@ -327,6 +334,14 @@ mod tests {
         let (_, errors, rows) = session("unfinished", b"INSERT INTO t VALUES (7)\n");
         assert!(errors.contains("was not run"), "{errors}");
         assert!(rows.ends_with("rows: [] }"), "{rows}");
+    }
+
+    #[test]
+    fn ending_a_session_rolls_back_an_open_transaction() {
+        let input = b"BEGIN;\nINSERT INTO t VALUES (7);\n";
+        let (output, errors, _) = session("transaction", input);
+        assert!(output.contains("Transaction started."), "{output}");
+        assert!(errors.contains("was rolled back"), "{errors}");
     }
 
     #[test]

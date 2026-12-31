@@ -10,8 +10,8 @@ TradewindDB is a database engine that supports SQL. It is written from scratch i
 
 - TradewindDB is an embeddable Rust library, `tradewinddb`. A program opens a database file and runs SQL against it.
 - A small shell, `tradewind <file>`, runs SQL typed at a terminal or piped to it.
-  - Statements end with a semicolon. Text left over at the end of the input is reported and not run.
-  - Piped input stops at the first error, with a non-zero exit status. At a terminal the shell carries on. Unfinished statements and invalid UTF-8 count as errors.
+  - Statements end with a semicolon. Text left over at the end of the input is reported and not run. A transaction left open there is reported and rolled back.
+  - Piped input stops at the first error, with a non-zero exit status. At a terminal the shell carries on. Unfinished statements, unfinished transactions and invalid UTF-8 count as errors.
   - Each result is written out as soon as its statement finishes. If the reader of the output goes away, the remaining statements still run.
   - Control characters in values, and characters that change the direction of text, are shown escaped.
   - An argument that starts with a dash is an option, unless it follows `--`. `--help` is the only option.
@@ -90,6 +90,7 @@ Changes survive a crash, through a write-ahead log, and can be grouped into tran
 - The log is a second file, named after the database with `-wal` added. It is beside the real file when the database is opened through a symbolic link. It is created by the first commit that changes something, so the directory has to be writable.
 - The log starts with a header: magic bytes, format version, page size, the database's id, a random generation number and a checksum.
 - Frames follow, one for each page that a commit writes: the page number, whether it is the commit's last frame, the commit's number, the log's generation, a checksum and the page.
+- The file grows ahead of its use, filled with zeros, because syncing is about twice as fast when a file's length hasn't changed.
 - A commit appends its changed pages, then syncs the log once. The first commit after opening also syncs the main file and the directory, in case the last program was killed before it did.
 - If a commit can't be written, because the disk is full for example, the log is cut back to where it was and synced. The commit's changes are undone and the database stays usable. If that fails, or any sync does, the database has to be reopened.
 - A checkpoint copies the newest version of each page in the log to the main file, syncs it, and then empties the log. It happens when the log passes 4 MiB, when a database is opened, and when it is closed, which also removes the log. If a checkpoint fails, the log is kept and the next commit tries again.
@@ -108,9 +109,19 @@ Changes survive a crash, through a write-ahead log, and can be grouped into tran
 - A new database is written straight to the main file, with the header last.
 - One `Database` at a time can have a file open. This is enforced with an exclusive file lock.
 
+## Planned: concurrency
+
+Decided, but not designed or started:
+
+- Many readers and writers can use a database at once, from threads of one program and from separate programs.
+- Writers work truly in parallel. They only conflict when they change the same row.
+
+This needs versions of rows, so the file format will change again. The write-ahead log stays underneath, to make each group of page writes atomic.
+
 ## Open questions
 
-- How many readers and writers can work at once, and how are their transactions isolated?
+- How do separate programs coordinate? The usual way is shared memory, which the standard library doesn't offer without `unsafe`, and `unsafe` is ruled out.
+- Which isolation level do concurrent transactions get, and what happens when two of them conflict or deadlock?
 - How are rows larger than the 1,000-byte limit stored?
 
 ## Change log
@@ -124,3 +135,4 @@ Changes survive a crash, through a write-ahead log, and can be grouped into tran
 | 2027-01-01 | Every page has a checksum. Format version 2, which replaces version 1. |
 | 2027-01-01 | Added the write-ahead log and recovery, which close the gap in which a crash could corrupt a database. |
 | 2027-01-01 | Added transactions. An error aborts the whole transaction. |
+| 2027-01-01 | Decided the direction for concurrency: many readers and writers, in separate programs too, that conflict only on the same row. |

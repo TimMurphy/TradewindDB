@@ -13,6 +13,10 @@
 //! frame of a commit and otherwise 0, then the commit's number and the log's
 //! generation as `u64`s, then a `u32` checksum of the frame.
 //!
+//! After the last frame there can be zeros, which are no valid frame. The log
+//! grows ahead of its use, because a sync is much faster if the file's length
+//! hasn't changed.
+//!
 //! Each new log has a random generation. It tells the log's own frames from
 //! what an earlier log might have left in the same place on the disk.
 
@@ -32,6 +36,10 @@ const FRAME: usize = FRAME_HEADER + PAGE_SIZE;
 /// Where a frame's checksum is. It covers the header before it and the page.
 const FRAME_CHECKSUM: usize = 24;
 
+/// The least and the most to make the log longer by at a time.
+const MIN_GROWTH: u64 = 8 * FRAME as u64;
+const MAX_GROWTH: u64 = 1024 * 1024;
+
 pub struct Wal {
     /// The database's id.
     id: u64,
@@ -40,6 +48,8 @@ pub struct Wal {
     last_commit: u64,
     /// The length of the part that holds commits. 0 if there is no header.
     length: u64,
+    /// The length of the file, including the zeros at the end.
+    file_length: u64,
     /// Where in the log the newest version of each page starts.
     pages: HashMap<PageNo, u64>,
     /// Whether the main file and the directory have been synced since the
@@ -69,6 +79,7 @@ impl Wal {
             generation: 0,
             last_commit: 0,
             length: 0,
+            file_length: 0,
             pages: HashMap::new(),
             settled: false,
         }
@@ -104,6 +115,7 @@ impl Wal {
             disk.truncate(FileId::Log, wal.length)?;
             disk.sync(FileId::Log)?;
         }
+        wal.file_length = wal.length;
         Ok(wal)
     }
 
@@ -198,6 +210,10 @@ impl Wal {
             length => (length, self.generation),
         };
         let commit = self.last_commit + 1;
+        let end = start + (pages.len() * FRAME) as u64;
+        if end > self.file_length {
+            self.grow(disk, end);
+        }
 
         let mut write = || {
             if self.length == 0 {
@@ -222,18 +238,32 @@ impl Wal {
                 .truncate(FileId::Log, self.length)
                 .and_then(|()| disk.sync(FileId::Log));
             let log_intact = trimmed.is_ok();
+            self.file_length = self.length;
             return Err(AppendError { error, log_intact });
         }
         disk.sync(FileId::Log).map_err(sync_failed)?;
 
         self.generation = generation;
         self.last_commit = commit;
-        self.length = start + (pages.len() * FRAME) as u64;
+        self.length = end;
+        // It is longer than `grow` left it if that failed. The next call must
+        // not write its zeros over this commit.
+        self.file_length = self.file_length.max(end);
         for (i, (no, _)) in pages.iter().enumerate() {
             let offset = start + (i * FRAME + FRAME_HEADER) as u64;
             self.pages.insert(*no, offset);
         }
         Ok(())
+    }
+
+    /// Makes the file longer than `end`, by more the longer it already is.
+    fn grow(&mut self, disk: &mut dyn Disk, end: u64) {
+        let target = end + end.clamp(MIN_GROWTH, MAX_GROWTH);
+        let zeros = vec![0; (target - self.file_length) as usize];
+        // If there is no space for this, there may still be for the commit.
+        if disk.write(FileId::Log, self.file_length, &zeros).is_ok() {
+            self.file_length = target;
+        }
     }
 
     /// Empties the log, once all its pages are safely in the main file. If
@@ -242,6 +272,7 @@ impl Wal {
         disk.truncate(FileId::Log, 0)?;
         self.last_commit = 0;
         self.length = 0;
+        self.file_length = 0;
         self.pages.clear();
         // Without this, a crash during the next commit could leave some of
         // its frames among the old ones, which would look like damage.
