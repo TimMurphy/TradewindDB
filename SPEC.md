@@ -1,6 +1,6 @@
 # TradewindDB specification
 
-This is the record of what TradewindDB should do. It describes intent; work is delivered in milestones, and the current one is described under "Milestone 1".
+This is the record of what TradewindDB should do. It describes intent; work is delivered in milestones, and the current one is described under "Milestone 2".
 
 ## Overview
 
@@ -31,7 +31,7 @@ The engine is made up of four parts, each built from scratch.
 
 - **Storage:** keeps data on disk.
 - **Indexes:** find rows without reading a whole table. Not in milestone 1.
-- **Transactions:** group changes so that they all take effect or none do. Milestone 1 has single-statement atomicity only.
+- **Transactions:** group changes so that they all take effect or none do. Added in milestone 2.
 - **SQL parser:** turns SQL text into a form the engine can run.
 
 ## Milestone 1
@@ -57,7 +57,20 @@ A thin slice through every layer: create a table, insert rows, query them, and f
 
 ### Deferred
 
-`UPDATE`, `DELETE`, `DROP`, primary keys, secondary indexes, `ORDER BY`, `LIMIT`, joins, aggregates, arithmetic, `BEGIN`/`COMMIT` and concurrent access.
+`UPDATE`, `DELETE`, `DROP`, primary keys, secondary indexes, `ORDER BY`, `LIMIT`, joins, aggregates, arithmetic and concurrent access.
+
+## Milestone 2
+
+Changes survive a crash, through a write-ahead log, and can be grouped into transactions.
+
+### Transactions
+
+- `BEGIN`, `COMMIT` and `ROLLBACK`, each optionally followed by `TRANSACTION`. Outside a transaction, each statement is committed by itself.
+- A transaction sees its own changes. `CREATE TABLE` is part of a transaction like any other change.
+- Any error during a transaction aborts it, syntax errors and a second `BEGIN` included. Its changes are undone at once, and every statement but `ROLLBACK` is refused until then, `COMMIT` included.
+- `COMMIT` and `ROLLBACK` are errors when there is no transaction.
+- A transaction that is open when the database is closed is rolled back.
+- The pages that a transaction changes are held in memory until it ends.
 
 ## Storage format
 
@@ -110,3 +123,4 @@ A thin slice through every layer: create a table, insert rows, query them, and f
 | 2027-01-01 | Added platforms: tested on Linux, macOS and Windows for every pull request. |
 | 2027-01-01 | Every page has a checksum. Format version 2, which replaces version 1. |
 | 2027-01-01 | Added the write-ahead log and recovery, which close the gap in which a crash could corrupt a database. |
+| 2027-01-01 | Added transactions. An error aborts the whole transaction. |

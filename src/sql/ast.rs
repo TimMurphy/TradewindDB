@@ -1,5 +1,15 @@
 use crate::value::{DataType, Value};
 
+/// Anything that can be executed.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Command {
+    Begin,
+    Commit,
+    Rollback,
+    Statement(Statement),
+}
+
+/// A command that reads or changes tables.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Statement {
     CreateTable {

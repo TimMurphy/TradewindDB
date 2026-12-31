@@ -300,3 +300,125 @@ fn damaged_files_never_panic() {
     }
     assert!(refused > 30, "only {refused} damaged files were noticed");
 }
+
+fn ids(db: &mut Database) -> Vec<i64> {
+    let rows = rows(db, "SELECT id FROM t");
+    rows.iter()
+        .map(|row| match row[..] {
+            [Value::Integer(id)] => id,
+            _ => panic!("{row:?}"),
+        })
+        .collect()
+}
+
+#[test]
+fn a_transaction_is_committed_as_a_whole() {
+    let file = TempFile::new("commit");
+    let mut db = sample(&file);
+    assert!(!db.in_transaction());
+    assert_eq!(db.execute("BEGIN").unwrap(), QueryResult::Begun);
+    assert!(db.in_transaction());
+    db.execute("INSERT INTO t (id) VALUES (5)").unwrap();
+    db.execute("CREATE TABLE u (a INTEGER)").unwrap();
+    db.execute("INSERT INTO u VALUES (1)").unwrap();
+    // The transaction sees its own changes.
+    assert_eq!(ids(&mut db), [1, 2, 3, -4, 5]);
+    assert_eq!(rows(&mut db, "SELECT * FROM u"), [[int(1)]]);
+    assert_eq!(db.execute("COMMIT;").unwrap(), QueryResult::Committed);
+    assert!(!db.in_transaction());
+    drop(db);
+    let mut db = file.open();
+    assert_eq!(ids(&mut db), [1, 2, 3, -4, 5]);
+    assert_eq!(rows(&mut db, "SELECT * FROM u"), [[int(1)]]);
+}
+
+#[test]
+fn rollback_undoes_everything() {
+    let file = TempFile::new("rollback");
+    let mut db = sample(&file);
+    let many = "(5, 'some text', TRUE), ".repeat(5000);
+    for end in ["ROLLBACK", "drop"] {
+        db.execute("BEGIN").unwrap();
+        db.execute("CREATE TABLE u (a INTEGER)").unwrap();
+        db.execute("INSERT INTO u VALUES (1)").unwrap();
+        // Enough to split pages, the root included.
+        db.execute(&format!("INSERT INTO t VALUES {many} (6, NULL, NULL)"))
+            .unwrap();
+        assert_eq!(ids(&mut db).len(), 5005);
+        if end == "ROLLBACK" {
+            assert_eq!(db.execute(end).unwrap(), QueryResult::RolledBack);
+        } else {
+            drop(db);
+            db = file.open();
+        }
+        assert!(!db.in_transaction());
+        assert_eq!(ids(&mut db), [1, 2, 3, -4], "{end}");
+        let missing = db.execute("SELECT * FROM u");
+        assert!(matches!(missing, Err(Error::Semantic(_))), "{end}");
+    }
+    // What was undone doesn't get in the way.
+    db.execute("CREATE TABLE u (b TEXT)").unwrap();
+    db.execute("INSERT INTO u VALUES ('x')").unwrap();
+    db.execute("INSERT INTO t (id) VALUES (7)").unwrap();
+    drop(db);
+    let mut db = file.open();
+    assert_eq!(rows(&mut db, "SELECT * FROM u"), [[text("x")]]);
+    assert_eq!(ids(&mut db), [1, 2, 3, -4, 7]);
+}
+
+#[test]
+fn any_error_aborts_a_transaction() {
+    let file = TempFile::new("abort");
+    let mut db = sample(&file);
+    for bad in [
+        "INSERT INTO t (id) VALUES (NULL)",
+        "INSERT INTO t (id) VALUES ('x')",
+        "SELECT * FROM missing",
+        "SELEC",
+        "BEGIN",
+    ] {
+        db.execute("BEGIN").unwrap();
+        db.execute("INSERT INTO t (id) VALUES (5)").unwrap();
+        db.execute("CREATE TABLE u (a INTEGER)").unwrap();
+        let error = db.execute(bad).unwrap_err();
+        assert!(!matches!(error, Error::Aborted), "{bad}: {error:?}");
+        assert!(db.in_transaction());
+        for refused in [
+            "SELECT * FROM t",
+            "INSERT INTO t (id) VALUES (6)",
+            "BEGIN",
+            "COMMIT",
+            "SELEC",
+        ] {
+            let error = db.execute(refused).unwrap_err();
+            assert!(matches!(error, Error::Aborted), "{bad}, {refused}");
+        }
+        assert_eq!(db.execute("ROLLBACK").unwrap(), QueryResult::RolledBack);
+        assert!(!db.in_transaction());
+        assert_eq!(ids(&mut db), [1, 2, 3, -4], "{bad}");
+        assert!(db.execute("SELECT * FROM u").is_err());
+    }
+}
+
+#[test]
+fn ending_a_transaction_needs_one() {
+    let file = TempFile::new("no-transaction");
+    let mut db = sample(&file);
+    for sql in ["COMMIT", "ROLLBACK"] {
+        assert!(matches!(db.execute(sql), Err(Error::Semantic(_))), "{sql}");
+        assert!(!db.in_transaction());
+    }
+    assert_eq!(ids(&mut db), [1, 2, 3, -4]);
+}
+
+#[test]
+fn closing_removes_the_log() {
+    let file = TempFile::new("log");
+    let db = sample(&file);
+    let mut log = file.0.clone().into_os_string();
+    log.push("-wal");
+    assert!(Path::new(&log).exists());
+    db.close().unwrap();
+    assert!(!Path::new(&log).exists());
+    assert_eq!(ids(&mut file.open()), [1, 2, 3, -4]);
+}

@@ -36,18 +36,33 @@ fn workload() -> Vec<Step> {
             "CREATE TABLE {table} (id INTEGER NOT NULL, name TEXT)"
         )])
     };
+    let transaction = |steps: Vec<Step>| {
+        let mut statements = vec!["BEGIN".to_string()];
+        for step in steps {
+            match step {
+                Step::Commit(inner) => statements.extend(inner),
+                Step::Reopen => unreachable!(),
+            }
+        }
+        statements.push("COMMIT".into());
+        Step::Commit(statements)
+    };
     vec![
         create("a"),
         insert("a", 0..1, 10),
         insert("a", 1..3, 900),
         insert("a", 3..15, 900),
-        create("b"),
-        insert("b", 0..1, 10),
+        transaction(vec![
+            insert("a", 40..42, 500),
+            create("b"),
+            insert("b", 0..1, 10),
+            insert("a", 42..50, 500),
+        ]),
         Step::Reopen,
         insert("b", 1..12, 800),
         insert("a", 15..16, 10),
         insert("a", 16..40, 700),
-        insert("b", 12..13, 10),
+        transaction(vec![insert("b", 12..13, 10), insert("a", 50..51, 10)]),
     ]
 }
 
@@ -59,7 +74,12 @@ fn open(disk: &SimDisk) -> Result<Database> {
 
 fn commit(db: &mut Database, statements: &[String]) -> Result<()> {
     for sql in statements {
-        db.execute(sql)?;
+        if let Err(e) = db.execute(sql) {
+            if db.in_transaction() {
+                let _ = db.execute("ROLLBACK");
+            }
+            return Err(e);
+        }
     }
     Ok(())
 }
@@ -382,7 +402,7 @@ fn a_log_from_another_database_is_refused() {
 #[test]
 fn damage_with_valid_checksums_never_panics() {
     let disk = SimDisk::new();
-    assert_eq!(run(&disk, &workload()), 10);
+    assert_eq!(run(&disk, &workload()), 9);
     let good = disk.content(FileId::Main);
     let pages = good.len() / PAGE_SIZE;
     let mut random = Random::new(5);

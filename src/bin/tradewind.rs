@@ -226,6 +226,9 @@ fn is_blank(sql: &str) -> bool {
 
 fn print(output: &mut impl Write, result: &QueryResult) -> io::Result<()> {
     match result {
+        QueryResult::Begun => writeln!(output, "Transaction started."),
+        QueryResult::Committed => writeln!(output, "Transaction committed."),
+        QueryResult::RolledBack => writeln!(output, "Transaction rolled back."),
         QueryResult::Created => writeln!(output, "Table created."),
         QueryResult::Inserted(count) => writeln!(output, "Inserted {}.", plural(*count)),
         QueryResult::Rows { columns, rows } => print_rows(output, columns, rows),

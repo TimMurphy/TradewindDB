@@ -1,4 +1,4 @@
-use super::ast::{Column, CompareOp, Expr, Statement};
+use super::ast::{Column, Command, CompareOp, Expr, Statement};
 use super::lexer::{Token, syntax_error, tokenize};
 use crate::error::Result;
 use crate::value::{DataType, Value};
@@ -13,20 +13,20 @@ const RESERVED: &[&str] = &[
     "table", "true", "values", "where",
 ];
 
-/// Parses exactly one statement, which may end with a semicolon.
-pub fn parse(sql: &str) -> Result<Statement> {
+/// Parses exactly one command, which may end with a semicolon.
+pub fn parse(sql: &str) -> Result<Command> {
     let mut parser = Parser {
         sql,
         tokens: tokenize(sql)?,
         pos: 0,
         depth: 0,
     };
-    let statement = parser.statement()?;
+    let command = parser.command()?;
     parser.accept(&Token::Semicolon);
     if *parser.peek() != Token::End {
         return Err(parser.expected("the end of the statement"));
     }
-    Ok(statement)
+    Ok(command)
 }
 
 struct Parser<'a> {
@@ -119,6 +119,20 @@ impl Parser<'_> {
         Ok(items)
     }
 
+    fn command(&mut self) -> Result<Command> {
+        for (word, command) in [
+            ("begin", Command::Begin),
+            ("commit", Command::Commit),
+            ("rollback", Command::Rollback),
+        ] {
+            if self.accept_word(word) {
+                self.accept_word("transaction");
+                return Ok(command);
+            }
+        }
+        self.statement().map(Command::Statement)
+    }
+
     fn statement(&mut self) -> Result<Statement> {
         if self.accept_word("create") {
             self.create_table()
@@ -127,7 +141,7 @@ impl Parser<'_> {
         } else if self.accept_word("select") {
             self.select()
         } else {
-            Err(self.expected("CREATE, INSERT or SELECT"))
+            Err(self.expected("a statement such as CREATE, INSERT, SELECT or BEGIN"))
         }
     }
 
@@ -316,6 +330,13 @@ mod tests {
     use super::*;
     use crate::Error;
 
+    fn parse(sql: &str) -> Result<Statement> {
+        match super::parse(sql)? {
+            Command::Statement(statement) => Ok(statement),
+            other => panic!("{other:?}"),
+        }
+    }
+
     fn int(i: i64) -> Expr {
         Expr::Literal(Value::Integer(i))
     }
@@ -400,6 +421,24 @@ mod tests {
     }
 
     #[test]
+    fn transactions() {
+        let cases = [
+            ("BEGIN", Command::Begin),
+            ("begin transaction;", Command::Begin),
+            ("COMMIT;", Command::Commit),
+            ("Commit Transaction", Command::Commit),
+            ("ROLLBACK", Command::Rollback),
+            ("ROLLBACK TRANSACTION", Command::Rollback),
+        ];
+        for (sql, command) in cases {
+            assert_eq!(super::parse(sql).unwrap(), command, "{sql}");
+        }
+        assert!(super::parse("BEGIN COMMIT").is_err());
+        // These words can still be names.
+        parse("CREATE TABLE begin (commit TEXT, transaction INTEGER)").unwrap();
+    }
+
+    #[test]
     fn precedence() {
         assert_eq!(
             filter("NOT a = 1 AND b OR c AND d IS NOT NULL"),
@@ -462,7 +501,9 @@ mod tests {
         assert_eq!(
             error(""),
             (
-                "expected CREATE, INSERT or SELECT, found the end of the statement".into(),
+                "expected a statement such as CREATE, INSERT, SELECT or BEGIN, \
+                 found the end of the statement"
+                    .into(),
                 1,
                 1
             )

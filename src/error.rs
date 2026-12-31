@@ -25,6 +25,9 @@ pub enum Error {
     Type(String),
     /// A row breaks a rule of its table, such as `NOT NULL`.
     Constraint(String),
+    /// An earlier error aborted the transaction, and undid its changes.
+    /// Nothing but `ROLLBACK` is accepted until then.
+    Aborted,
     /// The request exceeds a limit of the engine.
     Limit(String),
 }
@@ -49,6 +52,10 @@ impl fmt::Display for Error {
             Error::Semantic(m) => write!(f, "{m}"),
             Error::Type(m) => write!(f, "type error: {m}"),
             Error::Constraint(m) => write!(f, "constraint violated: {m}"),
+            Error::Aborted => write!(
+                f,
+                "an earlier error aborted the transaction; use ROLLBACK to end it"
+            ),
             Error::Limit(m) => write!(f, "limit exceeded: {m}"),
         }
     }

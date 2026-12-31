@@ -44,6 +44,7 @@ pub use exec::QueryResult;
 pub use value::{DataType, Value};
 
 use catalog::Catalog;
+use sql::ast::Command;
 use storage::disk::{Disk, RealDisk};
 use storage::pager::Pager;
 
@@ -54,6 +55,16 @@ use storage::pager::Pager;
 pub struct Database {
     pager: Pager,
     catalog: Catalog,
+    transaction: Transaction,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Transaction {
+    /// Each statement is committed by itself.
+    None,
+    Open,
+    /// An error has undone the transaction, but it hasn't been ended yet.
+    Aborted,
 }
 
 impl Database {
@@ -66,7 +77,11 @@ impl Database {
     fn open_on(disk: Box<dyn Disk>) -> Result<Database> {
         let mut pager = Pager::open(disk)?;
         let catalog = Catalog::load(&mut pager)?;
-        Ok(Database { pager, catalog })
+        Ok(Database {
+            pager,
+            catalog,
+            transaction: Transaction::None,
+        })
     }
 
     /// Runs one SQL statement, which may end with a semicolon.
@@ -75,15 +90,69 @@ impl Database {
     /// or a power failure. If the statement fails, it changes nothing. After
     /// some disk errors, every later call fails until the database is
     /// reopened, which recovers all that was committed.
+    ///
+    /// `BEGIN` starts a transaction, whose changes only become durable, all
+    /// together, when `COMMIT` returns `Ok`. `ROLLBACK` undoes them instead.
+    /// Any error during a transaction aborts it, which also undoes them. From
+    /// then on every statement but `ROLLBACK` fails with [`Error::Aborted`].
+    /// A transaction's changes are held in memory until it ends.
     pub fn execute(&mut self, sql: &str) -> Result<QueryResult> {
         self.pager.check_usable()?;
-        let statement = sql::parse(sql)?;
-        let result = exec::execute(&mut self.pager, &mut self.catalog, statement)
-            .and_then(|result| self.commit().map(|()| result));
+        if self.transaction == Transaction::Aborted {
+            let Ok(Command::Rollback) = sql::parse(sql) else {
+                return Err(Error::Aborted);
+            };
+            self.transaction = Transaction::None;
+            return Ok(QueryResult::RolledBack);
+        }
+
+        let result = self.run(sql);
         if result.is_err() {
             self.rollback();
+            if self.transaction == Transaction::Open {
+                self.transaction = Transaction::Aborted;
+            }
         }
         result
+    }
+
+    /// Whether a transaction has been started and not ended. One that was
+    /// aborted by an error counts until `ROLLBACK`.
+    pub fn in_transaction(&self) -> bool {
+        self.transaction != Transaction::None
+    }
+
+    /// Runs a statement. If it fails, the caller rolls back.
+    fn run(&mut self, sql: &str) -> Result<QueryResult> {
+        let open = self.transaction == Transaction::Open;
+        let command = sql::parse(sql)?;
+        match command {
+            Command::Begin if open => Err(Error::Semantic("a transaction is already open".into())),
+            Command::Begin => {
+                self.transaction = Transaction::Open;
+                Ok(QueryResult::Begun)
+            }
+            Command::Commit | Command::Rollback if !open => {
+                Err(Error::Semantic("no transaction is open".into()))
+            }
+            Command::Commit => {
+                self.commit()?;
+                self.transaction = Transaction::None;
+                Ok(QueryResult::Committed)
+            }
+            Command::Rollback => {
+                self.rollback();
+                self.transaction = Transaction::None;
+                Ok(QueryResult::RolledBack)
+            }
+            Command::Statement(statement) => {
+                let result = exec::execute(&mut self.pager, &mut self.catalog, statement)?;
+                if !open {
+                    self.commit()?;
+                }
+                Ok(result)
+            }
+        }
     }
 
     fn commit(&mut self) -> Result<()> {
@@ -97,7 +166,8 @@ impl Database {
         self.catalog.rollback();
     }
 
-    /// Closes the database, and reports any problem in doing so.
+    /// Closes the database, and reports any problem in doing so. A transaction
+    /// that is still open is rolled back.
     ///
     /// Dropping a `Database` closes it too, but ignores problems. No committed
     /// data is lost either way: what could not be finished is done the next

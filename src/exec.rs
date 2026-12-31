@@ -12,6 +12,12 @@ use crate::value::{DataType, Value};
 /// What a statement produced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QueryResult {
+    /// A transaction was started.
+    Begun,
+    /// A transaction was committed.
+    Committed,
+    /// A transaction was rolled back.
+    RolledBack,
     /// A table was created.
     Created,
     /// This many rows were inserted.
