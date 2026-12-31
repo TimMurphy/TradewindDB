@@ -114,19 +114,22 @@ Changes survive a crash, through a write-ahead log, and can be grouped into tran
 - On Unix, a database file with more than one hard link is refused, because each name would have a log of its own.
 - One `Database` at a time can have a file open. This is enforced with an exclusive file lock.
 
-## Planned: concurrency
+## Planned
 
-Decided, but not designed or started:
+Decided, but not finished:
 
-- Many readers and writers can use a database at once, from threads of one program and from separate programs.
-- Writers work truly in parallel. They only conflict when they change the same row.
-
-This needs versions of rows, so the file format will change again. The write-ahead log stays underneath, to make each group of page writes atomic.
+- **Milestone 3** adds `UPDATE` and `DELETE`, which reuse the space that they free.
+- **Milestone 4** adds concurrency:
+  - Many readers and writers can use a database at once, from threads of one program and from separate programs. They only conflict when they change the same row.
+  - A transaction sees a snapshot of the database from its `BEGIN`, plus its own changes.
+  - A transaction that changes a row that another open one has changed waits until that one ends. If it was committed, the waiting transaction fails and has to be run again.
+  - Writers prepare their changes in parallel, and take turns for a short step at commit. Waiting commits share a sync.
+  - Programs coordinate through files and the standard library's file locks, not through shared memory, so there is still no `unsafe`.
+  - Rows get no versions in the file. The log holds whole versions of pages, so a snapshot is a position in the log.
 
 ## Open questions
 
-- How do separate programs coordinate? The usual way is shared memory, which the standard library doesn't offer without `unsafe`, and `unsafe` is ruled out.
-- Which isolation level do concurrent transactions get, and what happens when two of them conflict or deadlock?
+- Should waiting for a row that another transaction has changed have a time limit?
 - How are rows larger than the 1,000-byte limit stored?
 
 ## Change log
@@ -142,3 +145,4 @@ This needs versions of rows, so the file format will change again. The write-ahe
 | 2027-01-01 | Added transactions. An error aborts the whole transaction. |
 | 2027-01-01 | Decided the direction for concurrency: many readers and writers, in separate programs too, that conflict only on the same row. |
 | 2027-01-01 | Database names end in `.tradewind` by convention, and the write-ahead log's name is the database's with `-log` added. A file with that name that isn't a log is left alone. |
+| 2027-01-01 | Planned milestones 3 and 4. Concurrent transactions get snapshots, wait for each other's rows, and coordinate through files and file locks. |
