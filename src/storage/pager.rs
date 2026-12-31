@@ -4,30 +4,42 @@
 //! [`Pager::rollback`] can undo everything since the last commit.
 
 use std::collections::{BTreeMap, HashMap};
+use std::hash::{BuildHasher, Hasher, RandomState};
 use std::ops::RangeBounds;
 
+use super::checksum::crc32c;
 use super::disk::{Disk, FileId};
 use crate::error::{Error, Result};
 
 pub const PAGE_SIZE: usize = 4096;
+/// Where the part of a page that its user can fill ends. A checksum follows.
+pub const PAGE_END: usize = PAGE_SIZE - 4;
 pub type Page = [u8; PAGE_SIZE];
 pub type PageNo = u32;
 
 const MAGIC: &[u8; 8] = b"TRADEWND";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 /// How many unchanged pages to keep in memory (4 MiB).
 const CACHE_PAGES: usize = 1024;
 
-/// The part of page 0 that changes.
+/// Where page 0 has its checksum: next to the header rather than at the end.
+/// The rest of the page is zeros, so all that matters is in one disk sector,
+/// and a crash while writing it leaves either the old header or the new one.
+const HEADER_CHECKSUM: usize = 32;
+
+/// The part of page 0 that differs between databases.
 ///
 /// Page 0 holds, in order: the magic bytes, then as `u32`s the format
-/// version, the page size, the page count and the catalog's root page.
-#[derive(Clone, Copy)]
+/// version, the page size, the page count and the catalog's root page, then
+/// the database's id as a `u64`, and a checksum.
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Header {
     page_count: u32,
     /// 0 in a new database, until the catalog has been created.
     catalog_root: PageNo,
+    /// Tells databases apart. It is random.
+    id: u64,
 }
 
 impl Header {
@@ -43,17 +55,21 @@ impl Header {
         for (chunk, field) in page[8..].as_chunks_mut::<4>().0.iter_mut().zip(fields) {
             *chunk = field.to_le_bytes();
         }
+        page[24..32].copy_from_slice(&self.id.to_le_bytes());
+        seal(0, &mut page);
         page
     }
 
-    fn decode(page: &Page, file_length: u64) -> Result<Header> {
+    fn decode(page: &Page) -> Result<Header> {
         if page[..8] != *MAGIC {
             return Err(Error::corrupt("this is not a TradewindDB file"));
         }
-        let field = |i: usize| {
-            let at = 8 + i * 4;
-            u32::from_le_bytes([page[at], page[at + 1], page[at + 2], page[at + 3]])
-        };
+        let field = |i: usize| read_u32(page, 8 + i * 4);
+        if field(0) == 1 {
+            return Err(Error::corrupt(
+                "it was made by an early version of TradewindDB, and has to be recreated",
+            ));
+        }
         if field(0) != VERSION {
             return Err(Error::corrupt(format!(
                 "format version {} is not supported",
@@ -66,18 +82,50 @@ impl Header {
                 field(1)
             )));
         }
+        check_seal(0, page)?;
+        let mut id = [0; 8];
+        id.copy_from_slice(&page[24..32]);
         let header = Header {
             page_count: field(2),
             catalog_root: field(3),
+            id: u64::from_le_bytes(id),
         };
-        if file_length < offset(header.page_count) {
-            return Err(Error::corrupt("the file is shorter than it should be"));
-        }
         if header.catalog_root == 0 || header.catalog_root >= header.page_count {
             return Err(Error::corrupt("the catalog's page number is invalid"));
         }
         Ok(header)
     }
+}
+
+fn read_u32(page: &Page, at: usize) -> u32 {
+    u32::from_le_bytes([page[at], page[at + 1], page[at + 2], page[at + 3]])
+}
+
+/// Where a page's checksum is, and what it should be. It covers the page's
+/// number too, so that a page in the wrong place is noticed.
+fn checksum(no: PageNo, page: &Page) -> (usize, u32) {
+    let at = if no == 0 { HEADER_CHECKSUM } else { PAGE_END };
+    let sum = crc32c(&[&no.to_le_bytes(), &page[..at], &page[at + 4..]]);
+    (at, sum)
+}
+
+/// Puts a page's checksum in place.
+fn seal(no: PageNo, page: &mut Page) {
+    let (at, sum) = checksum(no, page);
+    page[at..at + 4].copy_from_slice(&sum.to_le_bytes());
+}
+
+fn check_seal(no: PageNo, page: &Page) -> Result<()> {
+    let (at, sum) = checksum(no, page);
+    if read_u32(page, at) != sum {
+        return Err(Error::corrupt(format!("page {no} is damaged")));
+    }
+    Ok(())
+}
+
+/// A random number, from the generator that seeds the standard hash maps.
+fn random() -> u64 {
+    RandomState::new().build_hasher().finish()
 }
 
 fn offset(page: PageNo) -> u64 {
@@ -103,17 +151,25 @@ impl Pager {
     /// Opens a database, or creates it if its file is empty.
     pub fn open(mut disk: Box<dyn Disk>) -> Result<Pager> {
         let length = disk.length(FileId::Main)?;
-        let header = if length == 0 {
+        let mut page = [0; PAGE_SIZE];
+        let start = length.min(PAGE_SIZE as u64) as usize;
+        disk.read(FileId::Main, 0, &mut page[..start])?;
+        // Creating a database writes the header last. Without one, the file
+        // is empty or its creation was interrupted. By then it has two pages
+        // at most, so anything longer is a damaged database instead.
+        let new = length <= offset(2) && page == [0; PAGE_SIZE];
+        let header = if new {
             Header {
                 page_count: 1,
                 catalog_root: 0,
+                id: random(),
             }
-        } else if length < PAGE_SIZE as u64 {
-            return Err(Error::corrupt("this is not a TradewindDB file"));
         } else {
-            let mut page = [0; PAGE_SIZE];
-            disk.read(FileId::Main, 0, &mut page)?;
-            Header::decode(&page, length)?
+            let header = Header::decode(&page)?;
+            if length < offset(header.page_count) {
+                return Err(Error::corrupt("the file is shorter than it should be"));
+            }
+            header
         };
         Ok(Pager {
             disk,
@@ -121,7 +177,7 @@ impl Pager {
             committed: header,
             clean: HashMap::new(),
             dirty: BTreeMap::new(),
-            new: length == 0,
+            new,
             failed: false,
         })
     }
@@ -187,6 +243,9 @@ impl Pager {
         if self.dirty.is_empty() {
             return Ok(());
         }
+        for (no, page) in &mut self.dirty {
+            seal(*no, page);
+        }
         if let Err(e) = self.write_changes() {
             self.failed = true;
             return Err(e.into());
@@ -215,6 +274,7 @@ impl Pager {
     fn read(&mut self, no: PageNo) -> Result<Box<Page>> {
         let mut page = Box::new([0; PAGE_SIZE]);
         self.disk.read(FileId::Main, offset(no), &mut page[..])?;
+        check_seal(no, &page)?;
         Ok(page)
     }
 
@@ -265,6 +325,7 @@ impl Pager {
 mod tests {
     use super::*;
     use crate::sim_disk::{Fault, SimDisk};
+    use crate::storage::btree;
 
     fn open(disk: &SimDisk) -> Pager {
         Pager::open(Box::new(disk.clone())).unwrap()
@@ -289,6 +350,24 @@ mod tests {
         let mut pager = open(&disk);
         assert_eq!(pager.catalog_root(), no);
         assert_eq!(pager.page(no).unwrap()[0], 1);
+    }
+
+    #[test]
+    fn any_changed_byte_is_noticed() {
+        let disk = SimDisk::new();
+        let mut pager = open(&disk);
+        let root = btree::create(&mut pager).unwrap();
+        pager.set_catalog_root(root);
+        btree::insert(&mut pager, root, 1, b"value").unwrap();
+        pager.commit().unwrap();
+        let content = disk.content(FileId::Main);
+        for (at, byte) in content.iter().enumerate() {
+            disk.damage(FileId::Main, at, byte ^ 0x10);
+            let result = Pager::open(Box::new(disk.clone()))
+                .and_then(|mut pager| pager.page(root).map(|_| ()));
+            assert!(matches!(result, Err(Error::Corrupt(_))), "byte {at}");
+            disk.damage(FileId::Main, at, *byte);
+        }
     }
 
     #[test]

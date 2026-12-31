@@ -62,13 +62,15 @@ A thin slice through every layer: create a table, insert rows, query them, and f
 ## Storage format
 
 - A database is one file of 4,096-byte pages. Integers are little-endian.
-- Page 0 is the header: magic bytes, format version, page size, page count and the root page of the catalog. A file with the wrong magic, version or page size is refused.
+- Page 0 is the header: magic bytes, format version, page size, page count, the root page of the catalog, a random database id and a checksum. A file with the wrong magic, version or page size is refused.
+- The format version is 2. Files of version 1 are refused with advice to recreate them.
+- Every page has a CRC-32C checksum of its number and contents, which is checked whenever the page is read from disk. It is in the last 4 bytes, except in page 0, where it follows the header so that both are in one disk sector.
 - Every table is a B+tree, and indexes will be too. Leaf pages hold keys and rows and link to the next leaf. Interior pages hold keys and child page numbers.
 - A table's rows are keyed by hidden, increasing 64-bit ids.
 - A tree's root page never moves.
 - The catalog, which holds the table definitions, is itself a B+tree.
 - An encoded row can be at most 1,000 bytes. A larger row is refused with an error.
-- A damaged file never causes a panic. Damage that is noticed produces an error, and a scan checks that the leaf links agree with the interior pages. There are no checksums, so some damage, such as a changed value inside a row, can go unnoticed.
+- A damaged file never causes a panic. Damage produces an error when the page it is in is read. A scan also checks that the leaf links agree with the interior pages.
 
 ## Durability and access
 
@@ -83,7 +85,6 @@ A thin slice through every layer: create a table, insert rows, query them, and f
 
 - How does the write-ahead log work, how does the engine recover after a crash, and what does it guarantee about committed data?
 - How many readers and writers can work at once, and how are their transactions isolated?
-- Should pages carry checksums, so that all damage is noticed?
 - How are rows larger than the 1,000-byte limit stored?
 
 ## Change log
@@ -94,3 +95,4 @@ A thin slice through every layer: create a table, insert rows, query them, and f
 | 2027-01-01 | Decided: library first with a shell, no third-party crates, B+tree page storage. Added milestone 1, storage format, and durability and access. |
 | 2027-01-01 | Specified how the shell handles unfinished statements, closed output, control characters and options. Running out of space no longer damages existing data. |
 | 2027-01-01 | Added platforms: tested on Linux, macOS and Windows for every pull request. |
+| 2027-01-01 | Every page has a checksum. Format version 2, which replaces version 1. |

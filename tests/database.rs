@@ -246,6 +246,16 @@ fn other_files_are_refused_and_left_alone() {
 }
 
 #[test]
+fn version_1_files_are_refused_with_advice() {
+    let file = TempFile::new("version-1");
+    let mut content = b"TRADEWND\x01\0\0\0\0\x10\0\0".to_vec();
+    content.resize(8192, 0);
+    std::fs::write(&file, &content).unwrap();
+    let error = Database::open(&file).err().unwrap().to_string();
+    assert!(error.contains("recreated"), "{error}");
+}
+
+#[test]
 fn damaged_files_never_panic() {
     let file = TempFile::new("damage");
     let mut db = sample(&file);
