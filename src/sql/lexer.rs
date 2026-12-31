@@ -1,0 +1,152 @@
+use std::fmt;
+
+use crate::error::{Error, Result};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Token {
+    /// A keyword or identifier, in lower case.
+    Word(String),
+    /// Unsigned, because the sign is a separate token. The parser checks the
+    /// range.
+    Integer(u64),
+    Text(String),
+    LeftParen,
+    RightParen,
+    Comma,
+    Semicolon,
+    Star,
+    Minus,
+    Eq,
+    NotEq,
+    Less,
+    LessEq,
+    Greater,
+    GreaterEq,
+    End,
+}
+
+impl fmt::Display for Token {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let symbol = match self {
+            Token::Word(w) => return write!(f, "'{w}'"),
+            Token::Integer(i) => return write!(f, "'{i}'"),
+            Token::Text(_) => "a string",
+            Token::LeftParen => "'('",
+            Token::RightParen => "')'",
+            Token::Comma => "','",
+            Token::Semicolon => "';'",
+            Token::Star => "'*'",
+            Token::Minus => "'-'",
+            Token::Eq => "'='",
+            Token::NotEq => "'<>'",
+            Token::Less => "'<'",
+            Token::LessEq => "'<='",
+            Token::Greater => "'>'",
+            Token::GreaterEq => "'>='",
+            Token::End => "the end of the statement",
+        };
+        f.write_str(symbol)
+    }
+}
+
+/// Makes a syntax error that points at a byte offset in `sql`.
+pub fn syntax_error(sql: &str, offset: usize, message: impl Into<String>) -> Error {
+    let before = &sql[..offset];
+    let line_start = before.rfind('\n').map_or(0, |i| i + 1);
+    Error::Syntax {
+        message: message.into(),
+        line: before.matches('\n').count() + 1,
+        column: before[line_start..].chars().count() + 1,
+    }
+}
+
+/// Splits `sql` into tokens, each with its byte offset. The last is `End`.
+pub fn tokenize(sql: &str) -> Result<Vec<(Token, usize)>> {
+    let bytes = sql.as_bytes();
+    let mut tokens = Vec::new();
+    let mut pos = 0;
+
+    while let Some(&byte) = bytes.get(pos) {
+        let start = pos;
+        let next = bytes.get(pos + 1).copied();
+        let (token, length) = match (byte, next) {
+            (b' ' | b'\t' | b'\r' | b'\n', _) => {
+                pos += 1;
+                continue;
+            }
+            (b'-', Some(b'-')) => {
+                pos = sql[pos..].find('\n').map_or(sql.len(), |i| pos + i);
+                continue;
+            }
+            (b'(', _) => (Token::LeftParen, 1),
+            (b')', _) => (Token::RightParen, 1),
+            (b',', _) => (Token::Comma, 1),
+            (b';', _) => (Token::Semicolon, 1),
+            (b'*', _) => (Token::Star, 1),
+            (b'-', _) => (Token::Minus, 1),
+            (b'=', _) => (Token::Eq, 1),
+            (b'!', Some(b'=')) | (b'<', Some(b'>')) => (Token::NotEq, 2),
+            (b'<', Some(b'=')) => (Token::LessEq, 2),
+            (b'<', _) => (Token::Less, 1),
+            (b'>', Some(b'=')) => (Token::GreaterEq, 2),
+            (b'>', _) => (Token::Greater, 1),
+            (b'\'', _) => string(sql, start)?,
+            _ if is_word_byte(byte) => {
+                let length = bytes[start..]
+                    .iter()
+                    .take_while(|b| is_word_byte(**b))
+                    .count();
+                let word = &sql[start..start + length];
+                (word_or_integer(sql, start, word)?, length)
+            }
+            _ => {
+                let c = sql[start..].chars().next().unwrap_or_default();
+                return Err(syntax_error(
+                    sql,
+                    start,
+                    format!("unexpected character {c:?}"),
+                ));
+            }
+        };
+        tokens.push((token, start));
+        pos += length;
+    }
+
+    tokens.push((Token::End, sql.len()));
+    Ok(tokens)
+}
+
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn word_or_integer(sql: &str, start: usize, word: &str) -> Result<Token> {
+    if !word.starts_with(|c: char| c.is_ascii_digit()) {
+        return Ok(Token::Word(word.to_ascii_lowercase()));
+    }
+    if !word.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(syntax_error(sql, start, format!("invalid number '{word}'")));
+    }
+    word.parse()
+        .map(Token::Integer)
+        .map_err(|_| syntax_error(sql, start, format!("integer {word} is out of range")))
+}
+
+/// Reads the string literal whose opening quote is at `start`. Returns the
+/// token and its length in the source. Two quotes in a row stand for one.
+fn string(sql: &str, start: usize) -> Result<(Token, usize)> {
+    let mut text = String::new();
+    let mut pos = start + 1;
+    loop {
+        let Some(length) = sql[pos..].find('\'') else {
+            return Err(syntax_error(sql, start, "string is not closed"));
+        };
+        text.push_str(&sql[pos..pos + length]);
+        pos += length + 1;
+        if sql.as_bytes().get(pos) != Some(&b'\'') {
+            return Ok((Token::Text(text), pos - start));
+        }
+        text.push('\'');
+        pos += 1;
+    }
+}

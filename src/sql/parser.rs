@@ -1,0 +1,509 @@
+use super::ast::{Column, CompareOp, Expr, Statement};
+use super::lexer::{Token, syntax_error, tokenize};
+use crate::error::Result;
+use crate::value::{DataType, Value};
+
+/// How deeply expressions can nest. Parsing, evaluating and dropping an
+/// expression all recurse, so this keeps them from exhausting the stack.
+const MAX_DEPTH: usize = 100;
+
+/// Words that can't be used as the name of a table or column.
+const RESERVED: &[&str] = &[
+    "and", "create", "false", "from", "insert", "into", "is", "not", "null", "or", "select",
+    "table", "true", "values", "where",
+];
+
+/// Parses exactly one statement, which may end with a semicolon.
+pub fn parse(sql: &str) -> Result<Statement> {
+    let mut parser = Parser {
+        sql,
+        tokens: tokenize(sql)?,
+        pos: 0,
+        depth: 0,
+    };
+    let statement = parser.statement()?;
+    parser.accept(&Token::Semicolon);
+    if *parser.peek() != Token::End {
+        return Err(parser.expected("the end of the statement"));
+    }
+    Ok(statement)
+}
+
+struct Parser<'a> {
+    sql: &'a str,
+    /// Always ends with `Token::End`, which is never consumed.
+    tokens: Vec<(Token, usize)>,
+    pos: usize,
+    depth: usize,
+}
+
+impl Parser<'_> {
+    fn peek(&self) -> &Token {
+        &self.tokens[self.pos].0
+    }
+
+    fn advance(&mut self) {
+        if *self.peek() != Token::End {
+            self.pos += 1;
+        }
+    }
+
+    fn accept(&mut self, token: &Token) -> bool {
+        let found = self.peek() == token;
+        if found {
+            self.advance();
+        }
+        found
+    }
+
+    fn expect(&mut self, token: &Token) -> Result<()> {
+        if self.accept(token) {
+            Ok(())
+        } else {
+            Err(self.expected(&token.to_string()))
+        }
+    }
+
+    fn accept_word(&mut self, word: &str) -> bool {
+        let found = matches!(self.peek(), Token::Word(w) if w == word);
+        if found {
+            self.advance();
+        }
+        found
+    }
+
+    fn expect_word(&mut self, word: &str) -> Result<()> {
+        if self.accept_word(word) {
+            Ok(())
+        } else {
+            Err(self.expected(&word.to_ascii_uppercase()))
+        }
+    }
+
+    /// An error at the current token.
+    fn error(&self, message: impl Into<String>) -> crate::Error {
+        syntax_error(self.sql, self.tokens[self.pos].1, message)
+    }
+
+    fn expected(&self, what: &str) -> crate::Error {
+        self.error(format!("expected {what}, found {}", self.peek()))
+    }
+
+    fn identifier(&mut self, what: &str) -> Result<String> {
+        match self.peek() {
+            Token::Word(w) if !RESERVED.contains(&w.as_str()) => {
+                let name = w.clone();
+                self.advance();
+                Ok(name)
+            }
+            _ => Err(self.expected(what)),
+        }
+    }
+
+    /// Parses one or more items separated by commas.
+    fn list<T>(&mut self, mut item: impl FnMut(&mut Self) -> Result<T>) -> Result<Vec<T>> {
+        let mut items = vec![item(self)?];
+        while self.accept(&Token::Comma) {
+            items.push(item(self)?);
+        }
+        Ok(items)
+    }
+
+    fn parenthesized_list<T>(
+        &mut self,
+        item: impl FnMut(&mut Self) -> Result<T>,
+    ) -> Result<Vec<T>> {
+        self.expect(&Token::LeftParen)?;
+        let items = self.list(item)?;
+        self.expect(&Token::RightParen)?;
+        Ok(items)
+    }
+
+    fn statement(&mut self) -> Result<Statement> {
+        if self.accept_word("create") {
+            self.create_table()
+        } else if self.accept_word("insert") {
+            self.insert()
+        } else if self.accept_word("select") {
+            self.select()
+        } else {
+            Err(self.expected("CREATE, INSERT or SELECT"))
+        }
+    }
+
+    fn create_table(&mut self) -> Result<Statement> {
+        self.expect_word("table")?;
+        let name = self.identifier("a table name")?;
+        let columns = self.parenthesized_list(Self::column)?;
+        Ok(Statement::CreateTable { name, columns })
+    }
+
+    fn column(&mut self) -> Result<Column> {
+        let name = self.identifier("a column name")?;
+        let data_type = if self.accept_word("integer") {
+            DataType::Integer
+        } else if self.accept_word("text") {
+            DataType::Text
+        } else if self.accept_word("boolean") {
+            DataType::Boolean
+        } else {
+            return Err(self.expected("INTEGER, TEXT or BOOLEAN"));
+        };
+        let not_null = self.accept_word("not");
+        if not_null {
+            self.expect_word("null")?;
+        }
+        Ok(Column {
+            name,
+            data_type,
+            not_null,
+        })
+    }
+
+    fn insert(&mut self) -> Result<Statement> {
+        self.expect_word("into")?;
+        let table = self.identifier("a table name")?;
+        let columns = if *self.peek() == Token::LeftParen {
+            Some(self.parenthesized_list(|p| p.identifier("a column name"))?)
+        } else {
+            None
+        };
+        self.expect_word("values")?;
+        let rows = self.list(|p| p.parenthesized_list(Self::expr))?;
+        Ok(Statement::Insert {
+            table,
+            columns,
+            rows,
+        })
+    }
+
+    fn select(&mut self) -> Result<Statement> {
+        let columns = if self.accept(&Token::Star) {
+            None
+        } else {
+            Some(self.list(|p| p.identifier("a column name or '*'"))?)
+        };
+        self.expect_word("from")?;
+        let table = self.identifier("a table name")?;
+        let filter = if self.accept_word("where") {
+            Some(self.expr()?)
+        } else {
+            None
+        };
+        Ok(Statement::Select {
+            columns,
+            table,
+            filter,
+        })
+    }
+
+    // Expressions, from the loosest binding operator to the tightest:
+    // OR, AND, NOT, IS NULL, comparison, unary minus.
+
+    fn expr(&mut self) -> Result<Expr> {
+        let first = self.and_expr()?;
+        self.chain(first, "or", Self::and_expr, Expr::Or)
+    }
+
+    fn and_expr(&mut self) -> Result<Expr> {
+        let first = self.not_expr()?;
+        self.chain(first, "and", Self::not_expr, Expr::And)
+    }
+
+    fn chain(
+        &mut self,
+        first: Expr,
+        word: &str,
+        term: fn(&mut Self) -> Result<Expr>,
+        build: fn(Vec<Expr>) -> Expr,
+    ) -> Result<Expr> {
+        if !self.accept_word(word) {
+            return Ok(first);
+        }
+        let mut terms = vec![first, term(self)?];
+        while self.accept_word(word) {
+            terms.push(term(self)?);
+        }
+        Ok(build(terms))
+    }
+
+    /// Runs `parse` one nesting level deeper.
+    fn nested(&mut self, parse: fn(&mut Self) -> Result<Expr>) -> Result<Expr> {
+        if self.depth == MAX_DEPTH {
+            return Err(self.error(format!(
+                "expression is nested more than {MAX_DEPTH} levels deep"
+            )));
+        }
+        self.depth += 1;
+        let expr = parse(self);
+        self.depth -= 1;
+        expr
+    }
+
+    fn not_expr(&mut self) -> Result<Expr> {
+        if self.accept_word("not") {
+            return Ok(Expr::Not(Box::new(self.nested(Self::not_expr)?)));
+        }
+        let operand = self.comparison()?;
+        if !self.accept_word("is") {
+            return Ok(operand);
+        }
+        let negated = self.accept_word("not");
+        self.expect_word("null")?;
+        Ok(Expr::IsNull {
+            operand: Box::new(operand),
+            negated,
+        })
+    }
+
+    fn comparison(&mut self) -> Result<Expr> {
+        let left = self.unary()?;
+        let op = match self.peek() {
+            Token::Eq => CompareOp::Eq,
+            Token::NotEq => CompareOp::NotEq,
+            Token::Less => CompareOp::Less,
+            Token::LessEq => CompareOp::LessEq,
+            Token::Greater => CompareOp::Greater,
+            Token::GreaterEq => CompareOp::GreaterEq,
+            _ => return Ok(left),
+        };
+        self.advance();
+        let right = self.unary()?;
+        Ok(Expr::Compare(op, Box::new(left), Box::new(right)))
+    }
+
+    fn unary(&mut self) -> Result<Expr> {
+        if !self.accept(&Token::Minus) {
+            return self.primary();
+        }
+        // A minus sign is folded into a literal here, because the smallest
+        // integer has no positive counterpart.
+        if let Token::Integer(magnitude) = *self.peek() {
+            let Some(value) = 0i64.checked_sub_unsigned(magnitude) else {
+                return Err(self.error(format!("integer -{magnitude} is out of range")));
+            };
+            self.advance();
+            return Ok(Expr::Literal(Value::Integer(value)));
+        }
+        Ok(Expr::Negate(Box::new(self.nested(Self::unary)?)))
+    }
+
+    fn primary(&mut self) -> Result<Expr> {
+        let value = match self.peek() {
+            Token::Integer(i) => match i64::try_from(*i) {
+                Ok(i) => Value::Integer(i),
+                Err(_) => return Err(self.error(format!("integer {i} is out of range"))),
+            },
+            Token::Text(s) => Value::Text(s.clone()),
+            Token::Word(w) if w == "true" => Value::Boolean(true),
+            Token::Word(w) if w == "false" => Value::Boolean(false),
+            Token::Word(w) if w == "null" => Value::Null,
+            Token::LeftParen => {
+                self.advance();
+                let expr = self.nested(Self::expr)?;
+                self.expect(&Token::RightParen)?;
+                return Ok(expr);
+            }
+            _ => return self.identifier("an expression").map(Expr::Column),
+        };
+        self.advance();
+        Ok(Expr::Literal(value))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Error;
+
+    fn int(i: i64) -> Expr {
+        Expr::Literal(Value::Integer(i))
+    }
+
+    fn col(name: &str) -> Expr {
+        Expr::Column(name.into())
+    }
+
+    fn eq(a: Expr, b: Expr) -> Expr {
+        Expr::Compare(CompareOp::Eq, Box::new(a), Box::new(b))
+    }
+
+    fn filter(condition: &str) -> Expr {
+        match parse(&format!("SELECT * FROM t WHERE {condition}")).unwrap() {
+            Statement::Select {
+                filter: Some(f), ..
+            } => f,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The message and position of the syntax error in `sql`.
+    fn error(sql: &str) -> (String, usize, usize) {
+        match parse(sql) {
+            Err(Error::Syntax {
+                message,
+                line,
+                column,
+            }) => (message, line, column),
+            other => panic!("{sql}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn create_table() {
+        let column = |name: &str, data_type, not_null| Column {
+            name: name.into(),
+            data_type,
+            not_null,
+        };
+        assert_eq!(
+            parse("create TABLE T (Id integer NOT NULL, text TEXT, ok Boolean);").unwrap(),
+            Statement::CreateTable {
+                name: "t".into(),
+                columns: vec![
+                    column("id", DataType::Integer, true),
+                    column("text", DataType::Text, false),
+                    column("ok", DataType::Boolean, false),
+                ],
+            }
+        );
+    }
+
+    #[test]
+    fn insert() {
+        assert_eq!(
+            parse("INSERT INTO t (a, b) VALUES (1, 'it''s'), (NULL, '') -- done").unwrap(),
+            Statement::Insert {
+                table: "t".into(),
+                columns: Some(vec!["a".into(), "b".into()]),
+                rows: vec![
+                    vec![int(1), Expr::Literal(Value::Text("it's".into()))],
+                    vec![
+                        Expr::Literal(Value::Null),
+                        Expr::Literal(Value::Text(String::new()))
+                    ],
+                ],
+            }
+        );
+    }
+
+    #[test]
+    fn select() {
+        assert_eq!(
+            parse("SELECT a, b FROM t").unwrap(),
+            Statement::Select {
+                columns: Some(vec!["a".into(), "b".into()]),
+                table: "t".into(),
+                filter: None,
+            }
+        );
+    }
+
+    #[test]
+    fn precedence() {
+        assert_eq!(
+            filter("NOT a = 1 AND b OR c AND d IS NOT NULL"),
+            Expr::Or(vec![
+                Expr::And(vec![Expr::Not(Box::new(eq(col("a"), int(1)))), col("b")]),
+                Expr::And(vec![
+                    col("c"),
+                    Expr::IsNull {
+                        operand: Box::new(col("d")),
+                        negated: true
+                    }
+                ]),
+            ])
+        );
+        assert_eq!(
+            filter("a AND (b OR c)"),
+            Expr::And(vec![col("a"), Expr::Or(vec![col("b"), col("c")])])
+        );
+        assert_eq!(
+            filter("a = b IS NULL"),
+            Expr::IsNull {
+                operand: Box::new(eq(col("a"), col("b"))),
+                negated: false
+            }
+        );
+        assert_eq!(
+            filter("-a = -1"),
+            eq(Expr::Negate(Box::new(col("a"))), int(-1))
+        );
+    }
+
+    #[test]
+    fn integer_range() {
+        assert_eq!(filter("-9223372036854775808"), int(i64::MIN));
+        assert_eq!(filter("9223372036854775807"), int(i64::MAX));
+        for sql in [
+            "SELECT * FROM t WHERE 9223372036854775808",
+            "SELECT * FROM t WHERE -9223372036854775809",
+            "SELECT * FROM t WHERE 99999999999999999999999",
+        ] {
+            assert!(error(sql).0.contains("out of range"), "{sql}");
+        }
+    }
+
+    #[test]
+    fn errors_have_positions() {
+        assert_eq!(
+            error("SELECT *\nFORM t"),
+            ("expected FROM, found 'form'".into(), 2, 1)
+        );
+        assert_eq!(
+            error("INSERT INTO t VALUES ('é', 'x"),
+            ("string is not closed".into(), 1, 28)
+        );
+        assert_eq!(
+            error("SELECT a $"),
+            ("unexpected character '$'".into(), 1, 10)
+        );
+        assert_eq!(error("SELECT é"), ("unexpected character 'é'".into(), 1, 8));
+        assert_eq!(
+            error(""),
+            (
+                "expected CREATE, INSERT or SELECT, found the end of the statement".into(),
+                1,
+                1
+            )
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_statements() {
+        for sql in [
+            "SELECT * FROM t; SELECT * FROM t",
+            "SELECT * FROM select",
+            "SELECT * FROM t WHERE a = b = c",
+            "SELECT * FROM t WHERE 1a",
+            "SELECT * FROM t WHERE (a",
+            "CREATE TABLE t ()",
+            "CREATE TABLE t (a)",
+            "INSERT INTO t VALUES ()",
+            "INSERT INTO t VALUES (1,)",
+        ] {
+            error(sql);
+        }
+    }
+
+    #[test]
+    fn deep_nesting_is_an_error_but_long_chains_are_fine() {
+        let deep = format!("{}a{}", "(".repeat(100_000), ")".repeat(100_000));
+        assert!(
+            error(&format!("SELECT * FROM t WHERE {deep}"))
+                .0
+                .contains("nested")
+        );
+        let nots = "NOT ".repeat(100_000);
+        assert!(
+            error(&format!("SELECT * FROM t WHERE {nots} a"))
+                .0
+                .contains("nested")
+        );
+
+        match filter(&vec!["a"; 100_000].join(" OR ")) {
+            Expr::Or(terms) => assert_eq!(terms.len(), 100_000),
+            other => panic!("{other:?}"),
+        }
+    }
+}

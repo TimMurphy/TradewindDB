@@ -1,0 +1,292 @@
+//! Tests of the engine through its public API.
+
+use std::path::{Path, PathBuf};
+
+use tradewinddb::{Database, Error, QueryResult, Value};
+
+/// A path for a test's database, deleted when dropped.
+struct TempFile(PathBuf);
+
+impl TempFile {
+    fn new(name: &str) -> Self {
+        let name = format!("tradewind-test-{}-{name}.db", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_file(&path);
+        TempFile(path)
+    }
+
+    fn open(&self) -> Database {
+        Database::open(&self.0).unwrap()
+    }
+}
+
+impl AsRef<Path> for TempFile {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn int(i: i64) -> Value {
+    Value::Integer(i)
+}
+
+fn text(s: &str) -> Value {
+    Value::Text(s.into())
+}
+
+fn rows(db: &mut Database, sql: &str) -> Vec<Vec<Value>> {
+    match db.execute(sql) {
+        Ok(QueryResult::Rows { rows, .. }) => rows,
+        other => panic!("{sql}: {other:?}"),
+    }
+}
+
+/// Creates `t (id INTEGER NOT NULL, name TEXT, ok BOOLEAN)` with four rows.
+fn sample(file: &TempFile) -> Database {
+    let mut db = file.open();
+    let created = db.execute("CREATE TABLE t (id INTEGER NOT NULL, name TEXT, ok BOOLEAN)");
+    assert_eq!(created.unwrap(), QueryResult::Created);
+    let inserted = db.execute(
+        "INSERT INTO t VALUES (1, 'one', TRUE), (2, 'two', FALSE), (3, NULL, NULL), (-4, '', TRUE)",
+    );
+    assert_eq!(inserted.unwrap(), QueryResult::Inserted(4));
+    db
+}
+
+#[test]
+fn select_columns() {
+    let file = TempFile::new("select");
+    let mut db = sample(&file);
+    assert_eq!(
+        db.execute("select NAME, Id, id from T where id = 1;")
+            .unwrap(),
+        QueryResult::Rows {
+            columns: vec!["name".into(), "id".into(), "id".into()],
+            rows: vec![vec![text("one"), int(1), int(1)]],
+        }
+    );
+    assert_eq!(
+        rows(&mut db, "SELECT * FROM t WHERE id = 3"),
+        [[int(3), Value::Null, Value::Null]]
+    );
+}
+
+#[test]
+fn where_uses_three_valued_logic() {
+    let file = TempFile::new("where");
+    let mut db = sample(&file);
+    let cases: &[(&str, &[i64])] = &[
+        ("TRUE", &[1, 2, 3, -4]),
+        ("NULL", &[]),
+        ("ok", &[1, -4]),
+        ("NOT ok", &[2]),
+        ("ok = NULL", &[]),
+        ("NOT (ok = NULL)", &[]),
+        ("ok IS NULL", &[3]),
+        ("ok IS NOT NULL", &[1, 2, -4]),
+        ("ok OR TRUE", &[1, 2, 3, -4]),
+        ("(ok AND FALSE) = FALSE", &[1, 2, 3, -4]),
+        ("(ok OR FALSE) IS NULL", &[3]),
+        ("(ok AND TRUE) IS NULL", &[3]),
+        ("name <> 'one'", &[2, -4]),
+        ("name = ''", &[-4]),
+        ("name >= 'one' AND id != 1", &[2]),
+        ("id < 2", &[1, -4]),
+        ("id <= 2", &[1, 2, -4]),
+        ("id > 2", &[3]),
+        ("id = -4 OR id = 2", &[2, -4]),
+        ("-id = 4", &[-4]),
+        ("-NULL IS NULL", &[1, 2, 3, -4]),
+    ];
+    for (condition, expected) in cases {
+        let found = rows(&mut db, &format!("SELECT id FROM t WHERE {condition}"));
+        let expected: Vec<_> = expected.iter().map(|&i| vec![int(i)]).collect();
+        assert_eq!(found, expected, "{condition}");
+    }
+}
+
+#[test]
+fn insert_with_column_list() {
+    let file = TempFile::new("column-list");
+    let mut db = sample(&file);
+    db.execute("INSERT INTO t (name, id) VALUES ('x', 10)")
+        .unwrap();
+    assert_eq!(
+        rows(&mut db, "SELECT * FROM t WHERE id = 10"),
+        [[int(10), text("x"), Value::Null]]
+    );
+}
+
+#[test]
+fn invalid_statements_are_refused() {
+    let file = TempFile::new("invalid");
+    let mut db = sample(&file);
+    let before = rows(&mut db, "SELECT * FROM t");
+    let long = format!("INSERT INTO t VALUES (1, '{}', NULL)", "x".repeat(1000));
+
+    let mut check = |sql: &str, matches: fn(&Error) -> bool| {
+        let error = db.execute(sql).unwrap_err();
+        assert!(matches(&error), "{sql}: {error:?}");
+    };
+    for sql in [
+        "SELECT * FROM missing",
+        "SELECT missing FROM t",
+        "SELECT * FROM t WHERE missing",
+        "CREATE TABLE T (a INTEGER)",
+        "CREATE TABLE u (a INTEGER, A TEXT)",
+        "INSERT INTO missing VALUES (1)",
+        "INSERT INTO t VALUES (1)",
+        "INSERT INTO t (id, id) VALUES (1, 1)",
+        "INSERT INTO t (missing) VALUES (1)",
+        "INSERT INTO t (id) VALUES (id)",
+    ] {
+        check(sql, |e| matches!(e, Error::Semantic(_)));
+    }
+    for sql in [
+        "INSERT INTO t VALUES ('1', NULL, NULL)",
+        "INSERT INTO t VALUES (1, 1, NULL)",
+        "INSERT INTO t VALUES (1, NULL, 1)",
+        "SELECT * FROM t WHERE id",
+        "SELECT * FROM t WHERE id = '1'",
+        "SELECT * FROM t WHERE ok = 1",
+        "SELECT * FROM t WHERE NOT id",
+        "SELECT * FROM t WHERE ok AND name",
+        "SELECT * FROM t WHERE -name = 1",
+    ] {
+        check(sql, |e| matches!(e, Error::Type(_)));
+    }
+    for sql in [
+        "INSERT INTO t VALUES (NULL, NULL, NULL)",
+        "INSERT INTO t (name) VALUES ('x')",
+    ] {
+        check(sql, |e| matches!(e, Error::Constraint(_)));
+    }
+    for sql in [&long, "INSERT INTO t (id) VALUES (-(-9223372036854775808))"] {
+        check(sql, |e| matches!(e, Error::Limit(_)));
+    }
+    check("SELEC", |e| matches!(e, Error::Syntax { .. }));
+
+    assert_eq!(rows(&mut db, "SELECT * FROM t"), before);
+}
+
+#[test]
+fn failed_statements_leave_nothing_behind() {
+    let file = TempFile::new("atomic");
+    let mut db = sample(&file);
+    // Enough good rows to split pages before reaching the bad one.
+    let values = "(5, 'some text', TRUE), ".repeat(5000);
+    let sql = format!("INSERT INTO t VALUES {values} (NULL, NULL, NULL)");
+    assert!(matches!(db.execute(&sql), Err(Error::Constraint(_))));
+    let long = "c".repeat(2000);
+    let sql = format!("CREATE TABLE u (a INTEGER, {long} INTEGER)");
+    assert!(matches!(db.execute(&sql), Err(Error::Limit(_))));
+
+    for _ in 0..2 {
+        assert_eq!(rows(&mut db, "SELECT id FROM t").len(), 4);
+        assert!(db.execute("SELECT * FROM u").is_err());
+        drop(db);
+        db = file.open();
+    }
+    db.execute("CREATE TABLE u (a INTEGER)").unwrap();
+    db.execute("INSERT INTO u VALUES (1)").unwrap();
+    assert_eq!(rows(&mut db, "SELECT * FROM u"), [[int(1)]]);
+}
+
+#[test]
+fn data_survives_reopening() {
+    let file = TempFile::new("reopen");
+    let mut db = sample(&file);
+    // More columns than would fit in one catalog entry.
+    let columns: Vec<_> = (0..500).map(|i| format!("column_{i} INTEGER")).collect();
+    db.execute(&format!("CREATE TABLE wide ({})", columns.join(", ")))
+        .unwrap();
+    db.execute("INSERT INTO wide (column_499) VALUES (7)")
+        .unwrap();
+    for batch in 0..20 {
+        let values: Vec<_> = (0..1000)
+            .map(|i| format!("({}, 'row', NULL)", 1000 + batch * 1000 + i))
+            .collect();
+        db.execute(&format!("INSERT INTO t VALUES {}", values.join(", ")))
+            .unwrap();
+    }
+    let before = rows(&mut db, "SELECT * FROM t");
+    assert_eq!(before.len(), 20_004);
+    drop(db);
+
+    let mut db = file.open();
+    assert_eq!(rows(&mut db, "SELECT * FROM t"), before);
+    assert_eq!(rows(&mut db, "SELECT column_499 FROM wide"), [[int(7)]]);
+    let not_null = db.execute("INSERT INTO t (id) VALUES (NULL)");
+    assert!(matches!(not_null, Err(Error::Constraint(_))));
+}
+
+#[test]
+fn a_second_open_is_refused() {
+    let file = TempFile::new("lock");
+    let db = sample(&file);
+    assert!(matches!(Database::open(&file), Err(Error::Locked)));
+    drop(db);
+    file.open();
+}
+
+#[test]
+fn other_files_are_refused_and_left_alone() {
+    let file = TempFile::new("foreign");
+    for content in [b"hello".to_vec(), vec![b'x'; 10_000]] {
+        std::fs::write(&file, &content).unwrap();
+        assert!(matches!(Database::open(&file), Err(Error::Corrupt(_))));
+        assert!(std::fs::read(&file).unwrap() == content);
+    }
+}
+
+#[test]
+fn damaged_files_never_panic() {
+    let file = TempFile::new("damage");
+    let mut db = sample(&file);
+    let values = "(5, 'some text', TRUE), ".repeat(2000);
+    db.execute(&format!("INSERT INTO t VALUES {values} (6, NULL, NULL)"))
+        .unwrap();
+    drop(db);
+    let good = std::fs::read(&file).unwrap();
+
+    for length in [1, 4095, 4096, good.len() - 1] {
+        std::fs::write(&file, &good[..length]).unwrap();
+        let result = Database::open(&file);
+        assert!(matches!(result, Err(Error::Corrupt(_))), "{length}");
+    }
+
+    // Damage a few bytes at a time, with a simple repeatable generator. Half
+    // of the damage goes to the start of a page, where its structure is.
+    let mut state = 1u64;
+    let mut random = |limit: usize| {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (state >> 33) as usize % limit
+    };
+    let mut refused = 0;
+    for _ in 0..1000 {
+        let mut bad = good.clone();
+        for _ in 0..=random(4) {
+            let page = random(good.len() / 4096);
+            let range = if random(2) == 0 { 40 } else { 4096 };
+            bad[page * 4096 + random(range)] = random(256) as u8;
+        }
+        std::fs::write(&file, &bad).unwrap();
+        let outcome = Database::open(&file).and_then(|mut db| {
+            db.execute("SELECT * FROM t WHERE id = 5")?;
+            db.execute("INSERT INTO t VALUES (1, 'x', TRUE)")?;
+            db.execute("CREATE TABLE u (a INTEGER)")
+        });
+        if outcome.is_err() {
+            refused += 1;
+        }
+    }
+    assert!(refused > 30, "only {refused} damaged files were noticed");
+}
