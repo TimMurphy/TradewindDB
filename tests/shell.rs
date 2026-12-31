@@ -141,12 +141,13 @@ fn statements_run_after_the_reader_has_gone() {
 }
 
 /// Runs the shell with a limit on the size of files, which stands in for a
-/// full disk. Returns its output and its errors.
+/// full disk. The real limit is `limit` or twice that, depending on the
+/// system. Returns its output and its errors.
 #[cfg(unix)]
 fn limited_shell(path: &Path, limit: u64, script: &str) -> (String, String) {
     let mut child = Command::new("sh")
         // Ignoring the signal turns it into an error from the write. The
-        // limit is in units of 512 bytes.
+        // limit is in units of 512 bytes in some shells, and 1,024 in others.
         .args(["-c", "trap '' XFSZ; ulimit -f \"$2\"; exec \"$0\" \"$1\""])
         .arg(env!("CARGO_BIN_EXE_tradewind"))
         .arg(path)
@@ -186,14 +187,15 @@ fn running_out_of_space_keeps_the_existing_data() {
 #[test]
 fn a_failure_to_close_is_reported() {
     let file = TempFile::new("close");
-    assert!(shell(&file.0, &format!("{CREATE}{}", insert(1000))).2);
+    assert!(shell(&file.0, &format!("{CREATE}{}", insert(3000))).2);
     let length = std::fs::metadata(&file.0).unwrap().len();
-    let (output, errors) = limited_shell(&file.0, length, &insert(300));
+    // Even twice this limit doesn't let the main file grow.
+    let (output, errors) = limited_shell(&file.0, length / 2, &insert(300));
     assert_eq!(output, "Inserted 300 rows.\n");
     assert!(errors.contains("not closed properly"), "{errors}");
     // With more space, nothing is missing.
     let (output, errors, success) = shell(&file.0, "SELECT * FROM t;");
-    assert!(output.ends_with("(1300 rows)\n"), "{errors}");
+    assert!(output.ends_with("(3300 rows)\n"), "{errors}");
     assert!(success);
 }
 
