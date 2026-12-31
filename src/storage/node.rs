@@ -8,15 +8,16 @@
 //! | 6..8 | Unused |
 //! | 8..12 | Link: a leaf's next leaf (0 for none), or an interior page's last child |
 //! | 12.. | Slots: the offset of each cell as a `u16`, in key order |
+//! | 4092.. | The page's checksum, which the pager looks after |
 //!
-//! Cells fill the page from its end towards the slots. A cell is a `u64`
+//! Cells fill the page from the checksum towards the slots. A cell is a `u64`
 //! key, a `u16` length and that many bytes of payload. In a leaf the payload
 //! is the value. In an interior page it is the number of the child page whose
 //! keys are no greater than the cell's key; the last child has the rest.
 //!
 //! Pages come from a file that may be damaged, so every offset is checked.
 
-use super::pager::{PAGE_SIZE, Page, PageNo};
+use super::pager::{PAGE_END, Page, PageNo};
 use crate::error::{Error, Result};
 
 const HEADER: usize = 12;
@@ -35,7 +36,7 @@ pub const fn cell_size(payload: usize) -> usize {
 }
 
 /// The space a page has for cells and their slots.
-pub const CAPACITY: usize = PAGE_SIZE - HEADER;
+pub const CAPACITY: usize = PAGE_END - HEADER;
 
 fn damaged() -> Error {
     Error::corrupt("a page is damaged")
@@ -54,7 +55,7 @@ fn write_u16(page: &mut Page, at: usize, value: usize) {
 pub fn init(page: &mut Page, kind: Kind, link: PageNo) {
     page.fill(0);
     write_u16(page, 0, kind as usize);
-    write_u16(page, 4, PAGE_SIZE);
+    write_u16(page, 4, PAGE_END);
     set_link(page, link);
 }
 
@@ -68,7 +69,7 @@ pub fn kind(page: &Page) -> Result<Kind> {
 
 pub fn count(page: &Page) -> Result<usize> {
     let count = read_u16(page, 2);
-    if HEADER + count * SLOT > PAGE_SIZE {
+    if HEADER + count * SLOT > PAGE_END {
         return Err(damaged());
     }
     Ok(count)
@@ -89,13 +90,13 @@ fn locate(page: &Page, index: usize) -> Result<(u64, std::ops::Range<usize>)> {
     }
     let start = read_u16(page, HEADER + index * SLOT);
     let payload = start + CELL_HEADER;
-    if start < HEADER || payload > PAGE_SIZE {
+    if start < HEADER || payload > PAGE_END {
         return Err(damaged());
     }
     let mut key = [0; 8];
     key.copy_from_slice(&page[start..start + 8]);
     let end = payload + read_u16(page, start + 8);
-    if end > PAGE_SIZE {
+    if end > PAGE_END {
         return Err(damaged());
     }
     Ok((u64::from_le_bytes(key), payload..end))
@@ -156,7 +157,7 @@ pub fn insert(page: &mut Page, index: usize, key: u64, payload: &[u8]) -> Result
     let count = count(page)?;
     let content = read_u16(page, 4);
     let slots_end = HEADER + count * SLOT;
-    if content < slots_end || content > PAGE_SIZE || index > count {
+    if content < slots_end || content > PAGE_END || index > count {
         return Err(damaged());
     }
     if content - slots_end < cell_size(payload.len()) {

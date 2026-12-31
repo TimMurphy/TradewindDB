@@ -8,6 +8,9 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub enum Error {
     /// The operating system reported a failure.
     Io(io::Error),
+    /// The operating system reported a failure at the very end of a commit, so
+    /// the changes may have been saved or not. Reopen the database to find out.
+    Uncertain(io::Error),
     /// Another `Database` has the file open.
     Locked,
     /// The file is not a database, or its contents are damaged.
@@ -25,6 +28,9 @@ pub enum Error {
     Type(String),
     /// A row breaks a rule of its table, such as `NOT NULL`.
     Constraint(String),
+    /// An earlier error aborted the transaction, and undid its changes.
+    /// Nothing but `ROLLBACK` is accepted until then.
+    Aborted,
     /// The request exceeds a limit of the engine.
     Limit(String),
 }
@@ -39,6 +45,11 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Io(e) => write!(f, "I/O error: {e}"),
+            Error::Uncertain(e) => write!(
+                f,
+                "I/O error: {e}; the changes may have been saved or not, \
+                 so reopen the database and check"
+            ),
             Error::Locked => write!(f, "the database is already open elsewhere"),
             Error::Corrupt(m) => write!(f, "invalid database file: {m}"),
             Error::Syntax {
@@ -49,6 +60,10 @@ impl fmt::Display for Error {
             Error::Semantic(m) => write!(f, "{m}"),
             Error::Type(m) => write!(f, "type error: {m}"),
             Error::Constraint(m) => write!(f, "constraint violated: {m}"),
+            Error::Aborted => write!(
+                f,
+                "an earlier error aborted the transaction; use ROLLBACK to end it"
+            ),
             Error::Limit(m) => write!(f, "limit exceeded: {m}"),
         }
     }
@@ -57,7 +72,7 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Error::Io(e) => Some(e),
+            Error::Io(e) | Error::Uncertain(e) => Some(e),
             _ => None,
         }
     }

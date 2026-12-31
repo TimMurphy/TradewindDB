@@ -246,7 +246,9 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
-    use crate::test_util::{Random, TempFile};
+    use crate::sim_disk::SimDisk;
+    use crate::storage::disk::FileId;
+    use crate::test_util::Random;
 
     fn contents(pager: &mut Pager, root: PageNo) -> BTreeMap<u64, Vec<u8>> {
         let mut cursor = Cursor::new(pager, root).unwrap();
@@ -261,8 +263,8 @@ mod tests {
     /// before and after reopening the file. Returns the number of pages.
     fn check(keys: &[u64], max_value: u64) -> u64 {
         let mut random = Random::new(7);
-        let file = TempFile::new();
-        let mut pager = Pager::open(file.path()).unwrap();
+        let disk = SimDisk::new();
+        let mut pager = Pager::open(Box::new(disk.clone())).unwrap();
         let root = create(&mut pager).unwrap();
         pager.set_catalog_root(root);
         let mut expected = BTreeMap::new();
@@ -284,9 +286,9 @@ mod tests {
 
         pager.commit().unwrap();
         drop(pager);
-        let mut pager = Pager::open(file.path()).unwrap();
+        let mut pager = Pager::open(Box::new(disk.clone())).unwrap();
         assert!(contents(&mut pager, root) == expected);
-        std::fs::metadata(file.path()).unwrap().len() / 4096
+        disk.content(FileId::Main).len() as u64 / 4096
     }
 
     #[test]
@@ -325,8 +327,8 @@ mod tests {
 
     #[test]
     fn wrong_leaf_links_are_noticed() {
-        let file = TempFile::new();
-        let mut pager = Pager::open(file.path()).unwrap();
+        let disk = SimDisk::new();
+        let mut pager = Pager::open(Box::new(disk.clone())).unwrap();
         let root = create(&mut pager).unwrap();
         for key in 0..20 {
             insert(&mut pager, root, key, &[0; MAX_VALUE]).unwrap();
@@ -351,8 +353,8 @@ mod tests {
 
     #[test]
     fn value_size_limit() {
-        let file = TempFile::new();
-        let mut pager = Pager::open(file.path()).unwrap();
+        let disk = SimDisk::new();
+        let mut pager = Pager::open(Box::new(disk.clone())).unwrap();
         let root = create(&mut pager).unwrap();
         insert(&mut pager, root, 1, &[0; MAX_VALUE]).unwrap();
         let result = insert(&mut pager, root, 2, &[0; MAX_VALUE + 1]);

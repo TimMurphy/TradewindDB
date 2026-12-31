@@ -1,35 +1,52 @@
-//! Reads and writes the pages of a database file.
+//! Reads and writes the pages of a database.
 //!
-//! Changed pages stay in memory until [`Pager::commit`] writes them, so
-//! [`Pager::rollback`] can undo everything since the last commit.
+//! Changed pages stay in memory until [`Pager::commit`] writes them to the
+//! log, so [`Pager::rollback`] can undo everything since the last commit. A
+//! checkpoint later copies them from the log to the main file. A page is
+//! therefore looked for in memory, then in the log, then in the main file.
 
 use std::collections::{BTreeMap, HashMap};
-use std::fs::{File, OpenOptions, TryLockError};
-use std::io::{Read, Seek, SeekFrom, Write};
-use std::ops::RangeBounds;
-use std::path::{Path, PathBuf};
+use std::hash::{BuildHasher, Hasher, RandomState};
 
+use super::checksum::crc32c;
+use super::disk::{Disk, FileId};
+use super::node;
+use super::wal::{Outcome, Wal};
 use crate::error::{Error, Result};
 
 pub const PAGE_SIZE: usize = 4096;
+/// Where the part of a page that its user can fill ends. A checksum follows.
+pub const PAGE_END: usize = PAGE_SIZE - 4;
 pub type Page = [u8; PAGE_SIZE];
 pub type PageNo = u32;
 
 const MAGIC: &[u8; 8] = b"TRADEWND";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
+
+/// How long the log can get before it is copied to the main file.
+const CHECKPOINT_SIZE: u64 = 4 * 1024 * 1024;
 
 /// How many unchanged pages to keep in memory (4 MiB).
 const CACHE_PAGES: usize = 1024;
 
-/// The part of page 0 that changes.
+/// Where page 0 has its checksum: next to the header rather than at the end.
+/// The rest of the page is zeros, so all that matters is in one disk sector,
+/// and a crash while writing it leaves either the old header or the new one.
+const HEADER_CHECKSUM: usize = 32;
+
+/// The part of page 0 that differs between databases.
 ///
 /// Page 0 holds, in order: the magic bytes, then as `u32`s the format
-/// version, the page size, the page count and the catalog's root page.
-#[derive(Clone, Copy)]
+/// version, the page size, the page count and the catalog's root page, then
+/// an id as a `u64`, and a checksum.
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Header {
     page_count: u32,
     /// 0 in a new database, until the catalog has been created.
     catalog_root: PageNo,
+    /// Tells apart databases, and versions of one database's main file. It is
+    /// random, and every checkpoint changes it.
+    id: u64,
 }
 
 impl Header {
@@ -45,17 +62,21 @@ impl Header {
         for (chunk, field) in page[8..].as_chunks_mut::<4>().0.iter_mut().zip(fields) {
             *chunk = field.to_le_bytes();
         }
+        page[24..32].copy_from_slice(&self.id.to_le_bytes());
+        seal(0, &mut page);
         page
     }
 
-    fn decode(page: &Page, file_length: u64) -> Result<Header> {
+    fn decode(page: &Page) -> Result<Header> {
         if page[..8] != *MAGIC {
             return Err(Error::corrupt("this is not a TradewindDB file"));
         }
-        let field = |i: usize| {
-            let at = 8 + i * 4;
-            u32::from_le_bytes([page[at], page[at + 1], page[at + 2], page[at + 3]])
-        };
+        let field = |i: usize| read_u32(page, 8 + i * 4);
+        if field(0) == 1 {
+            return Err(Error::corrupt(
+                "it was made by an early version of TradewindDB, and has to be recreated",
+            ));
+        }
         if field(0) != VERSION {
             return Err(Error::corrupt(format!(
                 "format version {} is not supported",
@@ -68,13 +89,14 @@ impl Header {
                 field(1)
             )));
         }
+        check_seal(0, page)?;
+        let mut id = [0; 8];
+        id.copy_from_slice(&page[24..32]);
         let header = Header {
             page_count: field(2),
             catalog_root: field(3),
+            id: u64::from_le_bytes(id),
         };
-        if file_length < offset(header.page_count) {
-            return Err(Error::corrupt("the file is shorter than it should be"));
-        }
         if header.catalog_root == 0 || header.catalog_root >= header.page_count {
             return Err(Error::corrupt("the catalog's page number is invalid"));
         }
@@ -82,62 +104,115 @@ impl Header {
     }
 }
 
+fn read_u32(page: &Page, at: usize) -> u32 {
+    u32::from_le_bytes([page[at], page[at + 1], page[at + 2], page[at + 3]])
+}
+
+/// Where a page's checksum is, and what it should be. It covers the page's
+/// number too, so that a page in the wrong place is noticed.
+fn checksum(no: PageNo, page: &Page) -> (usize, u32) {
+    let at = if no == 0 { HEADER_CHECKSUM } else { PAGE_END };
+    let sum = crc32c(&[&no.to_le_bytes(), &page[..at], &page[at + 4..]]);
+    (at, sum)
+}
+
+/// Puts a page's checksum in place.
+pub fn seal(no: PageNo, page: &mut Page) {
+    let (at, sum) = checksum(no, page);
+    page[at..at + 4].copy_from_slice(&sum.to_le_bytes());
+}
+
+fn check_seal(no: PageNo, page: &Page) -> Result<()> {
+    let (at, sum) = checksum(no, page);
+    if read_u32(page, at) != sum {
+        return Err(Error::corrupt(format!("page {no} is damaged")));
+    }
+    Ok(())
+}
+
+/// A random number, from the generator that seeds the standard hash maps.
+pub fn random() -> u64 {
+    RandomState::new().build_hasher().finish()
+}
+
 fn offset(page: PageNo) -> u64 {
     u64::from(page) * PAGE_SIZE as u64
 }
 
 pub struct Pager {
-    /// Locked for as long as it is open.
-    file: File,
+    disk: Box<dyn Disk>,
+    wal: Wal,
+    checkpoint_size: u64,
     header: Header,
     /// The header as of the last commit.
     committed: Header,
-    /// Pages that match the file.
+    /// Pages as of the last commit.
     clean: HashMap<PageNo, Box<Page>>,
-    /// Pages changed since the last commit, in the order to write them.
+    /// Pages changed since the last commit.
     dirty: BTreeMap<PageNo, Box<Page>>,
-    /// The path of a new database, until the first commit.
-    new_path: Option<PathBuf>,
-    /// Set if a commit failed, which can leave the file in an unknown state.
+    /// Whether the database is new and nothing has been committed yet.
+    new: bool,
+    /// Set if the state of the files has become unknown.
     failed: bool,
 }
 
 impl Pager {
-    /// Opens a database file, or creates it if it is missing or empty.
-    pub fn open(path: &Path) -> Result<Pager> {
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)?;
-        file.try_lock().map_err(|e| match e {
-            TryLockError::WouldBlock => Error::Locked,
-            TryLockError::Error(e) => Error::Io(e),
-        })?;
-
-        let length = file.metadata()?.len();
-        let header = if length == 0 {
-            Header {
+    /// Opens a database, or creates it if its file is empty. If the last user
+    /// didn't close it properly, this recovers what was committed.
+    pub fn open(mut disk: Box<dyn Disk>) -> Result<Pager> {
+        let length = disk.length(FileId::Main)?;
+        let mut page = [0; PAGE_SIZE];
+        let start = length.min(PAGE_SIZE as u64) as usize;
+        disk.read(FileId::Main, 0, &mut page[..start])?;
+        // Creating a database writes the header last. Without one, the file
+        // is empty or its creation was interrupted. By then it has two pages
+        // at most, so anything longer is a damaged database instead.
+        let new = length <= offset(2)
+            && page == [0; PAGE_SIZE]
+            && is_unfinished_catalog(disk.as_mut(), length)?;
+        let (header, wal) = if new {
+            let header = Header {
                 page_count: 1,
                 catalog_root: 0,
-            }
-        } else if length < PAGE_SIZE as u64 {
-            return Err(Error::corrupt("this is not a TradewindDB file"));
+                id: random(),
+            };
+            Wal::open(disk.as_mut(), None)?;
+            (header, Wal::new(header.id))
         } else {
-            let mut page = [0; PAGE_SIZE];
-            file.read_exact(&mut page)?;
-            Header::decode(&page, length)?
+            let id = Header::decode(&page)?.id;
+            let wal = Wal::open(disk.as_mut(), Some(id))?;
+            wal.read(disk.as_mut(), 0, &mut page)?;
+            let header = Header::decode(&page)?;
+            // Until a checkpoint, the newest pages are only in the log.
+            if wal.is_empty() && length < offset(header.page_count) {
+                return Err(too_short());
+            }
+            (header, wal)
         };
-        Ok(Pager {
-            file,
+        let mut pager = Pager {
+            disk,
+            wal,
+            checkpoint_size: CHECKPOINT_SIZE,
             header,
             committed: header,
             clean: HashMap::new(),
             dirty: BTreeMap::new(),
-            new_path: (length == 0).then(|| path.to_path_buf()),
+            new,
             failed: false,
-        })
+        };
+        // If this fails, because the disk is full for example, the data can
+        // still be read from the log.
+        if let Err(e) = pager.checkpoint()
+            && (pager.failed || matches!(e, Error::Corrupt(_)))
+        {
+            return Err(e);
+        }
+        Ok(pager)
+    }
+
+    #[cfg(test)]
+    pub fn set_checkpoint_size(&mut self, size: u64) {
+        self.checkpoint_size = size;
     }
 
     /// The root page of the catalog, or 0 if the database is new.
@@ -149,7 +224,7 @@ impl Pager {
         self.header.catalog_root = root;
     }
 
-    /// Fails if an earlier commit did.
+    /// Fails if an earlier failure left the files in an unknown state.
     pub fn check_usable(&self) -> Result<()> {
         if self.failed {
             return Err(Error::Io(std::io::Error::other(
@@ -196,19 +271,30 @@ impl Pager {
         Ok(no)
     }
 
-    /// Writes all changes and waits until they are on disk.
+    /// Makes all changes durable. If this fails, they are forgotten, as by
+    /// [`Pager::rollback`], except that with [`Error::Uncertain`] they may be
+    /// there after the database has been reopened.
     pub fn commit(&mut self) -> Result<()> {
         if self.dirty.is_empty() {
             return Ok(());
         }
-        if let Err(e) = self.write_changes() {
-            self.failed = true;
-            return Err(e.into());
+        let result = if self.new {
+            self.create().map_err(Error::from)
+        } else {
+            self.append_to_log()
+        };
+        if let Err(e) = result {
+            self.rollback();
+            return Err(e);
         }
         self.committed = self.header;
-        self.new_path = None;
         for (no, page) in std::mem::take(&mut self.dirty) {
             self.cache(no, page);
+        }
+        if self.wal.length() > self.checkpoint_size {
+            // The commit is safe in the log whether or not this works. If it
+            // doesn't, the next commit tries again.
+            let _ = self.checkpoint();
         }
         Ok(())
     }
@@ -226,10 +312,17 @@ impl Pager {
         Ok(())
     }
 
+    /// Reads a page as of the last commit.
     fn read(&mut self, no: PageNo) -> Result<Box<Page>> {
         let mut page = Box::new([0; PAGE_SIZE]);
-        self.file.seek(SeekFrom::Start(offset(no)))?;
-        self.file.read_exact(&mut page[..])?;
+        if !self.wal.read(self.disk.as_mut(), no, &mut page)? {
+            let result = self.disk.read(FileId::Main, offset(no), &mut page[..]);
+            result.map_err(|e| match e.kind() {
+                std::io::ErrorKind::UnexpectedEof => too_short(),
+                _ => e.into(),
+            })?;
+        }
+        check_seal(no, &page)?;
         Ok(page)
     }
 
@@ -241,77 +334,134 @@ impl Pager {
         self.clean.insert(no, page);
     }
 
-    fn write_changes(&mut self) -> std::io::Result<()> {
-        // Growing the file is what fails when the disk is full, so finish
-        // that before touching any page that is in use. The sync is needed
-        // because some file systems only then report that there is no space.
-        let first_new = self.committed.page_count;
-        if self.header.page_count > first_new
-            && let Err(e) = self
-                .write_pages(first_new..)
-                .and_then(|()| self.file.sync_all())
-        {
-            // The committed pages are intact. Giving back the space is only
-            // tidying up, except that a new database has to be left empty.
-            let length = match self.new_path {
-                Some(_) => 0,
-                None => offset(first_new),
-            };
-            let _ = self.file.set_len(length);
-            return Err(e);
+    /// Commits by adding the changed pages to the log.
+    fn append_to_log(&mut self) -> Result<()> {
+        for (no, page) in &mut self.dirty {
+            seal(*no, page);
         }
-
-        self.write_pages(..first_new)?;
-        self.file.seek(SeekFrom::Start(0))?;
-        self.file.write_all(&self.header.encode()[..])?;
-        self.file.sync_all()?;
-        match &self.new_path {
-            Some(path) => sync_directory_of(path),
-            None => Ok(()),
+        let header = self.header.encode();
+        let mut pages: Vec<(PageNo, &Page)> = Vec::with_capacity(self.dirty.len() + 1);
+        if self.header != self.committed {
+            pages.push((0, &header));
         }
+        pages.extend(self.dirty.iter().map(|(no, page)| (*no, &**page)));
+        self.wal.append(self.disk.as_mut(), &pages).map_err(|e| {
+            self.failed = e.outcome != Outcome::Unchanged;
+            match e.outcome {
+                Outcome::Unknown => Error::Uncertain(e.error),
+                _ => Error::Io(e.error),
+            }
+        })
     }
 
-    fn write_pages(&mut self, range: impl RangeBounds<PageNo>) -> std::io::Result<()> {
-        for (no, page) in self.dirty.range(range) {
-            self.file.seek(SeekFrom::Start(offset(*no)))?;
-            self.file.write_all(&page[..])?;
+    /// Makes the first commit, which creates the database. It goes straight
+    /// to the main file, which has nothing to lose yet. The header is written
+    /// last, because it is what makes the file a database.
+    fn create(&mut self) -> std::io::Result<()> {
+        let mut write = || {
+            for (no, page) in &mut self.dirty {
+                seal(*no, page);
+                self.disk.write(FileId::Main, offset(*no), &page[..])?;
+            }
+            self.disk.sync(FileId::Main)?;
+            let header = self.header.encode();
+            self.disk.write(FileId::Main, 0, &header[..])?;
+            self.disk.sync(FileId::Main)?;
+            self.disk.sync_directory()
+        };
+        if let Err(e) = write() {
+            self.failed = true;
+            let _ = self.disk.truncate(FileId::Main, 0);
+            return Err(e);
+        }
+        self.new = false;
+        Ok(())
+    }
+
+    /// Copies the pages in the log to the main file, then empties the log.
+    ///
+    /// Until the main file has been synced the log keeps everything, so this
+    /// can fail or be interrupted at any point and be done again.
+    fn checkpoint(&mut self) -> Result<()> {
+        if self.wal.is_empty() {
+            return Ok(());
+        }
+        for no in self.wal.page_numbers() {
+            if no != 0 {
+                let page = self.read(no)?;
+                self.disk.write(FileId::Main, offset(no), &page[..])?;
+            }
+        }
+        let header = Header {
+            id: self.wal.next_id(),
+            ..self.committed
+        };
+        self.disk.write(FileId::Main, 0, &header.encode()[..])?;
+        self.disk.sync(FileId::Main)?;
+        let result = self.wal.reset(self.disk.as_mut());
+        if self.wal.is_empty() {
+            self.failed = result.is_err();
+            self.header.id = header.id;
+            self.committed.id = header.id;
+        }
+        result.map_err(Error::from)
+    }
+
+    /// Forgets uncommitted changes, brings the main file up to date and
+    /// removes the log. If this fails, the log stays, and the next open does
+    /// the work instead.
+    pub fn close(&mut self) -> Result<()> {
+        self.rollback();
+        self.check_usable()?;
+        if self.disk.log_exists() {
+            self.checkpoint()?;
+            self.disk.remove_log()?;
         }
         Ok(())
     }
 }
 
-/// Makes a new file's directory entry durable. Syncing the file doesn't.
-#[cfg(unix)]
-fn sync_directory_of(path: &Path) -> std::io::Result<()> {
-    use std::io::ErrorKind;
-
-    // Resolving the path first finds the right directory for a symbolic link.
-    let path = path.canonicalize()?;
-    let Some(directory) = path.parent() else {
-        return Ok(());
-    };
-    match File::open(directory)?.sync_all() {
-        // Some file systems have no such operation.
-        Err(e) if matches!(e.kind(), ErrorKind::InvalidInput | ErrorKind::Unsupported) => Ok(()),
-        result => result,
+impl Drop for Pager {
+    fn drop(&mut self) {
+        let _ = self.close();
     }
 }
 
-/// Only Unix lets a program sync a directory.
-#[cfg(not(unix))]
-fn sync_directory_of(_: &Path) -> std::io::Result<()> {
-    Ok(())
+/// Whether page 1 is what creating a database can leave behind if it is
+/// interrupted: an empty catalog, of which some disk sectors are still zeros.
+/// Anything else is some other file, which must not be overwritten.
+fn is_unfinished_catalog(disk: &mut dyn Disk, length: u64) -> Result<bool> {
+    let mut found = vec![0; length.saturating_sub(offset(1)) as usize];
+    if !found.is_empty() {
+        disk.read(FileId::Main, offset(1), &mut found)?;
+    }
+    let mut expected = [0; PAGE_SIZE];
+    node::init(&mut expected, node::Kind::Leaf, 0);
+    seal(1, &mut expected);
+    let sectors = found.chunks(512).zip(expected.chunks(512));
+    Ok(sectors.into_iter().all(|(found, expected)| {
+        expected.starts_with(found) || found.iter().all(|&byte| byte == 0)
+    }))
+}
+
+fn too_short() -> Error {
+    Error::corrupt("the file is shorter than it should be")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_util::TempFile;
+    use crate::sim_disk::{Fault, SimDisk};
+    use crate::storage::btree;
+
+    fn open(disk: &SimDisk) -> Pager {
+        Pager::open(Box::new(disk.clone())).unwrap()
+    }
 
     #[test]
     fn commit_keeps_changes_and_rollback_drops_them() {
-        let file = TempFile::new();
-        let mut pager = Pager::open(file.path()).unwrap();
+        let disk = SimDisk::new();
+        let mut pager = open(&disk);
         let no = pager.allocate().unwrap();
         pager.set_catalog_root(no);
         pager.page_mut(no).unwrap()[0] = 1;
@@ -324,18 +474,64 @@ mod tests {
         assert!(matches!(pager.page(extra), Err(Error::Corrupt(_))));
 
         drop(pager);
-        let mut pager = Pager::open(file.path()).unwrap();
+        let mut pager = open(&disk);
         assert_eq!(pager.catalog_root(), no);
         assert_eq!(pager.page(no).unwrap()[0], 1);
     }
 
     #[test]
-    fn a_failed_commit_makes_the_pager_unusable() {
-        let file = TempFile::new();
-        let mut pager = Pager::open(file.path()).unwrap();
-        pager.allocate().unwrap();
-        pager.file = File::open(file.path()).unwrap(); // read-only
-        assert!(matches!(pager.commit(), Err(Error::Io(_))));
-        assert!(matches!(pager.check_usable(), Err(Error::Io(_))));
+    fn any_changed_byte_is_noticed() {
+        let disk = SimDisk::new();
+        let mut pager = open(&disk);
+        let root = btree::create(&mut pager).unwrap();
+        pager.set_catalog_root(root);
+        btree::insert(&mut pager, root, 1, b"value").unwrap();
+        pager.commit().unwrap();
+        let content = disk.content(FileId::Main);
+        for (at, byte) in content.iter().enumerate() {
+            disk.damage(FileId::Main, at, byte ^ 0x10);
+            let result = Pager::open(Box::new(disk.clone()))
+                .and_then(|mut pager| pager.page(root).map(|_| ()));
+            assert!(matches!(result, Err(Error::Corrupt(_))), "byte {at}");
+            disk.damage(FileId::Main, at, *byte);
+        }
+    }
+
+    #[test]
+    fn a_failed_append_is_harmless_but_a_failed_sync_is_not() {
+        // The operations are: create the log, sync the main file, sync the
+        // directory, make the log longer (which may fail), write its header,
+        // sync it, write a frame, sync it.
+        for (operation, usable, uncertain) in [
+            (0, true, false),
+            (1, false, false),
+            (2, false, false),
+            (4, true, false),
+            (5, false, false),
+            (6, true, false),
+            (7, false, true),
+        ] {
+            let disk = SimDisk::new();
+            let mut pager = open(&disk);
+            let no = pager.allocate().unwrap();
+            pager.set_catalog_root(no);
+            pager.commit().unwrap();
+            pager.page_mut(no).unwrap()[0] = 1;
+            disk.set_fault(disk.operations() + operation, Fault::Error);
+            match pager.commit() {
+                Err(Error::Io(_)) => assert!(!uncertain, "{operation}"),
+                Err(Error::Uncertain(_)) => assert!(uncertain, "{operation}"),
+                other => panic!("{operation}: {other:?}"),
+            }
+            assert_eq!(pager.check_usable().is_ok(), usable, "{operation}");
+            if usable {
+                assert_eq!(pager.page(no).unwrap()[0], 0);
+                pager.page_mut(no).unwrap()[0] = 2;
+                pager.commit().unwrap();
+                drop(pager);
+                assert!(!disk.log_exists());
+                assert_eq!(open(&disk).page(no).unwrap()[0], 2);
+            }
+        }
     }
 }

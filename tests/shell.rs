@@ -9,7 +9,7 @@ struct TempFile(PathBuf);
 
 impl TempFile {
     fn new(name: &str) -> Self {
-        let name = format!("tradewind-shell-{}-{name}.db", std::process::id());
+        let name = format!("tradewind-shell-{}-{name}.tradewind", std::process::id());
         let path = std::env::temp_dir().join(name);
         let _ = std::fs::remove_file(&path);
         TempFile(path)
@@ -140,36 +140,137 @@ fn statements_run_after_the_reader_has_gone() {
     assert!(output.ends_with("(1 row)\n"), "{output}");
 }
 
-/// Limits the size of files, which stands in for a full disk.
+/// Runs the shell with a limit on the size of files, which stands in for a
+/// full disk. The real limit is `limit` or twice that, depending on the
+/// system. Returns its output and its errors.
+#[cfg(unix)]
+fn limited_shell(path: &Path, limit: u64, script: &str) -> (String, String) {
+    let mut child = Command::new("sh")
+        // Ignoring the signal turns it into an error from the write. The
+        // limit is in units of 512 bytes in some shells, and 1,024 in others.
+        .args(["-c", "trap '' XFSZ; ulimit -f \"$2\"; exec \"$0\" \"$1\""])
+        .arg(env!("CARGO_BIN_EXE_tradewind"))
+        .arg(path)
+        .arg((limit / 512).to_string())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(script.as_bytes()).unwrap();
+    drop(stdin);
+    let output = child.wait_with_output().unwrap();
+    assert!(!output.status.success());
+    (
+        String::from_utf8(output.stdout).unwrap(),
+        String::from_utf8(output.stderr).unwrap(),
+    )
+}
+
 #[cfg(unix)]
 #[test]
 fn running_out_of_space_keeps_the_existing_data() {
-    let limited_shell = |path: &Path, script: &str| {
-        let mut child = Command::new("sh")
-            // Ignoring the signal turns it into an error from the write.
-            // The limit is in units of 512 bytes, so this is 8 pages.
-            .args(["-c", "trap '' XFSZ; ulimit -f 64; exec \"$0\" \"$1\""])
-            .arg(env!("CARGO_BIN_EXE_tradewind"))
-            .arg(path)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut stdin = child.stdin.take().unwrap();
-        stdin.write_all(script.as_bytes()).unwrap();
-        drop(stdin);
-        let output = child.wait_with_output().unwrap();
-        let errors = String::from_utf8(output.stderr).unwrap();
-        assert!(errors.starts_with("I/O error"), "{errors}");
-    };
-
     let file = TempFile::new("full");
     let (.., success) = shell(&file.0, &format!("{CREATE}{}", insert(100)));
     assert!(success);
     let before = std::fs::read(&file.0).unwrap();
-    limited_shell(&file.0, &insert(2000));
+    let (_, errors) = limited_shell(&file.0, 32 * 1024, &insert(2000));
+    assert!(errors.starts_with("I/O error"), "{errors}");
     assert!(std::fs::read(&file.0).unwrap() == before);
     let (output, errors, _) = shell(&file.0, "SELECT * FROM t;");
     assert!(output.ends_with("(100 rows)\n"), "{output}{errors}");
+}
+
+/// There is space for the commit in the log, but not in the main file.
+#[cfg(unix)]
+#[test]
+fn a_failure_to_close_is_reported() {
+    let file = TempFile::new("close");
+    assert!(shell(&file.0, &format!("{CREATE}{}", insert(3000))).2);
+    let length = std::fs::metadata(&file.0).unwrap().len();
+    // Even twice this limit doesn't let the main file grow.
+    let (output, errors) = limited_shell(&file.0, length / 2, &insert(300));
+    assert_eq!(output, "Inserted 300 rows.\n");
+    assert!(errors.contains("not closed properly"), "{errors}");
+    // With more space, nothing is missing.
+    let (output, errors, success) = shell(&file.0, "SELECT * FROM t;");
+    assert!(output.ends_with("(3300 rows)\n"), "{errors}");
+    assert!(success);
+}
+
+#[test]
+fn transactions_in_a_script() {
+    let file = TempFile::new("transaction");
+    let script = format!("{CREATE}BEGIN; INSERT INTO t VALUES (1, 'a'); COMMIT;");
+    let (output, errors, success) = shell(&file.0, &script);
+    assert_eq!(
+        output,
+        "Table created.\nTransaction started.\nInserted 1 row.\nTransaction committed.\n"
+    );
+    assert_eq!((errors.as_str(), success), ("", true));
+
+    // Neither of these gets to its COMMIT.
+    for (script, message) in [
+        ("BEGIN; INSERT INTO t VALUES (2, 'b');", "was rolled back"),
+        (
+            "BEGIN; INSERT INTO t VALUES (3, 'c'); SELEC; COMMIT;",
+            "syntax error",
+        ),
+    ] {
+        let (_, errors, success) = shell(&file.0, script);
+        assert!(errors.contains(message), "{errors}");
+        assert!(!success);
+        let (output, ..) = shell(&file.0, "SELECT * FROM t;");
+        assert!(output.ends_with("(1 row)\n"), "{output}");
+    }
+}
+
+/// Kills the shell while it is busy, and checks that every insert it had
+/// confirmed is there.
+#[test]
+fn a_killed_shell_loses_nothing() {
+    let file = TempFile::new("killed");
+    assert!(shell(&file.0, CREATE).2);
+    let mut confirmed = 0;
+    for replies in [1, 10, 100] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_tradewind"))
+            .arg(&file.0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        // Small enough for the pipe, and more than it gets to run.
+        let script = "INSERT INTO t VALUES (1, 'text');\n".repeat(1500);
+        let writer = std::thread::spawn(move || {
+            // This fails when the shell is killed first.
+            let _ = stdin.write_all(script.as_bytes());
+            stdin
+        });
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        for _ in 0..replies {
+            line.clear();
+            stdout.read_line(&mut line).unwrap();
+            assert_eq!(line, "Inserted 1 row.\n");
+        }
+        child.kill().unwrap();
+        child.wait().unwrap();
+        drop(writer.join().unwrap());
+        let mut rest = String::new();
+        stdout.read_to_string(&mut rest).unwrap();
+        confirmed += replies + rest.lines().count();
+
+        let (output, errors, success) = shell(&file.0, "SELECT id FROM t;");
+        assert!(success, "{errors}");
+        // Subtract the heading, the rule and the count.
+        let found = output.lines().count() - 3;
+        // One more may have been committed but not confirmed yet.
+        assert!(
+            found == confirmed || found == confirmed + 1,
+            "found {found} rows, but {confirmed} were confirmed"
+        );
+        confirmed = found;
+    }
 }

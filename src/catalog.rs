@@ -30,6 +30,8 @@ impl Table {
 
 pub struct Catalog {
     tables: HashMap<String, Table>,
+    /// The names of the tables created since the last commit.
+    uncommitted: Vec<String>,
 }
 
 impl Catalog {
@@ -67,7 +69,22 @@ impl Catalog {
             }
         }
         let tables = tables.into_iter().map(|t| (t.name.clone(), t)).collect();
-        Ok(Catalog { tables })
+        Ok(Catalog {
+            tables,
+            uncommitted: Vec::new(),
+        })
+    }
+
+    /// To be called when the pager has committed.
+    pub fn commit(&mut self) {
+        self.uncommitted.clear();
+    }
+
+    /// To be called when the pager has rolled back.
+    pub fn rollback(&mut self) {
+        for name in self.uncommitted.drain(..) {
+            self.tables.remove(&name);
+        }
     }
 
     pub fn table(&self, name: &str) -> Result<&Table> {
@@ -114,6 +131,7 @@ impl Catalog {
             root,
             columns,
         };
+        self.uncommitted.push(name.clone());
         self.tables.insert(name, table);
         Ok(())
     }

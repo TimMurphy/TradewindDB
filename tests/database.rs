@@ -9,10 +9,16 @@ struct TempFile(PathBuf);
 
 impl TempFile {
     fn new(name: &str) -> Self {
-        let name = format!("tradewind-test-{}-{name}.db", std::process::id());
+        let name = format!("tradewind-test-{}-{name}.tradewind", std::process::id());
         let path = std::env::temp_dir().join(name);
         let _ = std::fs::remove_file(&path);
         TempFile(path)
+    }
+
+    fn log(&self) -> PathBuf {
+        let mut log = self.0.clone().into_os_string();
+        log.push("-log");
+        log.into()
     }
 
     fn open(&self) -> Database {
@@ -238,11 +244,25 @@ fn a_second_open_is_refused() {
 #[test]
 fn other_files_are_refused_and_left_alone() {
     let file = TempFile::new("foreign");
-    for content in [b"hello".to_vec(), vec![b'x'; 10_000]] {
+    let mut zeros_first = vec![0; 8192];
+    zeros_first[4096..].fill(b'x');
+    let mut one_byte = vec![0; 6000];
+    one_byte[5999] = 1;
+    for content in [b"hello".to_vec(), vec![b'x'; 10_000], zeros_first, one_byte] {
         std::fs::write(&file, &content).unwrap();
         assert!(matches!(Database::open(&file), Err(Error::Corrupt(_))));
         assert!(std::fs::read(&file).unwrap() == content);
     }
+}
+
+#[test]
+fn version_1_files_are_refused_with_advice() {
+    let file = TempFile::new("version-1");
+    let mut content = b"TRADEWND\x01\0\0\0\0\x10\0\0".to_vec();
+    content.resize(8192, 0);
+    std::fs::write(&file, &content).unwrap();
+    let error = Database::open(&file).err().unwrap().to_string();
+    assert!(error.contains("recreated"), "{error}");
 }
 
 #[test]
@@ -289,4 +309,231 @@ fn damaged_files_never_panic() {
         }
     }
     assert!(refused > 30, "only {refused} damaged files were noticed");
+}
+
+fn ids(db: &mut Database) -> Vec<i64> {
+    let rows = rows(db, "SELECT id FROM t");
+    rows.iter()
+        .map(|row| match row[..] {
+            [Value::Integer(id)] => id,
+            _ => panic!("{row:?}"),
+        })
+        .collect()
+}
+
+#[test]
+fn a_transaction_is_committed_as_a_whole() {
+    let file = TempFile::new("commit");
+    let mut db = sample(&file);
+    assert!(!db.in_transaction());
+    assert_eq!(db.execute("BEGIN").unwrap(), QueryResult::Begun);
+    assert!(db.in_transaction());
+    db.execute("INSERT INTO t (id) VALUES (5)").unwrap();
+    db.execute("CREATE TABLE u (a INTEGER)").unwrap();
+    db.execute("INSERT INTO u VALUES (1)").unwrap();
+    // The transaction sees its own changes.
+    assert_eq!(ids(&mut db), [1, 2, 3, -4, 5]);
+    assert_eq!(rows(&mut db, "SELECT * FROM u"), [[int(1)]]);
+    assert_eq!(db.execute("COMMIT;").unwrap(), QueryResult::Committed);
+    assert!(!db.in_transaction());
+    drop(db);
+    let mut db = file.open();
+    assert_eq!(ids(&mut db), [1, 2, 3, -4, 5]);
+    assert_eq!(rows(&mut db, "SELECT * FROM u"), [[int(1)]]);
+}
+
+#[test]
+fn rollback_undoes_everything() {
+    let file = TempFile::new("rollback");
+    let mut db = sample(&file);
+    let many = "(5, 'some text', TRUE), ".repeat(5000);
+    for end in ["ROLLBACK", "drop"] {
+        db.execute("BEGIN").unwrap();
+        db.execute("CREATE TABLE u (a INTEGER)").unwrap();
+        db.execute("INSERT INTO u VALUES (1)").unwrap();
+        // Enough to split pages, the root included.
+        db.execute(&format!("INSERT INTO t VALUES {many} (6, NULL, NULL)"))
+            .unwrap();
+        assert_eq!(ids(&mut db).len(), 5005);
+        if end == "ROLLBACK" {
+            assert_eq!(db.execute(end).unwrap(), QueryResult::RolledBack);
+        } else {
+            drop(db);
+            db = file.open();
+        }
+        assert!(!db.in_transaction());
+        assert_eq!(ids(&mut db), [1, 2, 3, -4], "{end}");
+        let missing = db.execute("SELECT * FROM u");
+        assert!(matches!(missing, Err(Error::Semantic(_))), "{end}");
+    }
+    // What was undone doesn't get in the way.
+    db.execute("CREATE TABLE u (b TEXT)").unwrap();
+    db.execute("INSERT INTO u VALUES ('x')").unwrap();
+    db.execute("INSERT INTO t (id) VALUES (7)").unwrap();
+    drop(db);
+    let mut db = file.open();
+    assert_eq!(rows(&mut db, "SELECT * FROM u"), [[text("x")]]);
+    assert_eq!(ids(&mut db), [1, 2, 3, -4, 7]);
+}
+
+#[test]
+fn any_error_aborts_a_transaction() {
+    let file = TempFile::new("abort");
+    let mut db = sample(&file);
+    for bad in [
+        "INSERT INTO t (id) VALUES (NULL)",
+        "INSERT INTO t (id) VALUES ('x')",
+        "SELECT * FROM missing",
+        "SELEC",
+        "BEGIN",
+    ] {
+        db.execute("BEGIN").unwrap();
+        db.execute("INSERT INTO t (id) VALUES (5)").unwrap();
+        db.execute("CREATE TABLE u (a INTEGER)").unwrap();
+        let error = db.execute(bad).unwrap_err();
+        assert!(!matches!(error, Error::Aborted), "{bad}: {error:?}");
+        assert!(db.in_transaction());
+        for refused in [
+            "SELECT * FROM t",
+            "INSERT INTO t (id) VALUES (6)",
+            "BEGIN",
+            "COMMIT",
+            "SELEC",
+        ] {
+            let error = db.execute(refused).unwrap_err();
+            assert!(matches!(error, Error::Aborted), "{bad}, {refused}");
+        }
+        assert_eq!(db.execute("ROLLBACK").unwrap(), QueryResult::RolledBack);
+        assert!(!db.in_transaction());
+        assert_eq!(ids(&mut db), [1, 2, 3, -4], "{bad}");
+        assert!(db.execute("SELECT * FROM u").is_err());
+    }
+}
+
+#[test]
+fn ending_a_transaction_needs_one() {
+    let file = TempFile::new("no-transaction");
+    let mut db = sample(&file);
+    for sql in ["COMMIT", "ROLLBACK"] {
+        assert!(matches!(db.execute(sql), Err(Error::Semantic(_))), "{sql}");
+        assert!(!db.in_transaction());
+    }
+    assert_eq!(ids(&mut db), [1, 2, 3, -4]);
+}
+
+#[test]
+fn a_file_that_only_has_the_name_of_a_log_is_left_alone() {
+    let file = TempFile::new("not-a-log");
+    drop(sample(&file));
+    let log = file.log();
+    for content in [
+        "x",
+        "12:00 started\n",
+        &"12:00 started\n".repeat(1000),
+        "\0\0\0\0\0\0\0\0important",
+        "TRADE",
+        &format!("TRADEWAL{}important", "\0".repeat(100_000)),
+    ] {
+        std::fs::write(&log, content).unwrap();
+        let error = Database::open(&file).err().unwrap().to_string();
+        assert!(error.contains("damaged"), "{error}");
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), content);
+    }
+    std::fs::remove_file(&log).unwrap();
+    assert_eq!(ids(&mut file.open()), [1, 2, 3, -4]);
+}
+
+#[test]
+fn a_file_that_appears_in_place_of_the_log_is_left_alone() {
+    let file = TempFile::new("appears");
+    let mut db = file.open();
+    std::fs::write(file.log(), "notes").unwrap();
+    let error = db.execute("CREATE TABLE t (id INTEGER)");
+    assert!(matches!(error, Err(Error::Io(_))), "{error:?}");
+    assert_eq!(std::fs::read(file.log()).unwrap(), b"notes");
+    std::fs::remove_file(file.log()).unwrap();
+    db.execute("CREATE TABLE t (id INTEGER)").unwrap();
+}
+
+/// Even databases whose names differ only in the ending have separate logs.
+#[test]
+fn similar_names_do_not_share_a_log() {
+    let first = TempFile::new("similar");
+    let second = TempFile(first.0.with_extension("other"));
+    let _ = std::fs::remove_file(&second);
+    assert_eq!(first.0.extension().unwrap(), "tradewind");
+    let (mut a, mut b) = (sample(&first), sample(&second));
+    a.execute("INSERT INTO t (id) VALUES (5)").unwrap();
+    b.execute("INSERT INTO t (id) VALUES (6)").unwrap();
+    assert!(first.0.with_extension("tradewind-log").exists());
+    assert!(second.0.with_extension("other-log").exists());
+    drop((a, b));
+    assert_eq!(ids(&mut first.open()), [1, 2, 3, -4, 5]);
+    assert_eq!(ids(&mut second.open()), [1, 2, 3, -4, 6]);
+}
+
+#[test]
+fn closing_removes_the_log() {
+    let file = TempFile::new("log");
+    let db = sample(&file);
+    let log = file.log();
+    assert!(log.exists());
+    db.close().unwrap();
+    assert!(!log.exists());
+    assert_eq!(ids(&mut file.open()), [1, 2, 3, -4]);
+}
+
+#[cfg(unix)]
+#[test]
+fn the_log_is_as_private_as_the_database() {
+    use std::os::unix::fs::PermissionsExt;
+    let file = TempFile::new("private");
+    drop(sample(&file));
+    for mode in [0o600, 0o666] {
+        std::fs::set_permissions(&file, PermissionsExt::from_mode(mode)).unwrap();
+        let mut db = file.open();
+        db.execute("INSERT INTO t (id) VALUES (5)").unwrap();
+        let log = std::fs::metadata(file.log()).unwrap();
+        assert_eq!(log.permissions().mode() & 0o777, mode);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_with_several_hard_links_is_refused() {
+    let file = TempFile::new("link");
+    drop(sample(&file));
+    let link = TempFile::new("link-2");
+    std::fs::hard_link(&file, &link).unwrap();
+    for name in [&file, &link] {
+        let error = Database::open(name).err().unwrap().to_string();
+        assert!(error.contains("hard link"), "{error}");
+    }
+    std::fs::remove_file(&link).unwrap();
+    assert_eq!(ids(&mut file.open()), [1, 2, 3, -4]);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unreadable_directory_is_reported() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = std::env::temp_dir().join(format!("tradewind-test-{}", std::process::id()));
+    std::fs::create_dir(&directory).unwrap();
+    let file = TempFile(directory.join("t.tradewind"));
+    let mut db = sample(&file);
+    db.execute("INSERT INTO t (id) VALUES (5)").unwrap();
+    drop(db);
+    std::fs::set_permissions(&directory, PermissionsExt::from_mode(0o300)).unwrap();
+    // An administrator can read it all the same.
+    if std::fs::read_dir(&directory).is_err() {
+        let mut db = file.open();
+        let error = db.execute("INSERT INTO t (id) VALUES (6)").unwrap_err();
+        assert!(error.to_string().contains("directory"), "{error}");
+        assert!(!file.log().exists());
+        // What doesn't need the directory still works.
+        assert_eq!(ids(&mut db), [1, 2, 3, -4, 5]);
+    }
+    std::fs::set_permissions(&directory, PermissionsExt::from_mode(0o700)).unwrap();
+    drop(file);
+    std::fs::remove_dir(&directory).unwrap();
 }

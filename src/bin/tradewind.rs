@@ -41,19 +41,34 @@ fn main() -> ExitCode {
         inner: io::stdout().lock(),
         closed: false,
     });
-    match run(
+    let result = run(
         &mut db,
         io::stdin().lock(),
         output,
         &mut errors,
         interactive,
-    ) {
-        Ok(true) => ExitCode::SUCCESS,
-        Ok(false) => ExitCode::FAILURE,
+    );
+    let mut success = match result {
+        Ok(success) => success,
         Err(e) => {
             let _ = writeln!(errors, "I/O error: {e}");
-            ExitCode::FAILURE
+            false
         }
+    };
+    if let Err(e) = db.close() {
+        let _ = writeln!(
+            errors,
+            "the database was not closed properly: {e}\n\
+             What was committed is safe, but keep the file {}-log with the database \
+             until it has been opened and closed again.",
+            path.display()
+        );
+        success = false;
+    }
+    if success {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
     }
 }
 
@@ -147,7 +162,14 @@ fn run(
                     "the last statement was not run, because it doesn't end with a semicolon"
                 );
             }
-            return Ok(complete || interactive);
+            let ended = !db.in_transaction();
+            if !ended {
+                let _ = writeln!(
+                    errors,
+                    "the transaction was rolled back, because it wasn't ended with COMMIT"
+                );
+            }
+            return Ok((complete && ended) || interactive);
         }
         let Ok(text) = std::str::from_utf8(&line) else {
             let _ = writeln!(errors, "a line was ignored, because it isn't valid UTF-8");
@@ -226,6 +248,9 @@ fn is_blank(sql: &str) -> bool {
 
 fn print(output: &mut impl Write, result: &QueryResult) -> io::Result<()> {
     match result {
+        QueryResult::Begun => writeln!(output, "Transaction started."),
+        QueryResult::Committed => writeln!(output, "Transaction committed."),
+        QueryResult::RolledBack => writeln!(output, "Transaction rolled back."),
         QueryResult::Created => writeln!(output, "Table created."),
         QueryResult::Inserted(count) => writeln!(output, "Inserted {}.", plural(*count)),
         QueryResult::Rows { columns, rows } => print_rows(output, columns, rows),
@@ -294,7 +319,7 @@ mod tests {
     /// Runs an interactive session on a new database, and returns its output,
     /// its errors and the ids in table `t` afterwards.
     fn session(name: &str, input: &[u8]) -> (String, String, String) {
-        let name = format!("tradewind-session-{}-{name}.db", std::process::id());
+        let name = format!("tradewind-session-{}-{name}.tradewind", std::process::id());
         let path = std::env::temp_dir().join(name);
         let _ = std::fs::remove_file(&path);
         let mut db = Database::open(&path).unwrap();
@@ -324,6 +349,14 @@ mod tests {
         let (_, errors, rows) = session("unfinished", b"INSERT INTO t VALUES (7)\n");
         assert!(errors.contains("was not run"), "{errors}");
         assert!(rows.ends_with("rows: [] }"), "{rows}");
+    }
+
+    #[test]
+    fn ending_a_session_rolls_back_an_open_transaction() {
+        let input = b"BEGIN;\nINSERT INTO t VALUES (7);\n";
+        let (output, errors, _) = session("transaction", input);
+        assert!(output.contains("Transaction started."), "{output}");
+        assert!(errors.contains("was rolled back"), "{errors}");
     }
 
     #[test]
