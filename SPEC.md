@@ -35,7 +35,8 @@ A thin slice through every layer: create a table, insert rows, query them, and f
 - `INSERT INTO t [(cols)] VALUES (...), (...)`. Columns left out are set to `NULL`.
 - `SELECT * | col, ... FROM t [WHERE expr]`
 - Expressions: literals, columns, unary minus, `=`, `<>`, `!=`, `<`, `<=`, `>`, `>=`, `IS [NOT] NULL`, `AND`, `OR`, `NOT` and parentheses.
-- Keywords and identifiers are case-insensitive. Quoted identifiers are not supported yet.
+- Keywords and identifiers are case-insensitive. Identifiers are made of ASCII letters, digits and underscores. Quoted identifiers are not supported yet.
+- Expressions can nest up to 100 levels deep.
 - `--` starts a comment that runs to the end of the line.
 
 ### Types

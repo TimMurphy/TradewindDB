@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod error;
+mod sql;
 mod value;
 
 pub use error::{Error, Result};
