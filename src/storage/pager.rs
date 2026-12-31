@@ -6,7 +6,8 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::ops::RangeBounds;
+use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
 
@@ -95,7 +96,9 @@ pub struct Pager {
     clean: HashMap<PageNo, Box<Page>>,
     /// Pages changed since the last commit, in the order to write them.
     dirty: BTreeMap<PageNo, Box<Page>>,
-    /// Set if a commit failed, which leaves the file in an unknown state.
+    /// The path of a new database, until the first commit.
+    new_path: Option<PathBuf>,
+    /// Set if a commit failed, which can leave the file in an unknown state.
     failed: bool,
 }
 
@@ -132,6 +135,7 @@ impl Pager {
             committed: header,
             clean: HashMap::new(),
             dirty: BTreeMap::new(),
+            new_path: (length == 0).then(|| path.to_path_buf()),
             failed: false,
         })
     }
@@ -202,6 +206,7 @@ impl Pager {
             return Err(e.into());
         }
         self.committed = self.header;
+        self.new_path = None;
         for (no, page) in std::mem::take(&mut self.dirty) {
             self.cache(no, page);
         }
@@ -237,14 +242,65 @@ impl Pager {
     }
 
     fn write_changes(&mut self) -> std::io::Result<()> {
-        for (no, page) in &self.dirty {
+        // Growing the file is what fails when the disk is full, so finish
+        // that before touching any page that is in use. The sync is needed
+        // because some file systems only then report that there is no space.
+        let first_new = self.committed.page_count;
+        if self.header.page_count > first_new
+            && let Err(e) = self
+                .write_pages(first_new..)
+                .and_then(|()| self.file.sync_all())
+        {
+            // The committed pages are intact. Giving back the space is only
+            // tidying up, except that a new database has to be left empty.
+            let length = match self.new_path {
+                Some(_) => 0,
+                None => offset(first_new),
+            };
+            let _ = self.file.set_len(length);
+            return Err(e);
+        }
+
+        self.write_pages(..first_new)?;
+        self.file.seek(SeekFrom::Start(0))?;
+        self.file.write_all(&self.header.encode()[..])?;
+        self.file.sync_all()?;
+        match &self.new_path {
+            Some(path) => sync_directory_of(path),
+            None => Ok(()),
+        }
+    }
+
+    fn write_pages(&mut self, range: impl RangeBounds<PageNo>) -> std::io::Result<()> {
+        for (no, page) in self.dirty.range(range) {
             self.file.seek(SeekFrom::Start(offset(*no)))?;
             self.file.write_all(&page[..])?;
         }
-        self.file.seek(SeekFrom::Start(0))?;
-        self.file.write_all(&self.header.encode()[..])?;
-        self.file.sync_all()
+        Ok(())
     }
+}
+
+/// Makes a new file's directory entry durable. Syncing the file doesn't.
+#[cfg(unix)]
+fn sync_directory_of(path: &Path) -> std::io::Result<()> {
+    use std::io::ErrorKind;
+
+    // Resolving the path first finds the right directory for a symbolic link.
+    let path = path.canonicalize()?;
+    let Some(directory) = path.parent() else {
+        return Ok(());
+    };
+    match File::open(directory)?.sync_all() {
+        // Some file systems have no such operation.
+        Err(e) if matches!(e.kind(), ErrorKind::InvalidInput | ErrorKind::Unsupported) => Ok(()),
+        result => result,
+    }
+}
+
+/// Only Unix lets a program sync a directory.
+#[cfg(not(unix))]
+fn sync_directory_of(_: &Path) -> std::io::Result<()> {
+    Ok(())
 }
 
 #[cfg(test)]

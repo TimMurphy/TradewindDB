@@ -2,43 +2,125 @@
 
 #![forbid(unsafe_code)]
 
+use std::ffi::OsString;
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::process::ExitCode;
 
 use tradewinddb::{Database, QueryResult, Value};
 
+const USAGE: &str = "\
+usage: tradewind [--] <database file>
+
+Runs SQL statements, each ending with a semicolon, from standard input.
+Creates the database file if it doesn't exist.
+Put -- before a file name that starts with a dash.
+";
+
 fn main() -> ExitCode {
-    let mut args = std::env::args_os().skip(1);
-    let (Some(path), None) = (args.next(), args.next()) else {
-        eprintln!("usage: tradewind <database file>");
-        return ExitCode::from(2);
+    let path = match parse_args(std::env::args_os().skip(1).collect()) {
+        Args::Open(path) => path,
+        Args::Help => {
+            let _ = io::stdout().write_all(USAGE.as_bytes());
+            return ExitCode::SUCCESS;
+        }
+        Args::Invalid => {
+            let _ = io::stderr().write_all(USAGE.as_bytes());
+            return ExitCode::from(2);
+        }
     };
+    let mut errors = io::stderr();
     let mut db = match Database::open(&path) {
         Ok(db) => db,
         Err(e) => {
-            eprintln!("can't open {}: {e}", path.display());
+            let _ = writeln!(errors, "can't open {}: {e}", path.display());
             return ExitCode::FAILURE;
         }
     };
-    match run(&mut db) {
+    let interactive = io::stdin().is_terminal();
+    let output = io::BufWriter::new(Output {
+        inner: io::stdout().lock(),
+        closed: false,
+    });
+    match run(
+        &mut db,
+        io::stdin().lock(),
+        output,
+        &mut errors,
+        interactive,
+    ) {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::FAILURE,
-        // The reader of our output has gone away, as in `tradewind x | head`.
-        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("I/O error: {e}");
+            let _ = writeln!(errors, "I/O error: {e}");
             ExitCode::FAILURE
         }
     }
 }
 
+#[derive(Debug, PartialEq)]
+enum Args {
+    Open(OsString),
+    Help,
+    Invalid,
+}
+
+fn parse_args(args: Vec<OsString>) -> Args {
+    match args.as_slice() {
+        [flag, path] if flag == "--" => Args::Open(path.clone()),
+        [flag] if flag == "--help" || flag == "-h" => Args::Help,
+        [path] if !path.as_encoded_bytes().starts_with(b"-") => Args::Open(path.clone()),
+        _ => Args::Invalid,
+    }
+}
+
+/// Writes to `inner` until its reader goes away, as in `tradewind x | head`,
+/// and then discards the rest. The statements still to come have to run
+/// whether or not anyone reads their results.
+struct Output<W> {
+    inner: W,
+    closed: bool,
+}
+
+impl<W: Write> Output<W> {
+    fn attempt<T>(
+        &mut self,
+        if_closed: T,
+        action: impl FnOnce(&mut W) -> io::Result<T>,
+    ) -> io::Result<T> {
+        if self.closed {
+            return Ok(if_closed);
+        }
+        match action(&mut self.inner) {
+            Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {
+                self.closed = true;
+                Ok(if_closed)
+            }
+            result => result,
+        }
+    }
+}
+
+impl<W: Write> Write for Output<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.attempt(bytes.len(), |inner| inner.write(bytes))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.attempt((), W::flush)
+    }
+}
+
 /// Runs statements until the input ends. An error stops the run, unless the
-/// input is a terminal. Returns whether the run got to the end.
-fn run(db: &mut Database) -> io::Result<bool> {
-    let interactive = io::stdin().is_terminal();
-    let mut input = io::stdin().lock();
-    let mut output = io::BufWriter::new(io::stdout().lock());
+/// shell is interactive. Returns whether the run got to the end.
+fn run(
+    db: &mut Database,
+    mut input: impl BufRead,
+    mut output: impl Write,
+    errors: &mut impl Write,
+    interactive: bool,
+) -> io::Result<bool> {
     let mut splitter = Splitter::default();
+    let mut line = Vec::new();
     loop {
         if interactive {
             let prompt = if is_blank(&splitter.text) {
@@ -49,34 +131,49 @@ fn run(db: &mut Database) -> io::Result<bool> {
             output.write_all(prompt.as_bytes())?;
             output.flush()?;
         }
-        let mut line = String::new();
-        let at_end = input.read_line(&mut line)? == 0;
-        let mut statements = splitter.push(&line);
-        if at_end {
-            // The last statement doesn't need a semicolon.
-            statements.push(std::mem::take(&mut splitter.text));
+
+        line.clear();
+        if input.read_until(b'\n', &mut line)? == 0 {
+            if interactive {
+                writeln!(output)?;
+                output.flush()?;
+            }
+            // Running this could apply half of a script that was cut off, or
+            // something that the user decided not to finish.
+            let complete = is_blank(&splitter.text);
+            if !complete {
+                let _ = writeln!(
+                    errors,
+                    "the last statement was not run, because it doesn't end with a semicolon"
+                );
+            }
+            return Ok(complete || interactive);
         }
-        for sql in statements {
+        let Ok(text) = std::str::from_utf8(&line) else {
+            let _ = writeln!(errors, "a line was ignored, because it isn't valid UTF-8");
+            if interactive {
+                continue;
+            }
+            return Ok(false);
+        };
+
+        for sql in splitter.push(text) {
             if is_blank(&sql) {
                 continue;
             }
             match db.execute(sql.trim_start()) {
-                Ok(result) => print(&mut output, &result)?,
-                Err(e) => {
+                Ok(result) => {
+                    print(&mut output, &result)?;
+                    // Whoever sent the statement may be waiting for this.
                     output.flush()?;
-                    eprintln!("{e}");
+                }
+                Err(e) => {
+                    let _ = writeln!(errors, "{e}");
                     if !interactive {
                         return Ok(false);
                     }
                 }
             }
-        }
-        if at_end {
-            if interactive {
-                writeln!(output)?;
-            }
-            output.flush()?;
-            return Ok(true);
         }
     }
 }
@@ -138,7 +235,7 @@ fn print(output: &mut impl Write, result: &QueryResult) -> io::Result<()> {
 fn print_rows(output: &mut impl Write, columns: &[String], rows: &[Vec<Value>]) -> io::Result<()> {
     let cells: Vec<Vec<String>> = rows
         .iter()
-        .map(|row| row.iter().map(Value::to_string).collect())
+        .map(|row| row.iter().map(|value| escape(&value.to_string())).collect())
         .collect();
     let widths: Vec<usize> = columns
         .iter()
@@ -158,6 +255,24 @@ fn print_rows(output: &mut impl Write, columns: &[String], rows: &[Vec<Value>]) 
     writeln!(output, "({})", plural(rows.len() as u64))
 }
 
+/// Escapes the characters that could break up the table, or that a terminal
+/// would act on: control characters, line separators, and those that change
+/// the direction of text.
+fn escape(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for c in text.chars() {
+        let unsafe_to_print = c.is_control()
+            || matches!(c,
+                '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
+        if unsafe_to_print {
+            escaped.extend(c.escape_default());
+        } else {
+            escaped.push(c);
+        }
+    }
+    escaped
+}
+
 fn print_row(output: &mut impl Write, cells: &[String], widths: &[usize]) -> io::Result<()> {
     let padded: Vec<_> = cells
         .iter()
@@ -170,4 +285,62 @@ fn print_row(output: &mut impl Write, cells: &[String], widths: &[usize]) -> io:
 fn plural(count: u64) -> String {
     let noun = if count == 1 { "row" } else { "rows" };
     format!("{count} {noun}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Runs an interactive session on a new database, and returns its output,
+    /// its errors and the ids in table `t` afterwards.
+    fn session(name: &str, input: &[u8]) -> (String, String, String) {
+        let name = format!("tradewind-session-{}-{name}.db", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_file(&path);
+        let mut db = Database::open(&path).unwrap();
+        db.execute("CREATE TABLE t (id INTEGER)").unwrap();
+
+        let (mut output, mut errors) = (Vec::new(), Vec::new());
+        assert!(run(&mut db, input, &mut output, &mut errors, true).unwrap());
+        let rows = format!("{:?}", db.execute("SELECT id FROM t").unwrap());
+        drop(db);
+        std::fs::remove_file(&path).unwrap();
+        let text = |bytes| String::from_utf8(bytes).unwrap();
+        (text(output), text(errors), rows)
+    }
+
+    #[test]
+    fn a_session_continues_after_errors() {
+        let input = b"SELEC;\nINSERT INTO t VALUES\n\xE9\n(7);\n";
+        let (output, errors, rows) = session("errors", input);
+        assert!(errors.contains("syntax error"), "{errors}");
+        assert!(errors.contains("UTF-8"), "{errors}");
+        assert!(output.contains("Inserted 1 row."), "{output}");
+        assert!(rows.contains("[Integer(7)]"), "{rows}");
+    }
+
+    #[test]
+    fn ending_a_session_abandons_an_unfinished_statement() {
+        let (_, errors, rows) = session("unfinished", b"INSERT INTO t VALUES (7)\n");
+        assert!(errors.contains("was not run"), "{errors}");
+        assert!(rows.ends_with("rows: [] }"), "{rows}");
+    }
+
+    #[test]
+    fn arguments() {
+        let parse = |args: &[&str]| parse_args(args.iter().map(OsString::from).collect());
+        assert_eq!(parse(&["a.db"]), Args::Open("a.db".into()));
+        assert_eq!(parse(&["--", "--help"]), Args::Open("--help".into()));
+        assert_eq!(parse(&["--help"]), Args::Help);
+        assert_eq!(parse(&["-h"]), Args::Help);
+        for args in [&[][..], &["--version"], &["--"], &["a", "b"]] {
+            assert_eq!(parse(args), Args::Invalid, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn control_characters_are_escaped() {
+        assert_eq!(escape("a\nb\x1b[31m\u{202E}"), "a\\nb\\u{1b}[31m\\u{202e}");
+        assert_eq!(escape("h\u{e9}llo \\ 'x'"), "h\u{e9}llo \\ 'x'");
+    }
 }

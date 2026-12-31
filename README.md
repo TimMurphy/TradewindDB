@@ -52,7 +52,7 @@ Conditions can use comparisons, `IS [NOT] NULL`, `AND`, `OR`, `NOT` and parenthe
 
 ## Limits
 
-- **Don't keep data in it that you can't afford to lose.** A statement that fails changes nothing, but a crash or power loss while a statement is being written can corrupt the file.
+- **Don't keep data in it that you can't afford to lose.** A statement that fails changes nothing, but a crash, power loss or disk error while a statement is being written can corrupt the file.
 - A row can take up at most 1,000 bytes.
 - Only one program at a time can open a database file.
 

@@ -25,19 +25,18 @@ pub fn create(pager: &mut Pager) -> Result<PageNo> {
 /// An interior page on the way to a leaf, and the index of the child taken.
 type Step = (PageNo, usize);
 
-/// Goes from the root to a leaf, using `choose` to pick a child of each
-/// interior page. Returns the leaf and the steps that led to it.
+/// Goes from page `no` down to a leaf, using `choose` to pick a child of each
+/// interior page. Returns the leaf, and adds the steps taken to `path`.
 fn descend(
     pager: &mut Pager,
-    root: PageNo,
+    mut no: PageNo,
+    path: &mut Vec<Step>,
     choose: impl Fn(&Page) -> Result<usize>,
-) -> Result<(PageNo, Vec<Step>)> {
-    let mut path = Vec::new();
-    let mut no = root;
+) -> Result<PageNo> {
     loop {
         let page = pager.page(no)?;
         if node::kind(page)? == Kind::Leaf {
-            return Ok((no, path));
+            return Ok(no);
         }
         if path.len() == MAX_DEPTH {
             return Err(Error::corrupt("a tree is too deep"));
@@ -50,7 +49,7 @@ fn descend(
 
 /// The largest key in the tree.
 pub fn last_key(pager: &mut Pager, root: PageNo) -> Result<Option<u64>> {
-    let (leaf, _) = descend(pager, root, node::count)?;
+    let leaf = descend(pager, root, &mut Vec::new(), node::count)?;
     let page = pager.page(leaf)?;
     match node::count(page)? {
         0 => Ok(None),
@@ -66,7 +65,8 @@ pub fn insert(pager: &mut Pager, root: PageNo, key: u64, value: &[u8]) -> Result
             value.len()
         )));
     }
-    let (leaf, mut path) = descend(pager, root, |page| node::search(page, key))?;
+    let mut path = Vec::new();
+    let leaf = descend(pager, root, &mut path, |page| node::search(page, key))?;
     let page = pager.page(leaf)?;
     let index = node::search(page, key)?;
     if index < node::count(page)? && node::cell(page, index)?.0 == key {
@@ -172,17 +172,21 @@ fn grow(pager: &mut Pager, root: PageNo, split: &Split) -> Result<()> {
 
 /// Reads a tree's entries in key order.
 pub struct Cursor {
-    /// 0 at the end.
     leaf: PageNo,
+    /// The steps from the root to the leaf.
+    path: Vec<Step>,
+    /// The index in the leaf of the next entry.
     index: usize,
     last_key: Option<u64>,
 }
 
 impl Cursor {
     pub fn new(pager: &mut Pager, root: PageNo) -> Result<Cursor> {
-        let (leaf, _) = descend(pager, root, |_| Ok(0))?;
+        let mut path = Vec::new();
+        let leaf = descend(pager, root, &mut path, |_| Ok(0))?;
         Ok(Cursor {
             leaf,
+            path,
             index: 0,
             last_key: None,
         })
@@ -191,34 +195,49 @@ impl Cursor {
     /// Returns the next entry. The tree must not have changed since the
     /// cursor was made.
     pub fn next<'p>(&mut self, pager: &'p mut Pager) -> Result<Option<(u64, &'p [u8])>> {
-        loop {
-            if self.leaf == 0 {
-                return Ok(None);
-            }
-            let page = pager.page(self.leaf)?;
-            if node::kind(page)? != Kind::Leaf {
-                return Err(Error::corrupt("a leaf links to an interior page"));
-            }
-            let count = node::count(page)?;
-            if self.index < count {
-                break;
-            }
-            let next = node::link(page);
-            // Only a tree with no entries has an empty leaf. Together with
-            // the check on key order below, this rules out endless loops.
-            if count == 0 && next != 0 {
+        while self.index == node::count(pager.page(self.leaf)?)? {
+            // Only a tree with no entries has an empty leaf.
+            if self.index == 0 && !self.path.is_empty() {
                 return Err(Error::corrupt("a leaf is empty"));
             }
+            // The link alone would do in an undamaged file. Checking it
+            // against the interior pages makes sure that no leaf is missed.
+            let link = node::link(pager.page(self.leaf)?);
+            let next = self.next_leaf(pager)?;
+            if link != next.unwrap_or(0) {
+                return Err(Error::corrupt("a leaf has the wrong link"));
+            }
+            let Some(next) = next else {
+                return Ok(None);
+            };
             self.leaf = next;
             self.index = 0;
         }
         let (key, value) = node::cell(pager.page(self.leaf)?, self.index)?;
+        // This also rules out endless loops among damaged pages.
         if self.last_key.is_some_and(|last| last >= key) {
             return Err(Error::corrupt("keys are out of order"));
         }
         self.last_key = Some(key);
         self.index += 1;
         Ok(Some((key, value)))
+    }
+
+    /// Finds the leaf after the current one through the interior pages, and
+    /// moves the path to it. At the last leaf, returns `None` and leaves the
+    /// path alone.
+    fn next_leaf(&mut self, pager: &mut Pager) -> Result<Option<PageNo>> {
+        for depth in (0..self.path.len()).rev() {
+            let (no, index) = self.path[depth];
+            let page = pager.page(no)?;
+            if index < node::count(page)? {
+                let child = node::child(page, index + 1)?;
+                self.path.truncate(depth);
+                self.path.push((no, index + 1));
+                return descend(pager, child, &mut self.path, |_| Ok(0)).map(Some);
+            }
+        }
+        Ok(None)
     }
 }
 
@@ -302,6 +321,32 @@ mod tests {
     #[test]
     fn extreme_keys() {
         check(&[u64::MAX, 0, 5], 10);
+    }
+
+    #[test]
+    fn wrong_leaf_links_are_noticed() {
+        let file = TempFile::new();
+        let mut pager = Pager::open(file.path()).unwrap();
+        let root = create(&mut pager).unwrap();
+        for key in 0..20 {
+            insert(&mut pager, root, key, &[0; MAX_VALUE]).unwrap();
+        }
+        let first = Cursor::new(&mut pager, root).unwrap().leaf;
+        let second = node::link(pager.page(first).unwrap());
+        let third = node::link(pager.page(second).unwrap());
+        assert_ne!(third, 0);
+        for link in [0, first, third] {
+            node::set_link(pager.page_mut(first).unwrap(), link);
+            let mut cursor = Cursor::new(&mut pager, root).unwrap();
+            let error = loop {
+                match cursor.next(&mut pager) {
+                    Ok(Some(_)) => {}
+                    Ok(None) => panic!("link {link} went unnoticed"),
+                    Err(e) => break e,
+                }
+            };
+            assert!(matches!(error, Error::Corrupt(_)));
+        }
     }
 
     #[test]

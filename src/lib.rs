@@ -62,8 +62,10 @@ impl Database {
     /// Runs one SQL statement, which may end with a semicolon.
     ///
     /// When this returns `Ok`, any changes are on disk. If the statement
-    /// fails, it changes nothing, unless the failure was in writing to the
-    /// file: then the file may be damaged, and every later call fails.
+    /// fails, it changes nothing. The exception is a failure while writing to
+    /// the file: then every later call fails until the database is reopened,
+    /// and the file may be damaged. Running out of space to grow the file is
+    /// safe: the file keeps the data it had.
     pub fn execute(&mut self, sql: &str) -> Result<QueryResult> {
         self.pager.check_usable()?;
         let statement = sql::parse(sql)?;

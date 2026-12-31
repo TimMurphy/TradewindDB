@@ -9,7 +9,12 @@ TradewindDB is a database engine that supports SQL. It is written from scratch i
 ## Shape
 
 - TradewindDB is an embeddable Rust library, `tradewinddb`. A program opens a database file and runs SQL against it.
-- A small shell, `tradewind <file>`, runs SQL typed at a terminal or piped to it. Statements end with a semicolon. Piped input stops at the first error, with a non-zero exit status; at a terminal the shell carries on.
+- A small shell, `tradewind <file>`, runs SQL typed at a terminal or piped to it.
+  - Statements end with a semicolon. Text left over at the end of the input is reported and not run.
+  - Piped input stops at the first error, with a non-zero exit status. At a terminal the shell carries on. Unfinished statements and invalid UTF-8 count as errors.
+  - Each result is written out as soon as its statement finishes. If the reader of the output goes away, the remaining statements still run.
+  - Control characters in values, and characters that change the direction of text, are shown escaped.
+  - An argument that starts with a dash is an option, unless it follows `--`. `--help` is the only option.
 - A server may be added on top of the library later. It is not planned in detail.
 
 ## Dependencies
@@ -59,12 +64,15 @@ A thin slice through every layer: create a table, insert rows, query them, and f
 - A tree's root page never moves.
 - The catalog, which holds the table definitions, is itself a B+tree.
 - An encoded row can be at most 1,000 bytes. A larger row is refused with an error.
-- A damaged file never causes a panic. Damage to its structure produces an error, but there are no checksums, so a changed value inside a row can go unnoticed.
+- A damaged file never causes a panic. Damage that is noticed produces an error, and a scan checks that the leaf links agree with the interior pages. There are no checksums, so some damage, such as a changed value inside a row, can go unnoticed.
 
 ## Durability and access
 
-- A statement's changes stay in memory until it succeeds, and are then written and synced to disk. A statement that fails changes nothing.
-- A crash or power loss while a statement is being written can corrupt the file. A write-ahead log will close this gap in a later milestone.
+- A statement's changes stay in memory until it succeeds, and are then written and synced to disk. A statement that fails changes nothing, except as described below.
+- New pages are written and synced before any existing page is changed, so running out of space to grow the file leaves the existing data intact.
+- When a new database is created, its directory entry is synced too, on Unix.
+- After a write fails, the database has to be reopened.
+- A crash, power loss or write error while existing pages are being overwritten can corrupt the file. A write-ahead log will close this gap in a later milestone.
 - One `Database` at a time can have a file open. This is enforced with an exclusive file lock.
 
 ## Open questions
@@ -80,3 +88,4 @@ A thin slice through every layer: create a table, insert rows, query them, and f
 | --- | --- |
 | 2026-12-31 | First version: overview, components and open questions. |
 | 2027-01-01 | Decided: library first with a shell, no third-party crates, B+tree page storage. Added milestone 1, storage format, and durability and access. |
+| 2027-01-01 | Specified how the shell handles unfinished statements, closed output, control characters and options. Running out of space no longer damages existing data. |

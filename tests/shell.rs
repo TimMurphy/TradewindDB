@@ -1,11 +1,37 @@
 //! Tests of the `tradewind` shell, with its input piped in.
 
-use std::io::Write;
-use std::path::PathBuf;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+/// A path for a test's database, deleted when dropped.
+struct TempFile(PathBuf);
+
+impl TempFile {
+    fn new(name: &str) -> Self {
+        let name = format!("tradewind-shell-{}-{name}.db", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_file(&path);
+        TempFile(path)
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// An INSERT into `t (id INTEGER, name TEXT)` of rows numbered from 0.
+fn insert(rows: usize) -> String {
+    let values: Vec<_> = (0..rows).map(|i| format!("({i}, 'some text')")).collect();
+    format!("INSERT INTO t VALUES {};\n", values.join(", "))
+}
+
+const CREATE: &str = "CREATE TABLE t (id INTEGER, name TEXT);\n";
+
 /// Runs the shell. Returns its output, its errors and whether it succeeded.
-fn shell(path: &PathBuf, input: &str) -> (String, String, bool) {
+fn shell(path: &Path, input: &str) -> (String, String, bool) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_tradewind"))
         .arg(path)
         .stdin(Stdio::piped())
@@ -26,16 +52,15 @@ fn shell(path: &PathBuf, input: &str) -> (String, String, bool) {
 
 #[test]
 fn runs_piped_statements() {
-    let name = format!("tradewind-shell-{}.db", std::process::id());
-    let path = std::env::temp_dir().join(name);
-    let _ = std::fs::remove_file(&path);
+    let file = TempFile::new("script");
+    let path = &file.0;
 
     let script = "\
 -- Semicolons in comments; and strings don't end a statement.
 CREATE TABLE t (id INTEGER, -- the id; it's a number
                 name TEXT);
 INSERT INTO t VALUES (1, 'a;b'), (2, 'it''s; -- fine'); ;
-SELECT * FROM t WHERE id = 1; SELECT name FROM t
+SELECT * FROM t WHERE id = 1; SELECT name FROM t;
 -- the end
 ";
     let expected = "\
@@ -51,13 +76,100 @@ a;b
 it's; -- fine
 (2 rows)
 ";
-    assert_eq!(shell(&path, script), (expected.into(), String::new(), true));
+    assert_eq!(shell(path, script), (expected.into(), String::new(), true));
 
     // A new process finds the data, and stops at the first error.
     let script = "SELECT id FROM t WHERE id > 1;\nSELECT\n  * FORM t;\nSELECT id FROM t;";
     let expected = "id\n--\n2\n(1 row)\n";
     let error = "syntax error at line 2, column 5: expected FROM, found 'form'\n";
-    assert_eq!(shell(&path, script), (expected.into(), error.into(), false));
+    assert_eq!(shell(path, script), (expected.into(), error.into(), false));
+}
 
-    std::fs::remove_file(&path).unwrap();
+#[test]
+fn a_script_that_is_cut_off_is_an_error() {
+    let file = TempFile::new("cut-off");
+    let script = format!("{CREATE}INSERT INTO t VALUES (1, 'a'), (2, 'b')");
+    let (output, errors, success) = shell(&file.0, &script);
+    assert_eq!(output, "Table created.\n");
+    assert!(errors.contains("was not run"), "{errors}");
+    assert!(!success);
+    assert!(shell(&file.0, "SELECT * FROM t;").0.ends_with("(0 rows)\n"));
+}
+
+#[test]
+fn results_arrive_while_the_input_is_open() {
+    let file = TempFile::new("replies");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_tradewind"))
+        .arg(&file.0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(CREATE.as_bytes()).unwrap();
+    let mut reply = String::new();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    stdout.read_line(&mut reply).unwrap();
+    assert_eq!(reply, "Table created.\n");
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn statements_run_after_the_reader_has_gone() {
+    let file = TempFile::new("closed");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_tradewind"))
+        .arg(&file.0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(CREATE.as_bytes()).unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    stdout.read_exact(&mut [0]).unwrap();
+    drop(stdout);
+    let rest = format!(
+        "{}SELECT * FROM t;\nINSERT INTO t VALUES (-7, '');",
+        insert(2000)
+    );
+    stdin.write_all(rest.as_bytes()).unwrap();
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+    let (output, ..) = shell(&file.0, "SELECT id FROM t WHERE id = -7;");
+    assert!(output.ends_with("(1 row)\n"), "{output}");
+}
+
+/// Limits the size of files, which stands in for a full disk.
+#[cfg(unix)]
+#[test]
+fn running_out_of_space_keeps_the_existing_data() {
+    let limited_shell = |path: &Path, script: &str| {
+        let mut child = Command::new("sh")
+            // Ignoring the signal turns it into an error from the write.
+            // The limit is in units of 512 bytes, so this is 8 pages.
+            .args(["-c", "trap '' XFSZ; ulimit -f 64; exec \"$0\" \"$1\""])
+            .arg(env!("CARGO_BIN_EXE_tradewind"))
+            .arg(path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(script.as_bytes()).unwrap();
+        drop(stdin);
+        let output = child.wait_with_output().unwrap();
+        let errors = String::from_utf8(output.stderr).unwrap();
+        assert!(errors.starts_with("I/O error"), "{errors}");
+    };
+
+    let file = TempFile::new("full");
+    let (.., success) = shell(&file.0, &format!("{CREATE}{}", insert(100)));
+    assert!(success);
+    let before = std::fs::read(&file.0).unwrap();
+    limited_shell(&file.0, &insert(2000));
+    assert!(std::fs::read(&file.0).unwrap() == before);
+    let (output, errors, _) = shell(&file.0, "SELECT * FROM t;");
+    assert!(output.ends_with("(100 rows)\n"), "{output}{errors}");
 }
