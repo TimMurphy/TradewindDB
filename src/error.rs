@@ -1,0 +1,67 @@
+use std::fmt;
+use std::io;
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// Everything that can go wrong while using a database.
+#[derive(Debug)]
+pub enum Error {
+    /// The operating system reported a failure.
+    Io(io::Error),
+    /// Another `Database` has the file open.
+    Locked,
+    /// The file is not a database, or its contents are damaged.
+    Corrupt(String),
+    /// The SQL text could not be parsed. Line and column count from 1.
+    Syntax {
+        message: String,
+        line: usize,
+        column: usize,
+    },
+    /// The SQL is well formed but refers to something that does not fit the
+    /// schema, such as an unknown table.
+    Semantic(String),
+    /// A value or expression has the wrong type.
+    Type(String),
+    /// The request exceeds a limit of the engine.
+    Limit(String),
+}
+
+impl Error {
+    pub(crate) fn corrupt(message: impl Into<String>) -> Self {
+        Error::Corrupt(message.into())
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Io(e) => write!(f, "I/O error: {e}"),
+            Error::Locked => write!(f, "the database is already open elsewhere"),
+            Error::Corrupt(m) => write!(f, "invalid database file: {m}"),
+            Error::Syntax {
+                message,
+                line,
+                column,
+            } => write!(f, "syntax error at line {line}, column {column}: {message}"),
+            Error::Semantic(m) => write!(f, "{m}"),
+            Error::Type(m) => write!(f, "type error: {m}"),
+            Error::Limit(m) => write!(f, "limit exceeded: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Error::Io(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<io::Error> for Error {
+    fn from(e: io::Error) -> Self {
+        Error::Io(e)
+    }
+}
