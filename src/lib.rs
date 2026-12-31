@@ -27,6 +27,8 @@ mod catalog;
 mod error;
 mod exec;
 mod expr;
+#[cfg(test)]
+mod sim_disk;
 mod sql;
 mod storage;
 #[cfg(test)]
@@ -40,6 +42,7 @@ pub use exec::QueryResult;
 pub use value::{DataType, Value};
 
 use catalog::Catalog;
+use storage::disk::RealDisk;
 use storage::pager::Pager;
 
 /// An open database file.
@@ -54,7 +57,7 @@ pub struct Database {
 impl Database {
     /// Opens a database file, creating it if it doesn't exist.
     pub fn open(path: impl AsRef<Path>) -> Result<Database> {
-        let mut pager = Pager::open(path.as_ref())?;
+        let mut pager = Pager::open(Box::new(RealDisk::open(path.as_ref())?))?;
         let catalog = Catalog::load(&mut pager)?;
         Ok(Database { pager, catalog })
     }

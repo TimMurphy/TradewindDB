@@ -4,11 +4,9 @@
 //! [`Pager::rollback`] can undo everything since the last commit.
 
 use std::collections::{BTreeMap, HashMap};
-use std::fs::{File, OpenOptions, TryLockError};
-use std::io::{Read, Seek, SeekFrom, Write};
 use std::ops::RangeBounds;
-use std::path::{Path, PathBuf};
 
+use super::disk::{Disk, FileId};
 use crate::error::{Error, Result};
 
 pub const PAGE_SIZE: usize = 4096;
@@ -87,8 +85,7 @@ fn offset(page: PageNo) -> u64 {
 }
 
 pub struct Pager {
-    /// Locked for as long as it is open.
-    file: File,
+    disk: Box<dyn Disk>,
     header: Header,
     /// The header as of the last commit.
     committed: Header,
@@ -96,27 +93,16 @@ pub struct Pager {
     clean: HashMap<PageNo, Box<Page>>,
     /// Pages changed since the last commit, in the order to write them.
     dirty: BTreeMap<PageNo, Box<Page>>,
-    /// The path of a new database, until the first commit.
-    new_path: Option<PathBuf>,
+    /// Whether the database is new and nothing has been committed yet.
+    new: bool,
     /// Set if a commit failed, which can leave the file in an unknown state.
     failed: bool,
 }
 
 impl Pager {
-    /// Opens a database file, or creates it if it is missing or empty.
-    pub fn open(path: &Path) -> Result<Pager> {
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)?;
-        file.try_lock().map_err(|e| match e {
-            TryLockError::WouldBlock => Error::Locked,
-            TryLockError::Error(e) => Error::Io(e),
-        })?;
-
-        let length = file.metadata()?.len();
+    /// Opens a database, or creates it if its file is empty.
+    pub fn open(mut disk: Box<dyn Disk>) -> Result<Pager> {
+        let length = disk.length(FileId::Main)?;
         let header = if length == 0 {
             Header {
                 page_count: 1,
@@ -126,16 +112,16 @@ impl Pager {
             return Err(Error::corrupt("this is not a TradewindDB file"));
         } else {
             let mut page = [0; PAGE_SIZE];
-            file.read_exact(&mut page)?;
+            disk.read(FileId::Main, 0, &mut page)?;
             Header::decode(&page, length)?
         };
         Ok(Pager {
-            file,
+            disk,
             header,
             committed: header,
             clean: HashMap::new(),
             dirty: BTreeMap::new(),
-            new_path: (length == 0).then(|| path.to_path_buf()),
+            new: length == 0,
             failed: false,
         })
     }
@@ -206,7 +192,7 @@ impl Pager {
             return Err(e.into());
         }
         self.committed = self.header;
-        self.new_path = None;
+        self.new = false;
         for (no, page) in std::mem::take(&mut self.dirty) {
             self.cache(no, page);
         }
@@ -228,8 +214,7 @@ impl Pager {
 
     fn read(&mut self, no: PageNo) -> Result<Box<Page>> {
         let mut page = Box::new([0; PAGE_SIZE]);
-        self.file.seek(SeekFrom::Start(offset(no)))?;
-        self.file.read_exact(&mut page[..])?;
+        self.disk.read(FileId::Main, offset(no), &mut page[..])?;
         Ok(page)
     }
 
@@ -249,69 +234,46 @@ impl Pager {
         if self.header.page_count > first_new
             && let Err(e) = self
                 .write_pages(first_new..)
-                .and_then(|()| self.file.sync_all())
+                .and_then(|()| self.disk.sync(FileId::Main))
         {
             // The committed pages are intact. Giving back the space is only
             // tidying up, except that a new database has to be left empty.
-            let length = match self.new_path {
-                Some(_) => 0,
-                None => offset(first_new),
-            };
-            let _ = self.file.set_len(length);
+            let length = if self.new { 0 } else { offset(first_new) };
+            let _ = self.disk.truncate(FileId::Main, length);
             return Err(e);
         }
 
         self.write_pages(..first_new)?;
-        self.file.seek(SeekFrom::Start(0))?;
-        self.file.write_all(&self.header.encode()[..])?;
-        self.file.sync_all()?;
-        match &self.new_path {
-            Some(path) => sync_directory_of(path),
-            None => Ok(()),
+        self.disk
+            .write(FileId::Main, 0, &self.header.encode()[..])?;
+        self.disk.sync(FileId::Main)?;
+        if self.new {
+            self.disk.sync_directory()?;
         }
+        Ok(())
     }
 
     fn write_pages(&mut self, range: impl RangeBounds<PageNo>) -> std::io::Result<()> {
         for (no, page) in self.dirty.range(range) {
-            self.file.seek(SeekFrom::Start(offset(*no)))?;
-            self.file.write_all(&page[..])?;
+            self.disk.write(FileId::Main, offset(*no), &page[..])?;
         }
         Ok(())
     }
 }
 
-/// Makes a new file's directory entry durable. Syncing the file doesn't.
-#[cfg(unix)]
-fn sync_directory_of(path: &Path) -> std::io::Result<()> {
-    use std::io::ErrorKind;
-
-    // Resolving the path first finds the right directory for a symbolic link.
-    let path = path.canonicalize()?;
-    let Some(directory) = path.parent() else {
-        return Ok(());
-    };
-    match File::open(directory)?.sync_all() {
-        // Some file systems have no such operation.
-        Err(e) if matches!(e.kind(), ErrorKind::InvalidInput | ErrorKind::Unsupported) => Ok(()),
-        result => result,
-    }
-}
-
-/// Only Unix lets a program sync a directory.
-#[cfg(not(unix))]
-fn sync_directory_of(_: &Path) -> std::io::Result<()> {
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_util::TempFile;
+    use crate::sim_disk::{Fault, SimDisk};
+
+    fn open(disk: &SimDisk) -> Pager {
+        Pager::open(Box::new(disk.clone())).unwrap()
+    }
 
     #[test]
     fn commit_keeps_changes_and_rollback_drops_them() {
-        let file = TempFile::new();
-        let mut pager = Pager::open(file.path()).unwrap();
+        let disk = SimDisk::new();
+        let mut pager = open(&disk);
         let no = pager.allocate().unwrap();
         pager.set_catalog_root(no);
         pager.page_mut(no).unwrap()[0] = 1;
@@ -324,17 +286,17 @@ mod tests {
         assert!(matches!(pager.page(extra), Err(Error::Corrupt(_))));
 
         drop(pager);
-        let mut pager = Pager::open(file.path()).unwrap();
+        let mut pager = open(&disk);
         assert_eq!(pager.catalog_root(), no);
         assert_eq!(pager.page(no).unwrap()[0], 1);
     }
 
     #[test]
     fn a_failed_commit_makes_the_pager_unusable() {
-        let file = TempFile::new();
-        let mut pager = Pager::open(file.path()).unwrap();
+        let disk = SimDisk::new();
+        let mut pager = open(&disk);
         pager.allocate().unwrap();
-        pager.file = File::open(file.path()).unwrap(); // read-only
+        disk.set_fault(disk.operations(), Fault::Error);
         assert!(matches!(pager.commit(), Err(Error::Io(_))));
         assert!(matches!(pager.check_usable(), Err(Error::Io(_))));
     }
