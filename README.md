@@ -8,20 +8,30 @@ This project is at an early stage. It can create tables, insert rows and query t
 
 The `tradewind` shell runs SQL against a database file, and creates the file if needed:
 
-```console
-$ cargo run --bin tradewind -- ports.db
-tradewind> CREATE TABLE ports (name TEXT NOT NULL, depth INTEGER);
+```bash
+cargo run -q --bin tradewind -- ports.db <<'SQL'
+CREATE TABLE ports (name TEXT NOT NULL, depth INTEGER);
+INSERT INTO ports VALUES ('Lisbon', 17), ('Macau', 4);
+SELECT name FROM ports WHERE depth > 10;
+SQL
+```
+
+This prints:
+
+```text
 Table created.
-tradewind> INSERT INTO ports VALUES ('Lisbon', 17), ('Macau', 4);
 Inserted 2 rows.
-tradewind> SELECT name FROM ports WHERE depth > 10;
 name
 ------
 Lisbon
 (1 row)
 ```
 
-Press Ctrl+D to leave. You can also pipe a script to it.
+To type SQL at a prompt instead, start the shell on its own, and press Ctrl+D to leave:
+
+```bash
+cargo run -q --bin tradewind -- ports.db
+```
 
 From Rust:
 
