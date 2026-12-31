@@ -6,3 +6,4 @@ pub mod disk;
 mod node;
 pub mod pager;
 pub mod row;
+mod wal;

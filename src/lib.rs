@@ -24,6 +24,8 @@
 #![forbid(unsafe_code)]
 
 mod catalog;
+#[cfg(test)]
+mod crash_tests;
 mod error;
 mod exec;
 mod expr;
@@ -42,7 +44,7 @@ pub use exec::QueryResult;
 pub use value::{DataType, Value};
 
 use catalog::Catalog;
-use storage::disk::RealDisk;
+use storage::disk::{Disk, RealDisk};
 use storage::pager::Pager;
 
 /// An open database file.
@@ -55,32 +57,52 @@ pub struct Database {
 }
 
 impl Database {
-    /// Opens a database file, creating it if it doesn't exist.
+    /// Opens a database file, creating it if it doesn't exist. If the last
+    /// program to use it crashed, this recovers all that was committed.
     pub fn open(path: impl AsRef<Path>) -> Result<Database> {
-        let mut pager = Pager::open(Box::new(RealDisk::open(path.as_ref())?))?;
+        Database::open_on(Box::new(RealDisk::open(path.as_ref())?))
+    }
+
+    fn open_on(disk: Box<dyn Disk>) -> Result<Database> {
+        let mut pager = Pager::open(disk)?;
         let catalog = Catalog::load(&mut pager)?;
         Ok(Database { pager, catalog })
     }
 
     /// Runs one SQL statement, which may end with a semicolon.
     ///
-    /// When this returns `Ok`, any changes are on disk. If the statement
-    /// fails, it changes nothing. The exception is a failure while writing to
-    /// the file: then every later call fails until the database is reopened,
-    /// and the file may be damaged. Running out of space to grow the file is
-    /// safe: the file keeps the data it had.
+    /// When this returns `Ok`, any changes are durable: they survive a crash
+    /// or a power failure. If the statement fails, it changes nothing. After
+    /// some disk errors, every later call fails until the database is
+    /// reopened, which recovers all that was committed.
     pub fn execute(&mut self, sql: &str) -> Result<QueryResult> {
         self.pager.check_usable()?;
         let statement = sql::parse(sql)?;
-        match exec::execute(&mut self.pager, &mut self.catalog, statement) {
-            Ok(result) => {
-                self.pager.commit()?;
-                Ok(result)
-            }
-            Err(e) => {
-                self.pager.rollback();
-                Err(e)
-            }
+        let result = exec::execute(&mut self.pager, &mut self.catalog, statement)
+            .and_then(|result| self.commit().map(|()| result));
+        if result.is_err() {
+            self.rollback();
         }
+        result
+    }
+
+    fn commit(&mut self) -> Result<()> {
+        self.pager.commit()?;
+        self.catalog.commit();
+        Ok(())
+    }
+
+    fn rollback(&mut self) {
+        self.pager.rollback();
+        self.catalog.rollback();
+    }
+
+    /// Closes the database, and reports any problem in doing so.
+    ///
+    /// Dropping a `Database` closes it too, but ignores problems. No committed
+    /// data is lost either way: what could not be finished is done the next
+    /// time that the database is opened.
+    pub fn close(mut self) -> Result<()> {
+        self.pager.close()
     }
 }

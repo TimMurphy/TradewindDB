@@ -57,11 +57,11 @@ A thin slice through every layer: create a table, insert rows, query them, and f
 
 ### Deferred
 
-`UPDATE`, `DELETE`, `DROP`, primary keys, secondary indexes, `ORDER BY`, `LIMIT`, joins, aggregates, arithmetic, `BEGIN`/`COMMIT`, the write-ahead log and concurrent access.
+`UPDATE`, `DELETE`, `DROP`, primary keys, secondary indexes, `ORDER BY`, `LIMIT`, joins, aggregates, arithmetic, `BEGIN`/`COMMIT` and concurrent access.
 
 ## Storage format
 
-- A database is one file of 4,096-byte pages. Integers are little-endian.
+- A database is one file of 4,096-byte pages, with a second file for the write-ahead log while it is in use. Integers are little-endian.
 - Page 0 is the header: magic bytes, format version, page size, page count, the root page of the catalog, a random database id and a checksum. A file with the wrong magic, version or page size is refused.
 - The format version is 2. Files of version 1 are refused with advice to recreate them.
 - Every page has a CRC-32C checksum of its number and contents, which is checked whenever the page is read from disk. It is in the last 4 bytes, except in page 0, where it follows the header so that both are in one disk sector.
@@ -72,18 +72,31 @@ A thin slice through every layer: create a table, insert rows, query them, and f
 - An encoded row can be at most 1,000 bytes. A larger row is refused with an error.
 - A damaged file never causes a panic. Damage produces an error when the page it is in is read. A scan also checks that the leaf links agree with the interior pages.
 
+## Write-ahead log
+
+- The log is a second file, named after the database with `-wal` added. It is beside the real file when the database is opened through a symbolic link. It is created by the first commit that changes something, so the directory has to be writable.
+- The log starts with a header: magic bytes, format version, page size, the database's id, a random generation number and a checksum.
+- Frames follow, one for each page that a commit writes: the page number, whether it is the commit's last frame, the commit's number, the log's generation, a checksum and the page.
+- A commit appends its changed pages, then syncs the log once. The first commit after opening also syncs the main file and the directory, in case the last program was killed before it did.
+- If a commit can't be written, because the disk is full for example, the log is cut back to where it was and synced. The commit's changes are undone and the database stays usable. If that fails, or any sync does, the database has to be reopened.
+- A checkpoint copies the newest version of each page in the log to the main file, syncs it, and then empties the log. It happens when the log passes 4 MiB, when a database is opened, and when it is closed, which also removes the log. If a checkpoint fails, the log is kept and the next commit tries again.
+
+## Recovery
+
+- Opening a database applies every complete commit in its log. An unfinished one is dropped.
+- Each commit is synced before the next starts, so only the last can be unfinished. If a valid frame of a later commit follows an invalid one, the log is damaged, and opening the database fails rather than losing commits silently. Damage to the last commit can't be told from an unfinished one.
+- A log with commits from another database is refused. So is one beside a new, empty database, which would have been left behind by a deleted one.
+
 ## Durability and access
 
-- A statement's changes stay in memory until it succeeds, and are then written and synced to disk. A statement that fails changes nothing, except as described below.
-- New pages are written and synced before any existing page is changed, so running out of space to grow the file leaves the existing data intact.
-- When a new database is created, its directory entry is synced too, on Unix.
-- After a write fails, the database has to be reopened.
-- A crash, power loss or write error while existing pages are being overwritten can corrupt the file. A write-ahead log will close this gap in a later milestone.
+- A statement's changes stay in memory until it succeeds, and then go to the log. A statement that fails changes nothing.
+- When a statement returns success, its changes survive a crash or a power failure, as far as the operating system and the drive honor a sync. After a crash, each commit is there completely or not at all.
+- This relies on the drive writing each 512-byte sector completely or not at all.
+- A new database is written straight to the main file, with the header last.
 - One `Database` at a time can have a file open. This is enforced with an exclusive file lock.
 
 ## Open questions
 
-- How does the write-ahead log work, how does the engine recover after a crash, and what does it guarantee about committed data?
 - How many readers and writers can work at once, and how are their transactions isolated?
 - How are rows larger than the 1,000-byte limit stored?
 
@@ -96,3 +109,4 @@ A thin slice through every layer: create a table, insert rows, query them, and f
 | 2027-01-01 | Specified how the shell handles unfinished statements, closed output, control characters and options. Running out of space no longer damages existing data. |
 | 2027-01-01 | Added platforms: tested on Linux, macOS and Windows for every pull request. |
 | 2027-01-01 | Every page has a checksum. Format version 2, which replaces version 1. |
+| 2027-01-01 | Added the write-ahead log and recovery, which close the gap in which a crash could corrupt a database. |

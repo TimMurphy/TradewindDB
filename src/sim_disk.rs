@@ -1,9 +1,8 @@
 //! A simulated disk for tests, which can crash or fail at any operation.
 //!
 //! It keeps what has been synced apart from what hasn't. After a crash, any
-//! mixture of the unsynced changes may have survived: each 512-byte sector
-//! of each write by itself, in no particular order. Sectors are atomic, as
-//! real drives promise.
+//! mixture of the unsynced changes may have survived, down to the separate
+//! 512-byte sectors of a write. Sectors are atomic, as real drives promise.
 
 use std::collections::HashMap;
 use std::io;
@@ -28,7 +27,11 @@ pub enum Fault {
 pub enum Survival {
     None,
     All,
-    Random(u64),
+    /// Each sector of each write by itself, chosen with this seed.
+    Sectors(u64),
+    /// Each write as a whole, chosen with this seed. Complete pages in the
+    /// wrong combination are the hardest to notice.
+    Writes(u64),
 }
 
 #[derive(Debug, Clone)]
@@ -53,7 +56,7 @@ struct State {
     log: SimFile,
     /// How many operations that change something there have been.
     operations: u64,
-    fault: Option<(u64, Fault)>,
+    faults: Vec<(u64, Fault)>,
     crashed: bool,
 }
 
@@ -72,8 +75,8 @@ impl State {
         if self.crashed {
             return Err(io::Error::other("simulated crash"));
         }
-        match self.fault {
-            Some((at, fault)) if at == number => {
+        match self.faults.iter().find(|(at, _)| *at == number) {
+            Some(&(_, fault)) => {
                 self.crashed = fault == Fault::Crash;
                 Err(io::Error::other(format!("simulated {fault:?}")))
             }
@@ -94,14 +97,31 @@ impl SimDisk {
         disk
     }
 
+    /// A disk with these files, all synced. An empty log doesn't exist.
+    pub fn with_content(main: Vec<u8>, log: Vec<u8>) -> SimDisk {
+        let file = |content: Vec<u8>, exists| SimFile {
+            exists,
+            synced: content.clone(),
+            content,
+            unsynced: Vec::new(),
+            exists_synced: exists,
+        };
+        let has_log = !log.is_empty();
+        SimDisk(Arc::new(Mutex::new(State {
+            main: file(main, true),
+            log: file(log, has_log),
+            ..State::default()
+        })))
+    }
+
     fn state(&self) -> MutexGuard<'_, State> {
         self.0.lock().unwrap()
     }
 
     /// Makes something go wrong at the operation with this number, counting
-    /// from 0 at the last restart.
+    /// from 0 at the last restart. There can be several faults.
     pub fn set_fault(&self, operation: u64, fault: Fault) {
-        self.state().fault = Some((operation, fault));
+        self.state().faults.push((operation, fault));
     }
 
     pub fn operations(&self) -> u64 {
@@ -121,17 +141,27 @@ impl SimDisk {
         self.state().file(file).content[offset] = byte;
     }
 
-    /// The disk after a crash and a restart.
+    /// Lets the disk be used again after a crash that turns out to have been
+    /// of the program only. The operating system still has all its writes,
+    /// but those that weren't synced can still be lost.
+    pub fn revive(&self) {
+        let mut state = self.state();
+        state.crashed = false;
+        state.faults.clear();
+        state.operations = 0;
+    }
+
+    /// The disk after a power failure and a restart.
     pub fn restart(&self, survival: Survival) -> SimDisk {
         let state = self.state();
         let mut random = Random::new(match survival {
-            Survival::Random(seed) => seed,
+            Survival::Sectors(seed) | Survival::Writes(seed) => seed,
             _ => 0,
         });
         let mut survives = || match survival {
             Survival::None => false,
             Survival::All => true,
-            Survival::Random(_) => random.below(2) == 0,
+            Survival::Sectors(_) | Survival::Writes(_) => random.below(2) == 0,
         };
         let mut restart = |file: &SimFile| {
             let exists = if survives() {
@@ -145,6 +175,11 @@ impl SimDisk {
                     Change::Truncate(length) => {
                         if survives() {
                             content.resize(*length as usize, 0);
+                        }
+                    }
+                    Change::Write(offset, bytes) if matches!(survival, Survival::Writes(_)) => {
+                        if survives() {
+                            write(&mut content, *offset, bytes);
                         }
                     }
                     Change::Write(offset, bytes) => {
