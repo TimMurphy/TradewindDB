@@ -21,6 +21,10 @@ TradewindDB is a database engine that supports SQL. It is written from scratch i
 
 "From scratch" means no third-party crates at all, including for tests and the shell. Only the Rust standard library is used. The code contains no `unsafe`.
 
+## Platforms
+
+TradewindDB runs on Linux, macOS and Windows. Every pull request, and every push to `main`, is tested on all three with the current stable Rust, and has to pass `cargo fmt --check` and `cargo clippy` without warnings.
+
 ## Components
 
 The engine is made up of four parts, each built from scratch.
@@ -89,3 +93,4 @@ A thin slice through every layer: create a table, insert rows, query them, and f
 | 2026-12-31 | First version: overview, components and open questions. |
 | 2027-01-01 | Decided: library first with a shell, no third-party crates, B+tree page storage. Added milestone 1, storage format, and durability and access. |
 | 2027-01-01 | Specified how the shell handles unfinished statements, closed output, control characters and options. Running out of space no longer damages existing data. |
+| 2027-01-01 | Added platforms: tested on Linux, macOS and Windows for every pull request. |
