@@ -4,6 +4,9 @@
 
 mod error;
 mod sql;
+mod storage;
+#[cfg(test)]
+mod test_util;
 mod value;
 
 pub use error::{Error, Result};
