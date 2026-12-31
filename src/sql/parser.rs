@@ -140,6 +140,10 @@ impl Parser<'_> {
             self.insert()
         } else if self.accept_word("select") {
             self.select()
+        } else if self.accept_word("update") {
+            self.update()
+        } else if self.accept_word("delete") {
+            self.delete()
         } else {
             Err(self.expected("a statement such as CREATE, INSERT, SELECT or BEGIN"))
         }
@@ -199,16 +203,44 @@ impl Parser<'_> {
         };
         self.expect_word("from")?;
         let table = self.identifier("a table name")?;
-        let filter = if self.accept_word("where") {
-            Some(self.expr()?)
-        } else {
-            None
-        };
+        let filter = self.filter()?;
         Ok(Statement::Select {
             columns,
             table,
             filter,
         })
+    }
+
+    fn update(&mut self) -> Result<Statement> {
+        let table = self.identifier("a table name")?;
+        self.expect_word("set")?;
+        let changes = self.list(|p| {
+            let column = p.identifier("a column name")?;
+            p.expect(&Token::Eq)?;
+            Ok((column, p.expr()?))
+        })?;
+        let filter = self.filter()?;
+        Ok(Statement::Update {
+            table,
+            changes,
+            filter,
+        })
+    }
+
+    fn delete(&mut self) -> Result<Statement> {
+        self.expect_word("from")?;
+        let table = self.identifier("a table name")?;
+        let filter = self.filter()?;
+        Ok(Statement::Delete { table, filter })
+    }
+
+    /// Parses a WHERE clause, if there is one.
+    fn filter(&mut self) -> Result<Option<Expr>> {
+        if self.accept_word("where") {
+            self.expr().map(Some)
+        } else {
+            Ok(None)
+        }
     }
 
     // Expressions, from the loosest binding operator to the tightest:
@@ -367,6 +399,36 @@ mod tests {
                 column,
             }) => (message, line, column),
             other => panic!("{sql}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn update_and_delete() {
+        assert_eq!(
+            parse("UPDATE t SET a = 1, set = a = 2 WHERE a = 3;").unwrap(),
+            Statement::Update {
+                table: "t".into(),
+                changes: vec![("a".into(), int(1)), ("set".into(), eq(col("a"), int(2)))],
+                filter: Some(eq(col("a"), int(3))),
+            }
+        );
+        assert_eq!(
+            parse("delete from t").unwrap(),
+            Statement::Delete {
+                table: "t".into(),
+                filter: None,
+            }
+        );
+        for (sql, expected) in [
+            ("UPDATE t a = 1", "expected SET, found 'a'"),
+            ("UPDATE t SET a 1", "expected '=', found '1'"),
+            ("DELETE t", "expected FROM, found 't'"),
+            (
+                "DELETE FROM t a = 1",
+                "expected the end of the statement, found 'a'",
+            ),
+        ] {
+            assert_eq!(error(sql).0, expected);
         }
     }
 

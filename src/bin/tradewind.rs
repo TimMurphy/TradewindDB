@@ -253,6 +253,8 @@ fn print(output: &mut impl Write, result: &QueryResult) -> io::Result<()> {
         QueryResult::RolledBack => writeln!(output, "Transaction rolled back."),
         QueryResult::Created => writeln!(output, "Table created."),
         QueryResult::Inserted(count) => writeln!(output, "Inserted {}.", plural(*count)),
+        QueryResult::Updated(count) => writeln!(output, "Updated {}.", plural(*count)),
+        QueryResult::Deleted(count) => writeln!(output, "Deleted {}.", plural(*count)),
         QueryResult::Rows { columns, rows } => print_rows(output, columns, rows),
     }
 }

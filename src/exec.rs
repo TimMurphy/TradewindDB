@@ -4,7 +4,7 @@ use crate::catalog::{self, Catalog, Table};
 use crate::error::{Error, Result};
 use crate::expr;
 use crate::sql::ast::{Expr, Statement};
-use crate::storage::btree::Cursor;
+use crate::storage::btree::{self, Cursor};
 use crate::storage::pager::Pager;
 use crate::storage::row;
 use crate::value::{DataType, Value};
@@ -22,6 +22,10 @@ pub enum QueryResult {
     Created,
     /// This many rows were inserted.
     Inserted(u64),
+    /// This many rows matched an `UPDATE`, whether or not their values changed.
+    Updated(u64),
+    /// This many rows were deleted.
+    Deleted(u64),
     /// The rows a query found.
     Rows {
         columns: Vec<String>,
@@ -51,6 +55,12 @@ pub fn execute(
             table,
             filter,
         } => select(pager, catalog.table(&table)?, columns, filter),
+        Statement::Update {
+            table,
+            changes,
+            filter,
+        } => update(pager, catalog.table(&table)?, changes, filter),
+        Statement::Delete { table, filter } => delete(pager, catalog.table(&table)?, filter),
     }
 }
 
@@ -100,7 +110,12 @@ fn build_row(table: &Table, targets: &[usize], exprs: Vec<Expr>) -> Result<Vec<V
         let value = expr::bind_as(value, column.data_type, &user, &no_columns)?;
         row[index] = expr::evaluate(&value, &[])?;
     }
-    for (column, value) in table.columns.iter().zip(&row) {
+    check_not_null(table, &row)?;
+    Ok(row)
+}
+
+fn check_not_null(table: &Table, row: &[Value]) -> Result<()> {
+    for (column, value) in table.columns.iter().zip(row) {
         if column.not_null && *value == Value::Null {
             return Err(Error::Constraint(format!(
                 "column '{}' can't be NULL",
@@ -108,7 +123,7 @@ fn build_row(table: &Table, targets: &[usize], exprs: Vec<Expr>) -> Result<Vec<V
             )));
         }
     }
-    Ok(row)
+    Ok(())
 }
 
 fn select(
@@ -122,17 +137,73 @@ fn select(
         .iter()
         .map(|name| table.column_index(name))
         .collect::<Result<Vec<_>>>()?;
-    let resolve = |name: &str| {
-        let index = table.column_index(name)?;
-        Ok((index, table.columns[index].data_type))
-    };
-    let filter = filter
-        .map(|f| expr::bind_as(f, DataType::Boolean, "WHERE", &resolve))
-        .transpose()?;
-
     let mut rows = Vec::new();
+    scan(pager, table, filter, |_, row| {
+        rows.push(indexes.iter().map(|&i| row[i].clone()).collect());
+        Ok(())
+    })?;
+    Ok(QueryResult::Rows { columns, rows })
+}
+
+fn update(
+    pager: &mut Pager,
+    table: &Table,
+    changes: Vec<(String, Expr)>,
+    filter: Option<Expr>,
+) -> Result<QueryResult> {
+    let mut bound: Vec<(usize, Expr<usize>)> = Vec::with_capacity(changes.len());
+    for (name, value) in changes {
+        let index = table.column_index(&name)?;
+        if bound.iter().any(|&(i, _)| i == index) {
+            return Err(Error::Semantic(format!("column '{name}' is set twice")));
+        }
+        let user = format!("column '{name}'");
+        let data_type = table.columns[index].data_type;
+        let value = expr::bind_as(value, data_type, &user, &|name| table.resolve(name))?;
+        bound.push((index, value));
+    }
+
+    // Changed only after the scan, which needs the tree to stay as it is.
+    let mut rows = Vec::new();
+    scan(pager, table, filter, |key, row| {
+        let mut new = row.to_vec();
+        for (index, value) in &bound {
+            new[*index] = expr::evaluate(value, row)?;
+        }
+        check_not_null(table, &new)?;
+        rows.push((key, row::encode(&new)?));
+        Ok(())
+    })?;
+    for (key, row) in &rows {
+        btree::replace(pager, table.root, *key, row)?;
+    }
+    Ok(QueryResult::Updated(rows.len() as u64))
+}
+
+fn delete(pager: &mut Pager, table: &Table, filter: Option<Expr>) -> Result<QueryResult> {
+    let mut keys = Vec::new();
+    scan(pager, table, filter, |key, _| {
+        keys.push(key);
+        Ok(())
+    })?;
+    for &key in &keys {
+        btree::remove(pager, table.root, key)?;
+    }
+    Ok(QueryResult::Deleted(keys.len() as u64))
+}
+
+/// Calls `found` with the key and values of each row that meets the condition.
+fn scan(
+    pager: &mut Pager,
+    table: &Table,
+    filter: Option<Expr>,
+    mut found: impl FnMut(u64, &[Value]) -> Result<()>,
+) -> Result<()> {
+    let filter = filter
+        .map(|f| expr::bind_as(f, DataType::Boolean, "WHERE", &|name| table.resolve(name)))
+        .transpose()?;
     let mut cursor = Cursor::new(pager, table.root)?;
-    while let Some((_, bytes)) = cursor.next(pager)? {
+    while let Some((key, bytes)) = cursor.next(pager)? {
         let row = row::decode(bytes)?;
         check_stored_row(table, &row)?;
         if let Some(filter) = &filter
@@ -140,9 +211,9 @@ fn select(
         {
             continue;
         }
-        rows.push(indexes.iter().map(|&i| row[i].clone()).collect());
+        found(key, &row)?;
     }
-    Ok(QueryResult::Rows { columns, rows })
+    Ok(())
 }
 
 /// Makes sure that a row from the file fits its table.

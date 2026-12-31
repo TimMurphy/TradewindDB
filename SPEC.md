@@ -1,6 +1,6 @@
 # TradewindDB specification
 
-This is the record of what TradewindDB should do. It describes intent; work is delivered in milestones, and the current one is described under "Milestone 2".
+This is the record of what TradewindDB should do. It describes intent; work is delivered in milestones, and the current one is described under "Milestone 3".
 
 ## Overview
 
@@ -58,7 +58,7 @@ A thin slice through every layer: create a table, insert rows, query them, and f
 
 ### Deferred
 
-`UPDATE`, `DELETE`, `DROP`, primary keys, secondary indexes, `ORDER BY`, `LIMIT`, joins, aggregates, arithmetic and concurrent access.
+`DROP`, primary keys, secondary indexes, `ORDER BY`, `LIMIT`, joins, aggregates, arithmetic and concurrent access.
 
 ## Milestone 2
 
@@ -73,16 +73,25 @@ Changes survive a crash, through a write-ahead log, and can be grouped into tran
 - A transaction that is open when the database is closed is rolled back.
 - The pages that a transaction changes are held in memory until it ends.
 
+## Milestone 3
+
+Rows can be changed and deleted.
+
+- `UPDATE t SET col = expr, ... [WHERE expr]`. The expressions see the row as it was before the update. Setting a column twice is an error. The new row is checked for types, `NOT NULL` and size, as in an `INSERT`.
+- `DELETE FROM t [WHERE expr]`
+- Both report how many rows matched, whether or not an update changed their values. If one row fails, the statement changes nothing.
+
 ## Storage format
 
 - By convention, the name of a database file ends in `.tradewind`. This isn't enforced.
 - A database is one file of 4,096-byte pages, with a second file for the write-ahead log while it is in use. Integers are little-endian.
-- Page 0 is the header: magic bytes, format version, page size, page count, the root page of the catalog, a random id that every checkpoint changes, and a checksum. A file with the wrong magic, version or page size is refused.
-- The format version is 2. Files of version 1 are refused with advice to recreate them.
+- Page 0 is the header: magic bytes, format version, page size, page count, the root page of the catalog, a random id that every checkpoint changes, a checksum, the first free page, and a counter that changes with every table definition. A file with the wrong magic, version or page size is refused.
+- The format version is 3. Files of version 2 can still be opened, and are upgraded when their header is next written. Files of version 1 are refused with advice to recreate them.
 - Every page has a CRC-32C checksum of its number and contents, which is checked whenever the page is read from disk. It is in the last 4 bytes, except in page 0, where it follows the header so that both are in one disk sector.
 - Every table is a B+tree, and indexes will be too. Leaf pages hold keys and rows and link to the next leaf. Interior pages hold keys and child page numbers.
 - A table's rows are keyed by hidden, increasing 64-bit ids.
 - A tree's root page never moves.
+- A page that becomes empty is taken out of its tree, except for the root, and put on the list of free pages. New pages are taken from that list first. Pages that are only partly empty aren't merged, and the file never gets shorter.
 - The catalog, which holds the table definitions, is itself a B+tree.
 - An encoded row can be at most 1,000 bytes. A larger row is refused with an error.
 - A damaged file never causes a panic. Damage produces an error when the page it is in is read. A scan also checks that the leaf links agree with the interior pages.
@@ -118,7 +127,6 @@ Changes survive a crash, through a write-ahead log, and can be grouped into tran
 
 Decided, but not finished:
 
-- **Milestone 3** adds `UPDATE` and `DELETE`, which reuse the space that they free.
 - **Milestone 4** adds concurrency:
   - Many readers and writers can use a database at once, from threads of one program and from separate programs. They only conflict when they change the same row.
   - A transaction sees a snapshot of the database from its `BEGIN`, plus its own changes.
@@ -146,3 +154,5 @@ Decided, but not finished:
 | 2027-01-01 | Decided the direction for concurrency: many readers and writers, in separate programs too, that conflict only on the same row. |
 | 2027-01-01 | Database names end in `.tradewind` by convention, and the write-ahead log's name is the database's with `-log` added. A file with that name that isn't a log is left alone. |
 | 2027-01-01 | Planned milestones 3 and 4. Concurrent transactions get snapshots, wait for each other's rows, and coordinate through files and file locks. |
+| 2027-01-01 | Pages that become empty are used again. Format version 3, which upgrades version 2. |
+| 2027-01-01 | Added `UPDATE` and `DELETE`. |

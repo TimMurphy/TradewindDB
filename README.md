@@ -2,7 +2,7 @@
 
 A SQL database engine written from scratch in Rust: storage, indexes, transactions and an SQL parser. It is a library that you embed in a program, and it uses no third-party crates.
 
-This project is at an early stage. It can create tables, insert rows and query them, and it keeps them in a single file. It supports transactions, and what has been committed survives a crash. Indexes are still to come. [SPEC.md](SPEC.md) describes what it should do.
+This project is at an early stage. It can create tables, and insert, change, delete and query rows, and it keeps them in a single file. It supports transactions, and what has been committed survives a crash. Indexes are still to come. [SPEC.md](SPEC.md) describes what it should do.
 
 ## Try it
 
@@ -47,9 +47,11 @@ let result = db.execute("SELECT name FROM ports WHERE depth > 10")?;
 - `CREATE TABLE t (column TYPE [NOT NULL], ...)`, with the types `INTEGER`, `TEXT` and `BOOLEAN`
 - `INSERT INTO t [(columns)] VALUES (...), (...)`
 - `SELECT * | columns FROM t [WHERE condition]`
+- `UPDATE t SET column = value, ... [WHERE condition]`
+- `DELETE FROM t [WHERE condition]`
 - `BEGIN`, `COMMIT` and `ROLLBACK`. Any error during a transaction undoes it, and only `ROLLBACK` is accepted after that.
 
-Conditions can use comparisons, `IS [NOT] NULL`, `AND`, `OR`, `NOT` and parentheses.
+Values and conditions can use column names, but there is no arithmetic yet. Conditions can also use comparisons, `IS [NOT] NULL`, `AND`, `OR`, `NOT` and parentheses.
 
 ## Files
 
@@ -64,8 +66,9 @@ To back up a database, copy it while no program has it open and there is no `.tr
 - It is young software, so keep backups of anything that matters.
 - A row can take up at most 1,000 bytes.
 - The changes of a transaction are held in memory until it ends.
+- A database file never gets smaller. The space of deleted rows is used again once a whole page is empty, or for changes to rows on the same page.
 - Only one program at a time can open a database file.
-- The file format can still change. Databases made by the first version have to be recreated.
+- The file format can still change. Databases made by the first version have to be recreated. Those of the second are upgraded when they are first changed, and older versions can't open them after that.
 
 ## License
 

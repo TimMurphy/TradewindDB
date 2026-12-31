@@ -26,6 +26,12 @@ impl Table {
             .position(|c| c.name == name)
             .ok_or_else(|| Error::Semantic(format!("table '{}' has no column '{name}'", self.name)))
     }
+
+    /// The index and type of a column, as binding an expression needs them.
+    pub fn resolve(&self, name: &str) -> Result<(usize, DataType)> {
+        let index = self.column_index(name)?;
+        Ok((index, self.columns[index].data_type))
+    }
 }
 
 pub struct Catalog {
@@ -124,6 +130,7 @@ impl Catalog {
             ]
         }));
         append(pager, pager.catalog_root(), entries.into_iter().map(Ok))?;
+        pager.schema_changed();
 
         // Last, so that the catalog is unchanged if anything above fails.
         let table = Table {

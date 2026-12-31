@@ -86,6 +86,20 @@ it's; -- fine
 }
 
 #[test]
+fn updates_and_deletes_report_a_count() {
+    let file = TempFile::new("counts");
+    let script = format!(
+        "{CREATE}{}UPDATE t SET name = 'a' WHERE id < 2; DELETE FROM t WHERE id = 2;",
+        insert(4)
+    );
+    let expected = "Table created.\nInserted 4 rows.\nUpdated 2 rows.\nDeleted 1 row.\n";
+    assert_eq!(
+        shell(&file.0, &script),
+        (expected.into(), String::new(), true)
+    );
+}
+
+#[test]
 fn a_script_that_is_cut_off_is_an_error() {
     let file = TempFile::new("cut-off");
     let script = format!("{CREATE}INSERT INTO t VALUES (1, 'a'), (2, 'b')");
