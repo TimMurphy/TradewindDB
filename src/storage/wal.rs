@@ -93,6 +93,7 @@ impl Wal {
         if file_length == 0 {
             return Ok(wal);
         }
+        check_is_log(disk, file_length)?;
         let header = read_header(disk, file_length)?;
         if let Some((_, generation)) = header {
             wal.generation = generation;
@@ -278,6 +279,26 @@ impl Wal {
         // its frames among the old ones, which would look like damage.
         disk.sync(FileId::Log)
     }
+}
+
+/// Refuses a file that some other program made, rather than emptying it.
+///
+/// A log starts with the magic bytes, or with zeros if a crash kept its
+/// header from the disk. A program killed while writing the header may have
+/// left only the start of it.
+fn check_is_log(disk: &mut dyn Disk, file_length: u64) -> Result<()> {
+    let mut start = [0; MAGIC.len()];
+    let length = file_length.min(start.len() as u64) as usize;
+    let start = &mut start[..length];
+    disk.read(FileId::Log, 0, start)?;
+    if MAGIC.starts_with(start) || start.iter().all(|&byte| byte == 0) {
+        return Ok(());
+    }
+    Err(Error::corrupt(format!(
+        "{} is not a TradewindDB log, but has the name of this database's log; \
+         move it away, or rename the database",
+        disk.log_name()
+    )))
 }
 
 /// Reads the id and generation in the header, or `None` if it isn't valid.

@@ -74,6 +74,7 @@ Changes survive a crash, through a write-ahead log, and can be grouped into tran
 
 ## Storage format
 
+- By convention, the name of a database file ends in `.tradewind`. This isn't enforced.
 - A database is one file of 4,096-byte pages, with a second file for the write-ahead log while it is in use. Integers are little-endian.
 - Page 0 is the header: magic bytes, format version, page size, page count, the root page of the catalog, a random database id and a checksum. A file with the wrong magic, version or page size is refused.
 - The format version is 2. Files of version 1 are refused with advice to recreate them.
@@ -87,7 +88,7 @@ Changes survive a crash, through a write-ahead log, and can be grouped into tran
 
 ## Write-ahead log
 
-- The log is a second file, named after the database with `-wal` added. It is beside the real file when the database is opened through a symbolic link. It is created by the first commit that changes something, so the directory has to be writable.
+- The log is a second file, named after the database file with `-log` added, such as `ports.tradewind-log`. It is beside the real file when the database is opened through a symbolic link. It is created by the first commit that changes something, so the directory has to be writable.
 - The log starts with a header: magic bytes, format version, page size, the database's id, a random generation number and a checksum.
 - Frames follow, one for each page that a commit writes: the page number, whether it is the commit's last frame, the commit's number, the log's generation, a checksum and the page.
 - The file grows ahead of its use, filled with zeros, because syncing is about twice as fast when a file's length hasn't changed.
@@ -99,6 +100,7 @@ Changes survive a crash, through a write-ahead log, and can be grouped into tran
 
 - Opening a database applies every complete commit in its log. An unfinished one is dropped.
 - Each commit is synced before the next starts, so only the last can be unfinished. If a valid frame of a later commit follows an invalid one, the log is damaged, and opening the database fails rather than losing commits silently. Damage to the last commit can't be told from an unfinished one.
+- A file with the log's name that isn't a TradewindDB log is refused and left alone.
 - A log with commits from another database is refused. So is one beside a new, empty database, which would have been left behind by a deleted one.
 
 ## Durability and access
@@ -136,3 +138,4 @@ This needs versions of rows, so the file format will change again. The write-ahe
 | 2027-01-01 | Added the write-ahead log and recovery, which close the gap in which a crash could corrupt a database. |
 | 2027-01-01 | Added transactions. An error aborts the whole transaction. |
 | 2027-01-01 | Decided the direction for concurrency: many readers and writers, in separate programs too, that conflict only on the same row. |
+| 2027-01-01 | Database names end in `.tradewind` by convention, and the write-ahead log's name is the database's with `-log` added. A file with that name that isn't a log is left alone. |

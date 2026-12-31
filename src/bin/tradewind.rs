@@ -304,7 +304,7 @@ mod tests {
     /// Runs an interactive session on a new database, and returns its output,
     /// its errors and the ids in table `t` afterwards.
     fn session(name: &str, input: &[u8]) -> (String, String, String) {
-        let name = format!("tradewind-session-{}-{name}.db", std::process::id());
+        let name = format!("tradewind-session-{}-{name}.tradewind", std::process::id());
         let path = std::env::temp_dir().join(name);
         let _ = std::fs::remove_file(&path);
         let mut db = Database::open(&path).unwrap();

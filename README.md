@@ -9,7 +9,7 @@ This project is at an early stage. It can create tables, insert rows and query t
 The `tradewind` shell runs SQL against a database file, and creates the file if needed:
 
 ```bash
-cargo run -q --bin tradewind -- ports.db <<'SQL'
+cargo run -q --bin tradewind -- ports.tradewind <<'SQL'
 CREATE TABLE ports (name TEXT NOT NULL, depth INTEGER);
 INSERT INTO ports VALUES ('Lisbon', 17), ('Macau', 4);
 SELECT name FROM ports WHERE depth > 10;
@@ -30,7 +30,7 @@ Lisbon
 To type SQL at a prompt instead, start the shell on its own, and press Ctrl+D to leave:
 
 ```bash
-cargo run -q --bin tradewind -- ports.db
+cargo run -q --bin tradewind -- ports.tradewind
 ```
 
 From Rust:
@@ -38,7 +38,7 @@ From Rust:
 ```rust
 use tradewinddb::Database;
 
-let mut db = Database::open("ports.db")?;
+let mut db = Database::open("ports.tradewind")?;
 let result = db.execute("SELECT name FROM ports WHERE depth > 10")?;
 ```
 
@@ -53,9 +53,9 @@ Conditions can use comparisons, `IS [NOT] NULL`, `AND`, `OR`, `NOT` and parenthe
 
 ## Files
 
-A database is one file. While it is in use, there is a second one beside it with `-wal` added to its name, which holds recent changes. It goes away when the database is closed.
+A database is one file. Give it a name that ends in `.tradewind`: any name works, but this is the convention. While it is in use, there is a second one beside it with `-log` added to its name, such as `ports.tradewind-log`, which holds recent changes. It goes away when the database is closed.
 
-If it is still there afterwards, the last program didn't close the database properly. Open the database again to recover the changes, and **don't delete the `-wal` file or move the database without it**, or you will lose them.
+If it is still there afterwards, the last program didn't close the database properly. Open the database again to recover the changes, and **don't delete the `.tradewind-log` file or move the database without it**, or you will lose them.
 
 ## Limits
 

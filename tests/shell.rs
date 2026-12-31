@@ -9,7 +9,7 @@ struct TempFile(PathBuf);
 
 impl TempFile {
     fn new(name: &str) -> Self {
-        let name = format!("tradewind-shell-{}-{name}.db", std::process::id());
+        let name = format!("tradewind-shell-{}-{name}.tradewind", std::process::id());
         let path = std::env::temp_dir().join(name);
         let _ = std::fs::remove_file(&path);
         TempFile(path)

@@ -9,10 +9,16 @@ struct TempFile(PathBuf);
 
 impl TempFile {
     fn new(name: &str) -> Self {
-        let name = format!("tradewind-test-{}-{name}.db", std::process::id());
+        let name = format!("tradewind-test-{}-{name}.tradewind", std::process::id());
         let path = std::env::temp_dir().join(name);
         let _ = std::fs::remove_file(&path);
         TempFile(path)
+    }
+
+    fn log(&self) -> PathBuf {
+        let mut log = self.0.clone().into_os_string();
+        log.push("-log");
+        log.into()
     }
 
     fn open(&self) -> Database {
@@ -412,13 +418,56 @@ fn ending_a_transaction_needs_one() {
 }
 
 #[test]
+fn a_file_that_only_has_the_name_of_a_log_is_left_alone() {
+    let file = TempFile::new("not-a-log");
+    drop(sample(&file));
+    let log = file.log();
+    for content in ["x", "12:00 started\n", &"12:00 started\n".repeat(1000)] {
+        std::fs::write(&log, content).unwrap();
+        let error = Database::open(&file).err().unwrap().to_string();
+        assert!(error.contains("not a TradewindDB log"), "{error}");
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), content);
+    }
+    std::fs::remove_file(&log).unwrap();
+    assert_eq!(ids(&mut file.open()), [1, 2, 3, -4]);
+}
+
+#[test]
+fn a_file_that_appears_in_place_of_the_log_is_left_alone() {
+    let file = TempFile::new("appears");
+    let mut db = file.open();
+    std::fs::write(file.log(), "notes").unwrap();
+    let error = db.execute("CREATE TABLE t (id INTEGER)");
+    assert!(matches!(error, Err(Error::Io(_))), "{error:?}");
+    assert_eq!(std::fs::read(file.log()).unwrap(), b"notes");
+    std::fs::remove_file(file.log()).unwrap();
+    db.execute("CREATE TABLE t (id INTEGER)").unwrap();
+}
+
+/// Even databases whose names differ only in the ending have separate logs.
+#[test]
+fn similar_names_do_not_share_a_log() {
+    let first = TempFile::new("similar");
+    let second = TempFile(first.0.with_extension("other"));
+    let _ = std::fs::remove_file(&second);
+    assert_eq!(first.0.extension().unwrap(), "tradewind");
+    let (mut a, mut b) = (sample(&first), sample(&second));
+    a.execute("INSERT INTO t (id) VALUES (5)").unwrap();
+    b.execute("INSERT INTO t (id) VALUES (6)").unwrap();
+    assert!(first.0.with_extension("tradewind-log").exists());
+    assert!(second.0.with_extension("other-log").exists());
+    drop((a, b));
+    assert_eq!(ids(&mut first.open()), [1, 2, 3, -4, 5]);
+    assert_eq!(ids(&mut second.open()), [1, 2, 3, -4, 6]);
+}
+
+#[test]
 fn closing_removes_the_log() {
     let file = TempFile::new("log");
     let db = sample(&file);
-    let mut log = file.0.clone().into_os_string();
-    log.push("-wal");
-    assert!(Path::new(&log).exists());
+    let log = file.log();
+    assert!(log.exists());
     db.close().unwrap();
-    assert!(!Path::new(&log).exists());
+    assert!(!log.exists());
     assert_eq!(ids(&mut file.open()), [1, 2, 3, -4]);
 }

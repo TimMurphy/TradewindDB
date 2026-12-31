@@ -319,7 +319,7 @@ impl Disk for SimDisk {
     }
 
     fn log_name(&self) -> String {
-        "simulated-wal".into()
+        "simulated-log".into()
     }
 }
 

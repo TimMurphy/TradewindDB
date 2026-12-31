@@ -3,7 +3,7 @@
 //! ```
 //! use tradewinddb::{Database, QueryResult, Value};
 //!
-//! # let path = std::env::temp_dir().join(format!("tradewind-doc-{}.db", std::process::id()));
+//! # let path = std::env::temp_dir().join(format!("tradewind-doc-{}.tradewind", std::process::id()));
 //! # let _ = std::fs::remove_file(&path);
 //! let mut db = Database::open(&path)?;
 //! db.execute("CREATE TABLE ports (name TEXT NOT NULL, depth INTEGER)")?;

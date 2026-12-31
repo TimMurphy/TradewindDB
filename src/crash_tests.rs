@@ -394,7 +394,7 @@ fn a_log_from_another_database_is_refused() {
     for main in [Vec::new(), other.content(FileId::Main)] {
         let disk = SimDisk::with_content(main.clone(), log.clone());
         let error = open(&disk).err().unwrap().to_string();
-        assert!(error.contains("simulated-wal"), "{error}");
+        assert!(error.contains("simulated-log"), "{error}");
         assert_eq!(disk.content(FileId::Main), main);
         assert_eq!(disk.content(FileId::Log), log);
     }

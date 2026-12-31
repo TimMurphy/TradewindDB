@@ -41,7 +41,8 @@ pub trait Disk: Send + Sync {
 
 /// Files in the file system.
 pub struct RealDisk {
-    /// Locked for as long as it is open. The lock covers the log too.
+    /// Locked for as long as it is open. The lock covers the log too, whose
+    /// name no other database has.
     main: File,
     /// The main file's path, with symbolic links resolved, so that every way
     /// of naming a database leads to the same log.
@@ -66,7 +67,7 @@ impl RealDisk {
 
         let path = path.canonicalize()?;
         let mut log_path = OsString::from(&path);
-        log_path.push("-wal");
+        log_path.push("-log");
         let log_path = PathBuf::from(log_path);
         let log = match OpenOptions::new().read(true).write(true).open(&log_path) {
             Ok(log) => Some(log),
@@ -156,18 +157,19 @@ impl Disk for RealDisk {
     }
 
     fn create_log(&mut self) -> io::Result<()> {
+        // Fails if there is a file with this name. There was none when the
+        // database was opened, so it isn't ours to empty.
         let log = OpenOptions::new()
             .read(true)
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .open(&self.log_path)?;
         self.log = Some(log);
         Ok(())
     }
 
     fn remove_log(&mut self) -> io::Result<()> {
-        // Closed first, because Windows can't remove an open file.
+        // Closed first, because Windows can't always remove an open file.
         self.log = None;
         std::fs::remove_file(&self.log_path)
     }
