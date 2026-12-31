@@ -9,7 +9,7 @@ TradewindDB is a database engine that supports SQL. It is written from scratch i
 ## Shape
 
 - TradewindDB is an embeddable Rust library, `tradewinddb`. A program opens a database file and runs SQL against it.
-- A small shell, `tradewind <file>`, runs SQL typed at a terminal or piped to it.
+- A small shell, `tradewind <file>`, runs SQL typed at a terminal or piped to it. Statements end with a semicolon. Piped input stops at the first error, with a non-zero exit status; at a terminal the shell carries on.
 - A server may be added on top of the library later. It is not planned in detail.
 
 ## Dependencies
@@ -59,7 +59,7 @@ A thin slice through every layer: create a table, insert rows, query them, and f
 - A tree's root page never moves.
 - The catalog, which holds the table definitions, is itself a B+tree.
 - An encoded row can be at most 1,000 bytes. A larger row is refused with an error.
-- A damaged file produces an error, never a panic.
+- A damaged file never causes a panic. Damage to its structure produces an error, but there are no checksums, so a changed value inside a row can go unnoticed.
 
 ## Durability and access
 
@@ -71,6 +71,7 @@ A thin slice through every layer: create a table, insert rows, query them, and f
 
 - How does the write-ahead log work, how does the engine recover after a crash, and what does it guarantee about committed data?
 - How many readers and writers can work at once, and how are their transactions isolated?
+- Should pages carry checksums, so that all damage is noticed?
 - How are rows larger than the 1,000-byte limit stored?
 
 ## Change log

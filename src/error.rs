@@ -23,6 +23,8 @@ pub enum Error {
     Semantic(String),
     /// A value or expression has the wrong type.
     Type(String),
+    /// A row breaks a rule of its table, such as `NOT NULL`.
+    Constraint(String),
     /// The request exceeds a limit of the engine.
     Limit(String),
 }
@@ -46,6 +48,7 @@ impl fmt::Display for Error {
             } => write!(f, "syntax error at line {line}, column {column}: {message}"),
             Error::Semantic(m) => write!(f, "{m}"),
             Error::Type(m) => write!(f, "type error: {m}"),
+            Error::Constraint(m) => write!(f, "constraint violated: {m}"),
             Error::Limit(m) => write!(f, "limit exceeded: {m}"),
         }
     }

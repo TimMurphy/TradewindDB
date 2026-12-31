@@ -41,8 +41,8 @@ impl Header {
             self.page_count,
             self.catalog_root,
         ];
-        for (chunk, field) in page[8..].chunks_exact_mut(4).zip(fields) {
-            chunk.copy_from_slice(&field.to_le_bytes());
+        for (chunk, field) in page[8..].as_chunks_mut::<4>().0.iter_mut().zip(fields) {
+            *chunk = field.to_le_bytes();
         }
         page
     }

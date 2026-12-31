@@ -32,16 +32,22 @@ pub struct Column {
 ///
 /// `And` and `Or` hold all the terms of a chain, so the depth of a tree is
 /// bounded by the parser's nesting limit however long its chains are.
+///
+/// `C` identifies a column: by name after parsing, and by its index in the
+/// row once the names have been resolved.
 #[derive(Debug, Clone, PartialEq)]
-pub enum Expr {
+pub enum Expr<C = String> {
     Literal(Value),
-    Column(String),
-    Negate(Box<Expr>),
-    Not(Box<Expr>),
-    IsNull { operand: Box<Expr>, negated: bool },
-    Compare(CompareOp, Box<Expr>, Box<Expr>),
-    And(Vec<Expr>),
-    Or(Vec<Expr>),
+    Column(C),
+    Negate(Box<Expr<C>>),
+    Not(Box<Expr<C>>),
+    IsNull {
+        operand: Box<Expr<C>>,
+        negated: bool,
+    },
+    Compare(CompareOp, Box<Expr<C>>, Box<Expr<C>>),
+    And(Vec<Expr<C>>),
+    Or(Vec<Expr<C>>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
