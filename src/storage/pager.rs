@@ -10,7 +10,8 @@ use std::hash::{BuildHasher, Hasher, RandomState};
 
 use super::checksum::crc32c;
 use super::disk::{Disk, FileId};
-use super::wal::Wal;
+use super::node;
+use super::wal::{Outcome, Wal};
 use crate::error::{Error, Result};
 
 pub const PAGE_SIZE: usize = 4096;
@@ -37,13 +38,14 @@ const HEADER_CHECKSUM: usize = 32;
 ///
 /// Page 0 holds, in order: the magic bytes, then as `u32`s the format
 /// version, the page size, the page count and the catalog's root page, then
-/// the database's id as a `u64`, and a checksum.
+/// an id as a `u64`, and a checksum.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Header {
     page_count: u32,
     /// 0 in a new database, until the catalog has been created.
     catalog_root: PageNo,
-    /// Tells databases apart. It is random.
+    /// Tells apart databases, and versions of one database's main file. It is
+    /// random, and every checkpoint changes it.
     id: u64,
 }
 
@@ -165,7 +167,9 @@ impl Pager {
         // Creating a database writes the header last. Without one, the file
         // is empty or its creation was interrupted. By then it has two pages
         // at most, so anything longer is a damaged database instead.
-        let new = length <= offset(2) && page == [0; PAGE_SIZE];
+        let new = length <= offset(2)
+            && page == [0; PAGE_SIZE]
+            && is_unfinished_catalog(disk.as_mut(), length)?;
         let (header, wal) = if new {
             let header = Header {
                 page_count: 1,
@@ -180,7 +184,7 @@ impl Pager {
             wal.read(disk.as_mut(), 0, &mut page)?;
             let header = Header::decode(&page)?;
             // Until a checkpoint, the newest pages are only in the log.
-            if wal.length() == 0 && length < offset(header.page_count) {
+            if wal.is_empty() && length < offset(header.page_count) {
                 return Err(too_short());
             }
             (header, wal)
@@ -268,19 +272,20 @@ impl Pager {
     }
 
     /// Makes all changes durable. If this fails, they are forgotten, as by
-    /// [`Pager::rollback`].
+    /// [`Pager::rollback`], except that with [`Error::Uncertain`] they may be
+    /// there after the database has been reopened.
     pub fn commit(&mut self) -> Result<()> {
         if self.dirty.is_empty() {
             return Ok(());
         }
         let result = if self.new {
-            self.create()
+            self.create().map_err(Error::from)
         } else {
             self.append_to_log()
         };
         if let Err(e) = result {
             self.rollback();
-            return Err(e.into());
+            return Err(e);
         }
         self.committed = self.header;
         for (no, page) in std::mem::take(&mut self.dirty) {
@@ -330,7 +335,7 @@ impl Pager {
     }
 
     /// Commits by adding the changed pages to the log.
-    fn append_to_log(&mut self) -> std::io::Result<()> {
+    fn append_to_log(&mut self) -> Result<()> {
         for (no, page) in &mut self.dirty {
             seal(*no, page);
         }
@@ -341,8 +346,11 @@ impl Pager {
         }
         pages.extend(self.dirty.iter().map(|(no, page)| (*no, &**page)));
         self.wal.append(self.disk.as_mut(), &pages).map_err(|e| {
-            self.failed = !e.log_intact;
-            e.error
+            self.failed = e.outcome != Outcome::Unchanged;
+            match e.outcome {
+                Outcome::Unknown => Error::Uncertain(e.error),
+                _ => Error::Io(e.error),
+            }
         })
     }
 
@@ -375,18 +383,28 @@ impl Pager {
     /// Until the main file has been synced the log keeps everything, so this
     /// can fail or be interrupted at any point and be done again.
     fn checkpoint(&mut self) -> Result<()> {
-        if self.wal.length() == 0 {
+        if self.wal.is_empty() {
             return Ok(());
         }
         for no in self.wal.page_numbers() {
-            let page = self.read(no)?;
-            self.disk.write(FileId::Main, offset(no), &page[..])?;
+            if no != 0 {
+                let page = self.read(no)?;
+                self.disk.write(FileId::Main, offset(no), &page[..])?;
+            }
         }
+        let header = Header {
+            id: self.wal.next_id(),
+            ..self.committed
+        };
+        self.disk.write(FileId::Main, 0, &header.encode()[..])?;
         self.disk.sync(FileId::Main)?;
-        self.wal.reset(self.disk.as_mut()).map_err(|e| {
-            self.failed = self.wal.length() == 0;
-            e.into()
-        })
+        let result = self.wal.reset(self.disk.as_mut());
+        if self.wal.is_empty() {
+            self.failed = result.is_err();
+            self.header.id = header.id;
+            self.committed.id = header.id;
+        }
+        result.map_err(Error::from)
     }
 
     /// Forgets uncommitted changes, brings the main file up to date and
@@ -407,6 +425,23 @@ impl Drop for Pager {
     fn drop(&mut self) {
         let _ = self.close();
     }
+}
+
+/// Whether page 1 is what creating a database can leave behind if it is
+/// interrupted: an empty catalog, of which some disk sectors are still zeros.
+/// Anything else is some other file, which must not be overwritten.
+fn is_unfinished_catalog(disk: &mut dyn Disk, length: u64) -> Result<bool> {
+    let mut found = vec![0; length.saturating_sub(offset(1)) as usize];
+    if !found.is_empty() {
+        disk.read(FileId::Main, offset(1), &mut found)?;
+    }
+    let mut expected = [0; PAGE_SIZE];
+    node::init(&mut expected, node::Kind::Leaf, 0);
+    seal(1, &mut expected);
+    let sectors = found.chunks(512).zip(expected.chunks(512));
+    Ok(sectors.into_iter().all(|(found, expected)| {
+        expected.starts_with(found) || found.iter().all(|&byte| byte == 0)
+    }))
 }
 
 fn too_short() -> Error {
@@ -464,25 +499,30 @@ mod tests {
 
     #[test]
     fn a_failed_append_is_harmless_but_a_failed_sync_is_not() {
-        for (operation, usable) in [
-            (0, true),
-            (1, false),
-            (2, false),
-            (4, true),
-            (5, true),
-            (6, false),
+        // The operations are: create the log, sync the main file, sync the
+        // directory, make the log longer (which may fail), write its header,
+        // sync it, write a frame, sync it.
+        for (operation, usable, uncertain) in [
+            (0, true, false),
+            (1, false, false),
+            (2, false, false),
+            (4, true, false),
+            (5, false, false),
+            (6, true, false),
+            (7, false, true),
         ] {
             let disk = SimDisk::new();
             let mut pager = open(&disk);
             let no = pager.allocate().unwrap();
             pager.set_catalog_root(no);
             pager.commit().unwrap();
-            // Create the log, sync the main file, sync the directory, make the
-            // log longer (which may fail), write its header, write a frame,
-            // sync the log.
             pager.page_mut(no).unwrap()[0] = 1;
             disk.set_fault(disk.operations() + operation, Fault::Error);
-            assert!(matches!(pager.commit(), Err(Error::Io(_))));
+            match pager.commit() {
+                Err(Error::Io(_)) => assert!(!uncertain, "{operation}"),
+                Err(Error::Uncertain(_)) => assert!(uncertain, "{operation}"),
+                other => panic!("{operation}: {other:?}"),
+            }
             assert_eq!(pager.check_usable().is_ok(), usable, "{operation}");
             if usable {
                 assert_eq!(pager.page(no).unwrap()[0], 0);

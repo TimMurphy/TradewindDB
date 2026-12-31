@@ -244,7 +244,11 @@ fn a_second_open_is_refused() {
 #[test]
 fn other_files_are_refused_and_left_alone() {
     let file = TempFile::new("foreign");
-    for content in [b"hello".to_vec(), vec![b'x'; 10_000]] {
+    let mut zeros_first = vec![0; 8192];
+    zeros_first[4096..].fill(b'x');
+    let mut one_byte = vec![0; 6000];
+    one_byte[5999] = 1;
+    for content in [b"hello".to_vec(), vec![b'x'; 10_000], zeros_first, one_byte] {
         std::fs::write(&file, &content).unwrap();
         assert!(matches!(Database::open(&file), Err(Error::Corrupt(_))));
         assert!(std::fs::read(&file).unwrap() == content);
@@ -422,10 +426,17 @@ fn a_file_that_only_has_the_name_of_a_log_is_left_alone() {
     let file = TempFile::new("not-a-log");
     drop(sample(&file));
     let log = file.log();
-    for content in ["x", "12:00 started\n", &"12:00 started\n".repeat(1000)] {
+    for content in [
+        "x",
+        "12:00 started\n",
+        &"12:00 started\n".repeat(1000),
+        "\0\0\0\0\0\0\0\0important",
+        "TRADE",
+        &format!("TRADEWAL{}important", "\0".repeat(100_000)),
+    ] {
         std::fs::write(&log, content).unwrap();
         let error = Database::open(&file).err().unwrap().to_string();
-        assert!(error.contains("not a TradewindDB log"), "{error}");
+        assert!(error.contains("damaged"), "{error}");
         assert_eq!(std::fs::read_to_string(&log).unwrap(), content);
     }
     std::fs::remove_file(&log).unwrap();
@@ -470,4 +481,59 @@ fn closing_removes_the_log() {
     db.close().unwrap();
     assert!(!log.exists());
     assert_eq!(ids(&mut file.open()), [1, 2, 3, -4]);
+}
+
+#[cfg(unix)]
+#[test]
+fn the_log_is_as_private_as_the_database() {
+    use std::os::unix::fs::PermissionsExt;
+    let file = TempFile::new("private");
+    drop(sample(&file));
+    for mode in [0o600, 0o666] {
+        std::fs::set_permissions(&file, PermissionsExt::from_mode(mode)).unwrap();
+        let mut db = file.open();
+        db.execute("INSERT INTO t (id) VALUES (5)").unwrap();
+        let log = std::fs::metadata(file.log()).unwrap();
+        assert_eq!(log.permissions().mode() & 0o777, mode);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_with_several_hard_links_is_refused() {
+    let file = TempFile::new("link");
+    drop(sample(&file));
+    let link = TempFile::new("link-2");
+    std::fs::hard_link(&file, &link).unwrap();
+    for name in [&file, &link] {
+        let error = Database::open(name).err().unwrap().to_string();
+        assert!(error.contains("hard link"), "{error}");
+    }
+    std::fs::remove_file(&link).unwrap();
+    assert_eq!(ids(&mut file.open()), [1, 2, 3, -4]);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unreadable_directory_is_reported() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = std::env::temp_dir().join(format!("tradewind-test-{}", std::process::id()));
+    std::fs::create_dir(&directory).unwrap();
+    let file = TempFile(directory.join("t.tradewind"));
+    let mut db = sample(&file);
+    db.execute("INSERT INTO t (id) VALUES (5)").unwrap();
+    drop(db);
+    std::fs::set_permissions(&directory, PermissionsExt::from_mode(0o300)).unwrap();
+    // An administrator can read it all the same.
+    if std::fs::read_dir(&directory).is_err() {
+        let mut db = file.open();
+        let error = db.execute("INSERT INTO t (id) VALUES (6)").unwrap_err();
+        assert!(error.to_string().contains("directory"), "{error}");
+        assert!(!file.log().exists());
+        // What doesn't need the directory still works.
+        assert_eq!(ids(&mut db), [1, 2, 3, -4, 5]);
+    }
+    std::fs::set_permissions(&directory, PermissionsExt::from_mode(0o700)).unwrap();
+    drop(file);
+    std::fs::remove_dir(&directory).unwrap();
 }

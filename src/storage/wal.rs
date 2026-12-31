@@ -5,13 +5,23 @@
 //! checkpoint, which can be repeated from the log if it is interrupted.
 //!
 //! The log starts with a header: magic bytes, the format version and page
-//! size as `u32`s, the database's id and the log's generation as `u64`s, and
+//! size as `u32`s, the main file's id and the log's generation as `u64`s, and
 //! a `u32` checksum of all that.
+//!
+//! The id is that of the version of the main file that the log builds on. A
+//! checkpoint changes it to the log's generation. A log therefore fits a main
+//! file with either: with the second, a checkpoint had at least begun. It
+//! doesn't fit any other version, such as an older copy put back from a
+//! backup, which would be ruined by adding some newer pages to it.
 //!
 //! Frames follow, one for each page written. A frame is a header, then the
 //! page. Its header has the page number and a `u32` that is 1 in the last
 //! frame of a commit and otherwise 0, then the commit's number and the log's
 //! generation as `u64`s, then a `u32` checksum of the frame.
+//!
+//! The header is synced before any frame is written. A file without a valid
+//! header therefore either has no commits, and nothing else in it, or it is
+//! damaged or not a log.
 //!
 //! After the last frame there can be zeros, which are no valid frame. The log
 //! grows ahead of its use, because a sync is much faster if the file's length
@@ -41,7 +51,7 @@ const MIN_GROWTH: u64 = 8 * FRAME as u64;
 const MAX_GROWTH: u64 = 1024 * 1024;
 
 pub struct Wal {
-    /// The database's id.
+    /// The main file's id as of the last complete checkpoint.
     id: u64,
     generation: u64,
     /// The number of the last commit in the log.
@@ -60,8 +70,18 @@ pub struct Wal {
 /// Why a commit could not be added to the log.
 pub struct AppendError {
     pub error: io::Error,
-    /// Whether the log is still as it was before, so that work can go on.
-    pub log_intact: bool,
+    pub outcome: Outcome,
+}
+
+/// What a failure to add a commit to the log leaves behind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// The log is as it was before, so work can go on.
+    Unchanged,
+    /// The commit isn't in the log, but the log can't be used any more.
+    Unusable,
+    /// The commit may be in the log, or not. The next open finds out.
+    Unknown,
 }
 
 struct Frame {
@@ -72,7 +92,7 @@ struct Frame {
 }
 
 impl Wal {
-    /// An empty log for the database with this id.
+    /// An empty log for the main file with this id.
     pub fn new(id: u64) -> Wal {
         Wal {
             id,
@@ -91,48 +111,54 @@ impl Wal {
         let mut wal = Wal::new(id.unwrap_or(0));
         let file_length = disk.length(FileId::Log)?;
         if file_length == 0 {
+            if disk.log_exists() {
+                disk.sync(FileId::Log)?;
+            }
             return Ok(wal);
         }
-        check_is_log(disk, file_length)?;
-        let header = read_header(disk, file_length)?;
-        if let Some((_, generation)) = header {
+        if let Some((base, generation)) = read_header(disk, file_length)? {
             wal.generation = generation;
             wal.length = HEADER as u64;
-        }
-        wal.scan(disk, file_length, header.is_some())?;
-
-        if wal.last_commit > 0 && header.map(|(id, _)| id) != id {
-            return Err(Error::corrupt(format!(
-                "the log {} belongs to another database; move it away if it isn't needed",
-                disk.log_name()
-            )));
+            wal.scan(disk, file_length)?;
+            if wal.last_commit > 0 && ![Some(base), Some(generation)].contains(&id) {
+                return Err(Error::corrupt(format!(
+                    "the log {} belongs to another database, or to another version of this one, \
+                     such as the one before a backup was restored; move it away if it isn't needed",
+                    disk.log_name()
+                )));
+            }
+        } else {
+            check_is_blank(disk, file_length)?;
         }
         // Remove an unfinished commit, or a log that never got to its first.
         if wal.last_commit == 0 {
             wal.length = 0;
         }
-        // The sync matters for the same reason as in `append`.
         if wal.length < file_length {
             disk.truncate(FileId::Log, wal.length)?;
-            disk.sync(FileId::Log)?;
         }
+        // The commits may only be in the system's memory, if the last program
+        // was killed before its sync, or if that failed. A checkpoint is about
+        // to rely on them. They are written again because after a failed sync,
+        // the system may consider them written, and not try any more.
+        rewrite(disk, wal.length)?;
+        // For the trimming, this matters for the same reason as in `append`.
+        disk.sync(FileId::Log)?;
         wal.file_length = wal.length;
         Ok(wal)
     }
 
     /// Finds the complete commits at the start of the log.
-    fn scan(&mut self, disk: &mut dyn Disk, file_length: u64, has_header: bool) -> Result<()> {
+    fn scan(&mut self, disk: &mut dyn Disk, file_length: u64) -> Result<()> {
         // The pages of the commit being read.
         let mut pages = Vec::new();
         // Whether every frame so far has been valid and in its place.
-        let mut intact = has_header;
+        let mut intact = true;
         let mut offset = HEADER as u64;
         while offset + FRAME as u64 <= file_length {
             let mut bytes = [0; FRAME];
             disk.read(FileId::Log, offset, &mut bytes)?;
-            // Without the header there is no telling the generation.
-            let frame = decode_frame(&bytes)
-                .filter(|frame| !has_header || frame.generation == self.generation);
+            let frame = decode_frame(&bytes).filter(|frame| frame.generation == self.generation);
             let next_commit = self.last_commit + 1;
             match frame {
                 Some(frame) if intact && frame.commit == next_commit => {
@@ -157,6 +183,16 @@ impl Wal {
             offset += FRAME as u64;
         }
         Ok(())
+    }
+
+    /// The id for the main file to have once a checkpoint is complete.
+    pub fn next_id(&self) -> u64 {
+        self.generation
+    }
+
+    /// Whether there are no commits in the log.
+    pub fn is_empty(&self) -> bool {
+        self.last_commit == 0
     }
 
     /// The size of the log in bytes.
@@ -190,12 +226,12 @@ impl Wal {
         // After a failed sync, there is no telling what is on the disk.
         let sync_failed = |error| AppendError {
             error,
-            log_intact: false,
+            outcome: Outcome::Unusable,
         };
         if !disk.log_exists() {
             disk.create_log().map_err(|error| AppendError {
                 error,
-                log_intact: true,
+                outcome: Outcome::Unchanged,
             })?;
         }
         if !self.settled {
@@ -206,26 +242,31 @@ impl Wal {
             disk.sync_directory().map_err(sync_failed)?;
             self.settled = true;
         }
-        let (start, generation) = match self.length {
-            0 => (HEADER as u64, random()),
-            length => (length, self.generation),
-        };
+        let start = self.length.max(HEADER as u64);
         let commit = self.last_commit + 1;
         let end = start + (pages.len() * FRAME) as u64;
         if end > self.file_length {
             self.grow(disk, end);
         }
 
-        let mut write = || {
-            if self.length == 0 {
-                disk.write(FileId::Log, 0, &encode_header(self.id, generation))?;
+        if self.length == 0 {
+            let generation = random();
+            let header = encode_header(self.id, generation);
+            if let Err(error) = disk.write(FileId::Log, 0, &header) {
+                return Err(self.trim(disk, error));
             }
+            disk.sync(FileId::Log).map_err(sync_failed)?;
+            self.generation = generation;
+            self.length = HEADER as u64;
+        }
+
+        let mut write = || {
             for (i, &(page_no, page)) in pages.iter().enumerate() {
                 let frame = Frame {
                     page_no,
                     last: i + 1 == pages.len(),
                     commit,
-                    generation,
+                    generation: self.generation,
                 };
                 let offset = start + (i * FRAME) as u64;
                 disk.write(FileId::Log, offset, &encode_frame(&frame, page))?;
@@ -233,18 +274,13 @@ impl Wal {
             Ok(())
         };
         if let Err(error) = write() {
-            // Without the sync, these frames could turn up among those of the
-            // next commit after a crash, and pass for part of it.
-            let trimmed = disk
-                .truncate(FileId::Log, self.length)
-                .and_then(|()| disk.sync(FileId::Log));
-            let log_intact = trimmed.is_ok();
-            self.file_length = self.length;
-            return Err(AppendError { error, log_intact });
+            return Err(self.trim(disk, error));
         }
-        disk.sync(FileId::Log).map_err(sync_failed)?;
+        disk.sync(FileId::Log).map_err(|error| AppendError {
+            error,
+            outcome: Outcome::Unknown,
+        })?;
 
-        self.generation = generation;
         self.last_commit = commit;
         self.length = end;
         // It is longer than `grow` left it if that failed. The next call must
@@ -255,6 +291,21 @@ impl Wal {
             self.pages.insert(*no, offset);
         }
         Ok(())
+    }
+
+    /// Removes what a failed write left at the end of the log.
+    fn trim(&mut self, disk: &mut dyn Disk, error: io::Error) -> AppendError {
+        // Without the sync, these frames could turn up among those of the
+        // next commit after a crash, and pass for part of it.
+        let trimmed = disk
+            .truncate(FileId::Log, self.length)
+            .and_then(|()| disk.sync(FileId::Log));
+        self.file_length = self.length;
+        let outcome = match trimmed {
+            Ok(()) => Outcome::Unchanged,
+            Err(_) => Outcome::Unusable,
+        };
+        AppendError { error, outcome }
     }
 
     /// Makes the file longer than `end`, by more the longer it already is.
@@ -271,6 +322,7 @@ impl Wal {
     /// this fails and leaves the log empty, the log can't be used any more.
     pub fn reset(&mut self, disk: &mut dyn Disk) -> io::Result<()> {
         disk.truncate(FileId::Log, 0)?;
+        self.id = self.generation;
         self.last_commit = 0;
         self.length = 0;
         self.file_length = 0;
@@ -281,27 +333,55 @@ impl Wal {
     }
 }
 
-/// Refuses a file that some other program made, rather than emptying it.
-///
-/// A log starts with the magic bytes, or with zeros if a crash kept its
-/// header from the disk. A program killed while writing the header may have
-/// left only the start of it.
-fn check_is_log(disk: &mut dyn Disk, file_length: u64) -> Result<()> {
-    let mut start = [0; MAGIC.len()];
-    let length = file_length.min(start.len() as u64) as usize;
-    let start = &mut start[..length];
-    disk.read(FileId::Log, 0, start)?;
-    if MAGIC.starts_with(start) || start.iter().all(|&byte| byte == 0) {
+/// Refuses a file without a valid header that has anything in it, rather than
+/// emptying it. All that an interrupted start of a log can leave is zeros, and
+/// the first part of a header.
+fn check_is_blank(disk: &mut dyn Disk, file_length: u64) -> Result<()> {
+    let mut is_log = true;
+    let mut is_blank = true;
+    let mut buffer = vec![0; 64 * 1024];
+    let mut offset = 0;
+    while offset < file_length {
+        let length = (file_length - offset).min(buffer.len() as u64) as usize;
+        let mut part = &mut buffer[..length];
+        disk.read(FileId::Log, offset, part)?;
+        if offset == 0 {
+            is_log = part.starts_with(MAGIC);
+            if is_log {
+                part = &mut part[HEADER.min(length)..];
+            }
+        }
+        is_blank &= part.iter().all(|&byte| byte == 0);
+        offset += length as u64;
+    }
+    if is_blank {
         return Ok(());
     }
-    Err(Error::corrupt(format!(
-        "{} is not a TradewindDB log, but has the name of this database's log; \
-         move it away, or rename the database",
-        disk.log_name()
-    )))
+    let name = disk.log_name();
+    Err(Error::corrupt(if is_log {
+        format!("the log {name} is damaged")
+    } else {
+        format!(
+            "{name} is damaged or not a TradewindDB log, but has the name of this database's log; \
+             if it is another program's, move it away or rename the database"
+        )
+    }))
 }
 
-/// Reads the id and generation in the header, or `None` if it isn't valid.
+/// Writes the first part of the log again, without changing it.
+fn rewrite(disk: &mut dyn Disk, length: u64) -> io::Result<()> {
+    let mut buffer = vec![0; 64 * 1024];
+    let mut offset = 0;
+    while offset < length {
+        let part = (length - offset).min(buffer.len() as u64) as usize;
+        disk.read(FileId::Log, offset, &mut buffer[..part])?;
+        disk.write(FileId::Log, offset, &buffer[..part])?;
+        offset += part as u64;
+    }
+    Ok(())
+}
+
+/// Reads the main file's id and the generation in the header, or `None` if it isn't valid.
 fn read_header(disk: &mut dyn Disk, file_length: u64) -> Result<Option<(u64, u64)>> {
     if file_length < HEADER as u64 {
         return Ok(None);

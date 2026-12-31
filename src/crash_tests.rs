@@ -215,12 +215,101 @@ fn committed_data_survives_a_crash_at_any_moment() {
             check_usable(db, &restarted, &case);
         }
 
-        // Only the program is killed, and the power fails later.
+        // Only the program is killed. The power fails during the recovery or
+        // the commit after it, or later.
+        for _ in 0..8 {
+            check_power_failure_after_kill(&disk, &states, commits, &mut random);
+        }
         let case = format!("operation {operation}, killed");
         disk.revive();
         let db = check_recovery(&disk, &states, commits, &case);
         check_usable(db, &disk, &case);
     }
+}
+
+/// Recovers from a killed program, whose unsynced writes the system still has,
+/// and makes the power fail at a random moment while doing that.
+fn check_power_failure_after_kill(
+    disk: &SimDisk,
+    states: &[Contents],
+    commits: usize,
+    random: &mut Random,
+) {
+    let resume = |disk: &SimDisk| {
+        if let Ok(mut db) = open(disk) {
+            let _ = db.execute("CREATE TABLE c (id INTEGER, name TEXT)");
+        }
+    };
+    let trial = disk.fork();
+    trial.revive();
+    resume(&trial);
+    let operation = random.below(trial.operations());
+    let seed = random.below(u64::MAX);
+
+    let disk = disk.fork();
+    disk.revive();
+    disk.set_fault(operation, Fault::Crash);
+    resume(&disk);
+    let case = format!("killed after {commits}, operation {operation}, seed {seed}");
+    let disk = disk.restart(Survival::Writes(seed));
+    drop(check_recovery(&disk, states, commits, &case));
+}
+
+/// The log's last commit may fill it exactly, so that there is nothing to
+/// trim when it is opened.
+#[test]
+fn a_commit_that_was_not_synced_is_not_trusted() {
+    let mut random = Random::new(11);
+    let Step::Commit(large) = insert("a", 100..116, 900) else {
+        unreachable!()
+    };
+    // A log with small commits to one table. The large one then changes pages
+    // of another table, which nothing else in the log can restore.
+    let prepare = |small| {
+        let disk = SimDisk::new();
+        let mut db = open(&disk).unwrap();
+        for step in [
+            "CREATE TABLE a (id INTEGER NOT NULL, name TEXT)",
+            "CREATE TABLE b (id INTEGER NOT NULL, name TEXT)",
+        ] {
+            db.execute(step).unwrap();
+        }
+        let Step::Commit(rows) = insert("a", 0..14, 900) else {
+            unreachable!()
+        };
+        commit(&mut db, &rows).unwrap();
+        drop(db);
+        let mut db = open(&disk).unwrap();
+        for id in 0..small {
+            db.execute(&format!("INSERT INTO b VALUES ({id}, 'x')"))
+                .unwrap();
+        }
+        (disk, db)
+    };
+    let mut exact = 0;
+    for small in 0..9 {
+        let (_, mut db) = prepare(small);
+        let before = contents(&mut db);
+        commit(&mut db, &large).unwrap();
+        let states = [before, contents(&mut db)];
+        for operation in 0.. {
+            let (disk, mut db) = prepare(small);
+            disk.set_fault(disk.operations() + operation, Fault::Crash);
+            let committed = commit(&mut db, &large).is_ok();
+            drop(db);
+            if committed {
+                break;
+            }
+            let log = disk.content(FileId::Log);
+            if log.last().is_some_and(|&byte| byte != 0) {
+                exact += 1;
+                for _ in 0..200 {
+                    check_power_failure_after_kill(&disk, &states, 0, &mut random);
+                }
+            }
+        }
+    }
+    assert!(exact > 0);
 }
 
 #[test]
@@ -261,8 +350,9 @@ fn an_unfinished_commit_does_not_mix_with_the_next() {
                 if killed {
                     drop(db);
                     disk.revive();
-                    // Trim the log, sync it, then write to the main file.
-                    disk.set_fault(2, Fault::Error);
+                    // Trim the log, write it again, sync it, then write to the
+                    // main file.
+                    disk.set_fault(3, Fault::Error);
                     db = open(&disk).unwrap();
                     assert!(disk.content(FileId::Log).len() > PAGE_SIZE);
                 }
@@ -301,6 +391,7 @@ fn a_disk_error_at_any_moment_loses_nothing() {
     let workload = workload();
     let (states, operations) = expected(&workload);
     let mut still_usable = 0;
+    let mut random = Random::new(13);
     for operation in 0..operations {
         let disk = SimDisk::new();
         disk.set_fault(operation, Fault::Error);
@@ -320,6 +411,9 @@ fn a_disk_error_at_any_moment_loses_nothing() {
                     assert_eq!(contents(&mut db), states[commits], "{case}");
                 } else {
                     drop(db);
+                    for _ in 0..8 {
+                        check_power_failure_after_kill(&disk, &states, commits, &mut random);
+                    }
                     db = check_recovery(&disk, &states, commits, &case);
                 }
                 // It may have been committed in spite of the error.
@@ -398,6 +492,39 @@ fn a_log_from_another_database_is_refused() {
         assert_eq!(disk.content(FileId::Main), main);
         assert_eq!(disk.content(FileId::Log), log);
     }
+}
+
+/// An old copy of the main file must not get pages from a newer log.
+#[test]
+fn a_log_does_not_apply_to_a_restored_backup() {
+    let disk = SimDisk::new();
+    let mut db = open(&disk).unwrap();
+    db.execute("CREATE TABLE a (id INTEGER NOT NULL, name TEXT)")
+        .unwrap();
+    drop(db);
+    let backup = disk.content(FileId::Main);
+    for (ids, last) in [(0..40, false), (40..42, true)] {
+        let mut db = open(&disk).unwrap();
+        let Step::Commit(rows) = insert("a", ids, 500) else {
+            unreachable!()
+        };
+        commit(&mut db, &rows).unwrap();
+        if last {
+            disk.set_fault(disk.operations(), Fault::Crash);
+        }
+        drop(db);
+    }
+    let log = disk.content(FileId::Log);
+    let restored = SimDisk::with_content(backup.clone(), log);
+    let error = open(&restored).err().unwrap().to_string();
+    assert!(error.contains("simulated-log"), "{error}");
+    assert_eq!(restored.content(FileId::Main), backup);
+    // Without the log, the backup is fine. With it, so is the original.
+    let restored = SimDisk::with_content(backup, Vec::new());
+    assert_eq!(contents(&mut open(&restored).unwrap())[0], Some(vec![]));
+    disk.revive();
+    let rows = contents(&mut open(&disk).unwrap()).swap_remove(0);
+    assert_eq!(rows.unwrap().len(), 42);
 }
 
 /// Checksums catch accidental damage, so this makes them right again to get

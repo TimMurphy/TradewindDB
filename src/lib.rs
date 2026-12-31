@@ -87,8 +87,9 @@ impl Database {
     /// Runs one SQL statement, which may end with a semicolon.
     ///
     /// When this returns `Ok`, any changes are durable: they survive a crash
-    /// or a power failure. If the statement fails, it changes nothing. After
-    /// some disk errors, every later call fails until the database is
+    /// or a power failure. If the statement fails, it changes nothing, except
+    /// that with [`Error::Uncertain`] it may have been committed. After some
+    /// disk errors, every later call fails until the database is
     /// reopened, which recovers all that was committed.
     ///
     /// `BEGIN` starts a transaction, whose changes only become durable, all

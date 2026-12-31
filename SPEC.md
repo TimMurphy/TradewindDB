@@ -13,6 +13,7 @@ TradewindDB is a database engine that supports SQL. It is written from scratch i
   - Statements end with a semicolon. Text left over at the end of the input is reported and not run. A transaction left open there is reported and rolled back.
   - Piped input stops at the first error, with a non-zero exit status. At a terminal the shell carries on. Unfinished statements, unfinished transactions and invalid UTF-8 count as errors.
   - Each result is written out as soon as its statement finishes. If the reader of the output goes away, the remaining statements still run.
+  - If the database can't be closed properly, the shell says so and exits with an error, because the log then has to be kept.
   - Control characters in values, and characters that change the direction of text, are shown escaped.
   - An argument that starts with a dash is an option, unless it follows `--`. `--help` is the only option.
 - A server may be added on top of the library later. It is not planned in detail.
@@ -76,7 +77,7 @@ Changes survive a crash, through a write-ahead log, and can be grouped into tran
 
 - By convention, the name of a database file ends in `.tradewind`. This isn't enforced.
 - A database is one file of 4,096-byte pages, with a second file for the write-ahead log while it is in use. Integers are little-endian.
-- Page 0 is the header: magic bytes, format version, page size, page count, the root page of the catalog, a random database id and a checksum. A file with the wrong magic, version or page size is refused.
+- Page 0 is the header: magic bytes, format version, page size, page count, the root page of the catalog, a random id that every checkpoint changes, and a checksum. A file with the wrong magic, version or page size is refused.
 - The format version is 2. Files of version 1 are refused with advice to recreate them.
 - Every page has a CRC-32C checksum of its number and contents, which is checked whenever the page is read from disk. It is in the last 4 bytes, except in page 0, where it follows the header so that both are in one disk sector.
 - Every table is a B+tree, and indexes will be too. Leaf pages hold keys and rows and link to the next leaf. Interior pages hold keys and child page numbers.
@@ -88,8 +89,8 @@ Changes survive a crash, through a write-ahead log, and can be grouped into tran
 
 ## Write-ahead log
 
-- The log is a second file, named after the database file with `-log` added, such as `ports.tradewind-log`. It is beside the real file when the database is opened through a symbolic link. It is created by the first commit that changes something, so the directory has to be writable.
-- The log starts with a header: magic bytes, format version, page size, the database's id, a random generation number and a checksum.
+- The log is a second file, named after the database file with `-log` added, such as `ports.tradewind-log`. It is beside the real file when the database is opened through a symbolic link. It is created by the first commit that changes something, so the directory has to be writable, and on Unix readable, because it has to be synced. On Unix, the log gets the same owner, group and permissions as the database. If it can't get the same group, only its owner can use it.
+- The log starts with a header: magic bytes, format version, page size, the id of the main file that it builds on, a random generation number and a checksum. A checkpoint makes the generation number the main file's new id. The header is synced before any frame is written.
 - Frames follow, one for each page that a commit writes: the page number, whether it is the commit's last frame, the commit's number, the log's generation, a checksum and the page.
 - The file grows ahead of its use, filled with zeros, because syncing is about twice as fast when a file's length hasn't changed.
 - A commit appends its changed pages, then syncs the log once. The first commit after opening also syncs the main file and the directory, in case the last program was killed before it did.
@@ -100,15 +101,17 @@ Changes survive a crash, through a write-ahead log, and can be grouped into tran
 
 - Opening a database applies every complete commit in its log. An unfinished one is dropped.
 - Each commit is synced before the next starts, so only the last can be unfinished. If a valid frame of a later commit follows an invalid one, the log is damaged, and opening the database fails rather than losing commits silently. Damage to the last commit can't be told from an unfinished one.
-- A file with the log's name that isn't a TradewindDB log is refused and left alone.
-- A log with commits from another database is refused. So is one beside a new, empty database, which would have been left behind by a deleted one.
+- A log without a valid header has to be blank. Anything else is damaged, or another program's file, and is refused and left alone.
+- What the log holds is written again and synced before it is copied to the main file, because the last program may have been killed before its sync, or the sync may have failed.
+- A log with commits that build on anything but this version of the main file is refused. It may be from another database, or from after a backup that has been restored. So is one beside a new, empty database, which would have been left behind by a deleted one.
 
 ## Durability and access
 
-- A statement's changes stay in memory until it succeeds, and then go to the log. A statement that fails changes nothing.
+- A statement's changes stay in memory until it succeeds, and then go to the log. A statement that fails changes nothing, with one exception. If the last sync of a commit fails, nobody can tell whether the commit is on the disk. This has an error of its own, `Uncertain`, and reopening the database settles it.
 - When a statement returns success, its changes survive a crash or a power failure, as far as the operating system and the drive honor a sync. After a crash, each commit is there completely or not at all.
 - This relies on the drive writing each 512-byte sector completely or not at all.
 - A new database is written straight to the main file, with the header last.
+- On Unix, a database file with more than one hard link is refused, because each name would have a log of its own.
 - One `Database` at a time can have a file open. This is enforced with an exclusive file lock.
 
 ## Planned: concurrency

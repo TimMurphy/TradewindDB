@@ -41,19 +41,34 @@ fn main() -> ExitCode {
         inner: io::stdout().lock(),
         closed: false,
     });
-    match run(
+    let result = run(
         &mut db,
         io::stdin().lock(),
         output,
         &mut errors,
         interactive,
-    ) {
-        Ok(true) => ExitCode::SUCCESS,
-        Ok(false) => ExitCode::FAILURE,
+    );
+    let mut success = match result {
+        Ok(success) => success,
         Err(e) => {
             let _ = writeln!(errors, "I/O error: {e}");
-            ExitCode::FAILURE
+            false
         }
+    };
+    if let Err(e) = db.close() {
+        let _ = writeln!(
+            errors,
+            "the database was not closed properly: {e}\n\
+             What was committed is safe, but keep the file {}-log with the database \
+             until it has been opened and closed again.",
+            path.display()
+        );
+        success = false;
+    }
+    if success {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
     }
 }
 

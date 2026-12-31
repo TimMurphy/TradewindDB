@@ -57,6 +57,8 @@ A database is one file. Give it a name that ends in `.tradewind`: any name works
 
 If it is still there afterwards, the last program didn't close the database properly. Open the database again to recover the changes, and **don't delete the `.tradewind-log` file or move the database without it**, or you will lose them.
 
+To back up a database, copy it while no program has it open and there is no `.tradewind-log` file. To restore a backup, first move away any `.tradewind-log` file: it belongs to the version you are replacing.
+
 ## Limits
 
 - It is young software, so keep backups of anything that matters.

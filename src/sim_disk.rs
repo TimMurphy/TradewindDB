@@ -46,6 +46,9 @@ struct SimFile {
     content: Vec<u8>,
     synced: Vec<u8>,
     unsynced: Vec<Change>,
+    /// How many of the unsynced changes were part of a sync that failed. The
+    /// system then considers them written, so no later sync writes them.
+    given_up: usize,
     /// Whether the synced directory has the file.
     exists_synced: bool,
 }
@@ -104,6 +107,7 @@ impl SimDisk {
             synced: content.clone(),
             content,
             unsynced: Vec::new(),
+            given_up: 0,
             exists_synced: exists,
         };
         let has_log = !log.is_empty();
@@ -149,6 +153,17 @@ impl SimDisk {
         state.crashed = false;
         state.faults.clear();
         state.operations = 0;
+    }
+
+    /// A separate copy of the disk, unsynced changes included.
+    pub fn fork(&self) -> SimDisk {
+        let state = self.state();
+        SimDisk(Arc::new(Mutex::new(State {
+            main: state.main.clone(),
+            log: state.log.clone(),
+            crashed: state.crashed,
+            ..State::default()
+        })))
     }
 
     /// The disk after a power failure and a restart.
@@ -199,6 +214,7 @@ impl SimDisk {
                 synced: content.clone(),
                 content,
                 unsynced: Vec::new(),
+                given_up: 0,
                 exists_synced: exists,
             }
         };
@@ -278,10 +294,27 @@ impl Disk for SimDisk {
 
     fn sync(&mut self, file: FileId) -> io::Result<()> {
         let mut state = self.state();
-        state.operation()?;
+        let result = state.operation();
+        let crashed = state.crashed;
         let file = state.file(file);
-        file.synced = file.content.clone();
-        file.unsynced.clear();
+        if result.is_err() {
+            if !crashed {
+                file.given_up = file.unsynced.len();
+            }
+            return result;
+        }
+        for (i, change) in file.unsynced.drain(..).enumerate() {
+            match change {
+                // File systems keep a journal of changes to a file's length.
+                Change::Truncate(length) => file.synced.resize(length as usize, 0),
+                Change::Write(offset, bytes) => {
+                    if i >= file.given_up {
+                        write(&mut file.synced, offset, &bytes);
+                    }
+                }
+            }
+        }
+        file.given_up = 0;
         Ok(())
     }
 

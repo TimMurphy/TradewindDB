@@ -44,8 +44,8 @@ pub struct RealDisk {
     /// Locked for as long as it is open. The lock covers the log too, whose
     /// name no other database has.
     main: File,
-    /// The main file's path, with symbolic links resolved, so that every way
-    /// of naming a database leads to the same log.
+    /// The main file's path, with symbolic links resolved, so that they lead
+    /// to the same log. Files with several hard links are refused.
     path: PathBuf,
     log: Option<File>,
     log_path: PathBuf,
@@ -65,6 +65,7 @@ impl RealDisk {
             TryLockError::Error(e) => Error::Io(e),
         })?;
 
+        check_links(&main)?;
         let path = path.canonicalize()?;
         let mut log_path = OsString::from(&path);
         log_path.push("-log");
@@ -82,6 +83,18 @@ impl RealDisk {
         })
     }
 
+    #[cfg(unix)]
+    fn open_directory(&self) -> io::Result<File> {
+        let directory = self.path.parent().unwrap_or(&self.path);
+        File::open(directory).map_err(|e| {
+            let message = format!(
+                "can't read the directory {}, which is needed to make changes durable: {e}",
+                directory.display()
+            );
+            io::Error::new(e.kind(), message)
+        })
+    }
+
     fn file(&mut self, file: FileId) -> io::Result<&mut File> {
         match file {
             FileId::Main => Ok(&mut self.main),
@@ -91,6 +104,47 @@ impl RealDisk {
                 .ok_or_else(|| io::Error::other("the log is not open")),
         }
     }
+}
+
+/// Gives the log the owner, group and permissions of the main file, because
+/// it has the same data. Until then, only its owner can use it.
+///
+/// Usually only an administrator can change the owner. If the group can't be
+/// changed either, the log stays private, rather than being open to a group
+/// that the main file isn't open to.
+#[cfg(unix)]
+fn share_like(log: &File, main: &File) {
+    use std::os::unix::fs::{MetadataExt, fchown};
+    let (Ok(ours), Ok(theirs)) = (log.metadata(), main.metadata()) else {
+        return;
+    };
+    let mut group_matches = ours.gid() == theirs.gid();
+    if ours.uid() != theirs.uid() && fchown(log, Some(theirs.uid()), Some(theirs.gid())).is_ok() {
+        group_matches = true;
+    }
+    if group_matches || fchown(log, None, Some(theirs.gid())).is_ok() {
+        // If this fails, the log just stays private.
+        let _ = log.set_permissions(theirs.permissions());
+    }
+}
+
+/// Refuses a file that has several names through hard links. Each name would
+/// lead to a different log, so changes in one of them could be missed.
+#[cfg(unix)]
+fn check_links(main: &File) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    if main.metadata()?.nlink() > 1 {
+        return Err(io::Error::other(
+            "the database file has more than one name (hard link), which isn't supported",
+        ));
+    }
+    Ok(())
+}
+
+/// The standard library only tells the number of hard links on Unix.
+#[cfg(not(unix))]
+fn check_links(_: &File) -> io::Result<()> {
+    Ok(())
 }
 
 impl Disk for RealDisk {
@@ -129,10 +183,7 @@ impl Disk for RealDisk {
 
     #[cfg(unix)]
     fn sync_directory(&mut self) -> io::Result<()> {
-        let Some(directory) = self.path.parent() else {
-            return Ok(());
-        };
-        match File::open(directory)?.sync_all() {
+        match self.open_directory()?.sync_all() {
             // Some file systems have no such operation.
             Err(e)
                 if matches!(
@@ -157,13 +208,20 @@ impl Disk for RealDisk {
     }
 
     fn create_log(&mut self) -> io::Result<()> {
+        // The directory has to be synced after this. If that isn't going to
+        // work, find out before leaving a file behind.
+        #[cfg(unix)]
+        self.open_directory()?;
+
         // Fails if there is a file with this name. There was none when the
         // database was opened, so it isn't ours to empty.
-        let log = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&self.log_path)?;
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let log = options.open(&self.log_path)?;
+        #[cfg(unix)]
+        share_like(&log, &self.main);
         self.log = Some(log);
         Ok(())
     }
