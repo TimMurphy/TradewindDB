@@ -4,14 +4,17 @@
 //! it needs one, so no more rows are read than necessary, and only those steps
 //! that need many rows at once keep them in memory.
 
+use std::ops::ControlFlow;
+
 use crate::catalog::{Catalog, Table};
-use crate::changes::{Changes, RowId, Scan};
+use crate::changes::{self, Changes, RowId, Scan, TableId};
 use crate::error::{Error, Result};
 use crate::expr;
 use crate::group::{Distinct, Groups};
-use crate::lookup;
-use crate::runs::{SortKey, Sorted, Sorter};
-use crate::sql::ast::{Aggregate, Column, Expr, Item, OrderBy, Select};
+use crate::lookup::{self, Ordered};
+use crate::runs::{self, SortKey, Sorted, Sorter};
+use crate::sql::ast::{Aggregate, Column, Expr, Item, OrderBy, Select, Summary};
+use crate::storage::btree;
 use crate::storage::pager::Pager;
 use crate::value::{DataType, Value};
 
@@ -61,17 +64,9 @@ pub fn plan(catalog: &Catalog, select: Select) -> Result<Query> {
         }
     }
 
-    let mut step: Box<dyn Step> = match table {
-        Some(table) => Box::new(Read::new(table, select.filter)?),
-        None => {
-            let filter = select.filter;
-            let filter = filter.map(|f| expr::bind_as(f, DataType::Boolean, "WHERE", &resolve));
-            Box::new(Once {
-                filter: filter.transpose()?,
-                done: false,
-            })
-        }
-    };
+    let filter = select.filter;
+    let filter = filter.map(|f| expr::bind_as(f, DataType::Boolean, "WHERE", &resolve));
+    let filter = filter.transpose()?;
     let width = exprs.len();
     let order = plan_order(
         select.order,
@@ -80,6 +75,10 @@ pub fn plan(catalog: &Catalog, select: Select) -> Result<Query> {
         &mut exprs,
         &resolve,
     )?;
+    let limit = plan_count(select.limit, "LIMIT")?;
+    let offset = plan_count(select.offset, "OFFSET")?.unwrap_or(0);
+    // No row after these can be in the result.
+    let keep = limit.map(|limit| limit.saturating_add(offset));
     let keys = plan_keys(select.group, &columns, &exprs, &resolve)?;
     let group_filter = match select.group_filter {
         Some(filter) => {
@@ -94,6 +93,23 @@ pub fn plan(catalog: &Catalog, select: Select) -> Result<Query> {
         || exprs
             .iter()
             .any(|expr| expr::find_aggregate(expr).is_some());
+    let mut read = table.map(|table| (table, Read::new(table, filter.clone())));
+    if let Some((table, read)) = &mut read
+        && let Some(keep) = keep
+        && !has_groups
+        && !select.distinct
+    {
+        let order = order.iter().map(|&(place, descending)| {
+            let column = column_of(&exprs[place])?;
+            Some((column, descending))
+        });
+        if let Some(order) = order.collect::<Option<Vec<_>>>()
+            && !order.is_empty()
+        {
+            read.only_first(table, &[order], keep, false);
+        }
+    }
+    let mut groups = None;
     if has_groups {
         // From here on, expressions use the columns of the groups.
         let names = |index: usize| match table {
@@ -109,9 +125,35 @@ pub fn plan(catalog: &Catalog, select: Select) -> Result<Query> {
         let filter = group_filter
             .map(|filter| regroup(filter, &keys, &mut aggregates, &names))
             .transpose()?;
+        // The smallest and largest values are at the ends of an index.
+        let ends = aggregates.iter().map(|aggregate| {
+            let descending = match aggregate.function {
+                Summary::Min => false,
+                Summary::Max => true,
+                Summary::Count | Summary::Sum => return None,
+            };
+            Some(vec![(column_of(aggregate.operand.as_ref()?)?, descending)])
+        });
+        if let Some((table, read)) = &mut read
+            && keys.is_empty()
+            && let Some(ends) = ends.collect::<Option<Vec<_>>>()
+        {
+            read.only_first(table, &ends, 1, true);
+        }
+        groups = Some((Groups::new(keys, aggregates), filter));
+    }
+
+    let mut step: Box<dyn Step> = match read {
+        Some((_, read)) => Box::new(read),
+        None => Box::new(Once {
+            filter,
+            done: false,
+        }),
+    };
+    if let Some((groups, filter)) = groups {
         step = Box::new(Group {
             input: Some(step),
-            groups: Groups::new(keys, aggregates),
+            groups,
         });
         if let Some(filter) = filter {
             step = Box::new(Filter {
@@ -120,8 +162,6 @@ pub fn plan(catalog: &Catalog, select: Select) -> Result<Query> {
             });
         }
     }
-    let limit = plan_count(select.limit, "LIMIT")?;
-    let offset = plan_count(select.offset, "OFFSET")?.unwrap_or(0);
 
     // Often the result is just the rows of the table.
     let table_width = table.map_or(0, |table| table.columns.len());
@@ -141,8 +181,6 @@ pub fn plan(catalog: &Catalog, select: Select) -> Result<Query> {
         });
     }
     if !order.is_empty() {
-        // No row after these can be in the result.
-        let keep = limit.map(|limit| limit.saturating_add(offset));
         step = Box::new(Sort::Unsorted(step, Sorter::new(order, keep)));
     }
     if limit.is_some() || offset > 0 {
@@ -156,6 +194,14 @@ pub fn plan(catalog: &Catalog, select: Select) -> Result<Query> {
         step = Box::new(Shorten { input: step, width });
     }
     Ok(Query { columns, step })
+}
+
+/// The column that an expression consists of, if it is one.
+fn column_of(expr: &Expr<usize>) -> Option<usize> {
+    match expr {
+        Expr::Column(column) => Some(*column),
+        _ => None,
+    }
 }
 
 /// The column of the result that a number in `clause` stands for.
@@ -374,25 +420,94 @@ impl Step for Once {
 /// others if an index helps.
 pub struct Read {
     scan: Scan,
+    id: TableId,
+    /// The name of the table.
     table: String,
     columns: Vec<Column>,
     filter: Option<Expr<usize>>,
+    /// If this isn't empty, only the first rows in each of these orders are
+    /// needed. They have to be sorted after this, because the rows that the
+    /// transaction has changed come last.
+    ends: Vec<Ordered>,
+    /// How many that are.
+    keep: u64,
+    /// The rows that have been found in this way.
+    first: std::vec::IntoIter<Row>,
 }
 
 impl Read {
-    pub fn new(table: &Table, filter: Option<Expr>) -> Result<Read> {
-        let resolve = |name: &str| table.resolve(name);
-        let filter = filter.map(|f| expr::bind_as(f, DataType::Boolean, "WHERE", &resolve));
-        let filter = filter.transpose()?;
-        let lookup = filter
+    pub fn new(table: &Table, filter: Option<Expr<usize>>) -> Read {
+        let lookups = filter
             .as_ref()
             .and_then(|filter| lookup::find(table, filter));
-        Ok(Read {
-            scan: Scan::new(table.id, lookup),
+        Read {
+            scan: Scan::new(table.id, lookups),
+            id: table.id,
             table: table.name.clone(),
             columns: table.columns.clone(),
             filter,
-        })
+            ends: Vec::new(),
+            keep: 0,
+            first: Vec::new().into_iter(),
+        }
+    }
+
+    /// Lets this leave out rows other than the first ones in each of these
+    /// orders, if indexes help with that. Some can be there more than once. With
+    /// `not_null`, rows don't count if they have `NULL` in the column that the
+    /// order is about.
+    fn only_first(&mut self, table: &Table, orders: &[Vec<SortKey>], keep: u64, not_null: bool) {
+        let filter = self.filter.as_ref();
+        let ends = orders
+            .iter()
+            .map(|order| lookup::in_order(table, filter, order, not_null));
+        if let Some(ends) = ends.collect::<Option<_>>() {
+            self.ends = ends;
+            self.keep = keep;
+        }
+    }
+
+    /// Finds these first rows, without those that the transaction has changed.
+    /// Gives up if that could take longer than reading the whole table, because
+    /// few rows meet the condition, or if they take up too much memory.
+    fn find_first(&self, source: &mut Source, ends: &[Ordered]) -> Result<Option<Vec<Row>>> {
+        let (mut rows, mut used) = (Vec::new(), 0);
+        let memory = source.pager.memory();
+        // Going to a row through an index takes less time than reading a page
+        // of the table and its rows.
+        let most = match self.id {
+            TableId::Stored(root) => 100 + btree::estimate_leaves::<u64>(source.pager, root)? / 2,
+            TableId::New(_) => 0,
+        };
+        if self.keep > most {
+            return Ok(None);
+        }
+        for end in ends {
+            let mut count = 0;
+            let done = changes::read_in_order(
+                source.pager,
+                source.changes,
+                self.id,
+                end,
+                most,
+                &mut |row| {
+                    self.check(&row)?;
+                    if meets(&self.filter, &row)? {
+                        used += runs::size(&row);
+                        rows.push(row);
+                        count += 1;
+                    }
+                    Ok(match count == self.keep || used > memory {
+                        true => ControlFlow::Break(()),
+                        false => ControlFlow::Continue(()),
+                    })
+                },
+            )?;
+            if !done || used > memory {
+                return Ok(None);
+            }
+        }
+        Ok(Some(rows))
     }
 
     pub fn next_with_id(&mut self, source: &mut Source) -> Result<Option<(RowId, Row)>> {
@@ -424,6 +539,16 @@ impl Read {
 
 impl Step for Read {
     fn next(&mut self, source: &mut Source) -> Result<Option<Row>> {
+        if !self.ends.is_empty() {
+            let ends = std::mem::take(&mut self.ends);
+            if let Some(rows) = self.find_first(source, &ends)? {
+                self.first = rows.into_iter();
+                self.scan = Scan::changed(self.id);
+            }
+        }
+        if let Some(row) = self.first.next() {
+            return Ok(Some(row));
+        }
         Ok(self.next_with_id(source)?.map(|(_, row)| row))
     }
 }
