@@ -17,6 +17,9 @@ use crate::{Database, Error, QueryResult, Result, Value};
 /// Small enough that the workload gets to a checkpoint a few times.
 const CHECKPOINT_SIZE: u64 = 30_000;
 
+/// In place of a statement, this compacts the database, which has to be open only once.
+const COMPACT: &str = ".compact";
+
 /// One step of a workload.
 enum Step {
     /// Statements that make up one commit.
@@ -70,6 +73,7 @@ fn workload() -> Vec<Step> {
             insert("b", 0..1, 10),
             insert("a", 42..50, 500),
         ]),
+        sql(COMPACT),
         Step::Reopen,
         insert("b", 1..12, 800),
         Step::Hold,
@@ -82,6 +86,7 @@ fn workload() -> Vec<Step> {
         )),
         Step::Release,
         sql("DELETE FROM a WHERE id >= 0 AND id < 30"),
+        sql(COMPACT),
         Step::Hold,
         transaction(vec![
             sql("DELETE FROM b"),
@@ -120,6 +125,7 @@ fn index_workload() -> Vec<Step> {
         sql("REINDEX TABLE a"),
         sql("CREATE UNIQUE INDEX names ON a (id, name)"),
         Step::Release,
+        sql(COMPACT),
         sql("DROP INDEX ids"),
         sql("UPDATE a SET name = 'short'"),
         sql("REINDEX INDEX names"),
@@ -158,6 +164,7 @@ fn large_workload() -> Vec<Step> {
         sql("UPDATE b SET id = 2, c9 = 1"),
         Step::Release,
         sql("DELETE FROM a"),
+        sql(COMPACT),
         insert("a", 5..7, 3000),
         sql(
             "CREATE TABLE d (id INTEGER PRIMARY KEY, data BLOB, amount DECIMAL(30, 5), \
@@ -215,6 +222,7 @@ fn definition_workload() -> Vec<Step> {
         )),
         sql("DROP TABLE a"),
         Step::Release,
+        sql(COMPACT),
         transaction(&[
             "ALTER TABLE b RENAME TO a",
             "ALTER TABLE a RENAME size TO number",
@@ -305,7 +313,11 @@ fn in_use(disk: &SimDisk, log: FileId) -> bool {
 
 fn commit(db: &mut Database, statements: &[String]) -> Result<()> {
     for sql in statements {
-        if let Err(e) = db.execute(sql) {
+        let result = match &sql[..] {
+            COMPACT => db.compact(),
+            sql => db.execute(sql).map(|_| ()),
+        };
+        if let Err(e) = result {
             if db.in_transaction() {
                 let _ = db.execute("ROLLBACK");
             }
@@ -1215,7 +1227,7 @@ fn damage(good: &[u8], use_it: impl Fn(&mut Database) -> Result<QueryResult>) ->
 #[test]
 fn damage_with_valid_checksums_never_panics() {
     let disk = SimDisk::new();
-    assert_eq!(run(&disk, &workload()), 12);
+    assert_eq!(run(&disk, &workload()), 14);
     let refused = damage(&disk.content(FileId::Main), |db| {
         db.execute("SELECT * FROM a WHERE id = 5")?;
         db.execute("SELECT * FROM b")?;
@@ -1455,6 +1467,9 @@ fn interrupted_statements_change_nothing() {
             let Step::Commit(statements) = step else {
                 continue;
             };
+            if statements[0] == COMPACT {
+                other = None;
+            }
             let mut checks = 1;
             loop {
                 db.interrupter().interrupt_after(checks);

@@ -223,6 +223,23 @@ fn limited_shell(path: &Path, limit: u64, script: &str) -> (String, String) {
 }
 
 #[test]
+fn databases_are_copied_and_compacted() {
+    let (file, copy) = (TempFile::new("backup"), TempFile::new("its copy"));
+    let path = copy.0.display();
+    let script = format!("{CREATE}{}.backup \"{path}\"\n.compact\n", insert(100));
+    let (output, errors, success) = shell(&file.0, &script);
+    assert!(
+        output.ends_with("Database copied.\nDatabase compacted.\n"),
+        "{output}"
+    );
+    assert!(success, "{errors}");
+    let (output, ..) = shell(&copy.0, "SELECT * FROM t;");
+    assert!(output.ends_with("(100 rows)\n"), "{output}");
+    let (_, errors, success) = shell(&file.0, &format!(".backup {path}\n"));
+    assert!(errors.starts_with("I/O error") && !success, "{errors}");
+}
+
+#[test]
 fn damage_is_shown() {
     let file = TempFile::new("check");
     let script = format!("{CREATE}{}.check\n", insert(100));

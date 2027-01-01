@@ -9,7 +9,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use super::{claims, state, temporary};
+use super::{claims, pager, state, temporary};
 use crate::error::Result;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -30,6 +30,9 @@ pub enum FileId {
     /// What the session with this number doesn't have space for in memory, also
     /// in the lock folder.
     Temporary(usize),
+    /// A compact copy of the database that is being made, also in the lock folder. It is
+    /// going to take the place of the main file.
+    Compact,
 }
 
 /// The logs, which are used in turn.
@@ -115,6 +118,18 @@ pub trait Disk: Send + Sync {
     fn exists(&mut self, file: FileId) -> bool;
     fn create_log(&mut self, log: FileId) -> io::Result<()>;
     fn remove_log(&mut self, log: FileId) -> io::Result<()>;
+    /// Opens the main file again. Something else can have taken its place since, unless
+    /// this holds [`Lock::Gate`] or has the database open.
+    fn open_main(&mut self) -> io::Result<()>;
+    /// Puts [`FileId::Compact`] in the place of the main file, as one step. This lasts once
+    /// the directory has been synced. Nobody else may have the database open. If it fails,
+    /// the main file is still the old one.
+    fn replace_main(&mut self) -> io::Result<()>;
+    /// Removes [`FileId::Compact`], if there is one. If it can't be removed, it only takes
+    /// up space.
+    fn remove_compact(&mut self);
+    /// Lets the same people use a new file with the same data, as far as possible.
+    fn share(&mut self, file: &File);
     /// Where a file is, for error messages.
     fn name(&self, file: FileId) -> String;
 
@@ -190,6 +205,17 @@ impl LogFile {
     }
 }
 
+fn open_main(path: &Path) -> io::Result<File> {
+    let main = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    check_links(&main)?;
+    Ok(main)
+}
+
 /// The path of a file that belongs to the database at `path`.
 fn with_ending(path: &Path, ending: &str) -> PathBuf {
     let mut path = OsString::from(path);
@@ -200,13 +226,7 @@ fn with_ending(path: &Path, ending: &str) -> PathBuf {
 impl RealDisk {
     /// Opens a database's files, creating the main one if needed.
     pub fn open(path: &Path) -> Result<RealDisk> {
-        let main = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)?;
-        check_links(&main)?;
+        let main = open_main(path)?;
         let path = path.canonicalize()?;
         let log = |ending| LogFile {
             file: None,
@@ -241,7 +261,7 @@ impl RealDisk {
             FileId::Main => return Ok(&mut self.main),
             FileId::Log => &mut self.log,
             FileId::Log2 => &mut self.log2,
-            FileId::State | FileId::Claims(_) | FileId::Temporary(_) => {
+            FileId::State | FileId::Claims(_) | FileId::Temporary(_) | FileId::Compact => {
                 let index = match self.files.iter().position(|(id, _)| *id == file) {
                     Some(index) => index,
                     None => {
@@ -406,6 +426,7 @@ fn folder_file(id: FileId) -> (String, &'static [u8; 8]) {
         FileId::State => ("state".into(), state::MAGIC),
         FileId::Claims(session) => (format!("claims-{}", session + 1), claims::MAGIC),
         FileId::Temporary(session) => (format!("temporary-{}", session + 1), temporary::MAGIC),
+        FileId::Compact => ("compact".into(), pager::MAGIC),
         _ => unreachable!("this file isn't in the folder"),
     }
 }
@@ -504,7 +525,7 @@ impl Disk for RealDisk {
     fn sync(&mut self, file: FileId) -> io::Result<()> {
         let file_handle = self.file(file)?;
         match file {
-            FileId::Main => file_handle.sync_all(),
+            FileId::Main | FileId::Compact => file_handle.sync_all(),
             // Leaves out what isn't needed to read the data back, such as
             // when the file was changed. This runs for every commit.
             _ => file_handle.sync_data(),
@@ -572,12 +593,60 @@ impl Disk for RealDisk {
         std::fs::remove_file(&log.path)
     }
 
+    fn open_main(&mut self) -> io::Result<()> {
+        self.main = open_main(&self.path)?;
+        Ok(())
+    }
+
+    fn replace_main(&mut self) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let about = |file: &File| {
+                let found = file.metadata()?;
+                let mode = found.permissions().mode() & 0o777;
+                io::Result::Ok((found.uid(), found.gid(), mode))
+            };
+            let theirs = about(&self.main)?;
+            if about(self.file(FileId::Compact)?)? != theirs {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "can't give the compact copy the same owner, group and permissions as the \
+                     database",
+                ));
+            }
+        }
+        // It stays open, so that nothing can fail once it has its new name.
+        self.file(FileId::Compact)?;
+        let path = self.folder.join(folder_file(FileId::Compact).0);
+        fs::rename(path, &self.path)?;
+        let index = self.files.iter().position(|(id, _)| *id == FileId::Compact);
+        self.main = self.files.swap_remove(index.expect("it is open")).1;
+        Ok(())
+    }
+
+    fn remove_compact(&mut self) {
+        // Closed first, because Windows can't always remove an open file.
+        self.close(FileId::Compact);
+        self.remove_data(FileId::Compact);
+    }
+
+    #[cfg(unix)]
+    fn share(&mut self, file: &File) {
+        share_like(file, &self.main, false);
+    }
+
+    #[cfg(not(unix))]
+    fn share(&mut self, _: &File) {}
+
     fn name(&self, file: FileId) -> String {
         let path = match file {
             FileId::Main => &self.path,
             FileId::Log => &self.log.path,
             FileId::Log2 => &self.log2.path,
-            FileId::State | FileId::Claims(_) | FileId::Temporary(_) => &self.folder,
+            FileId::State | FileId::Claims(_) | FileId::Temporary(_) | FileId::Compact => {
+                &self.folder
+            }
         };
         path.display().to_string()
     }
@@ -673,6 +742,7 @@ impl Disk for RealDisk {
         let gate = gate.map(|index| self.locks.swap_remove(index));
         self.locks.clear();
         self.remove_data(FileId::State);
+        self.remove_data(FileId::Compact);
         for session in self.sessions_with("temporary-") {
             self.remove_data(FileId::Temporary(session));
         }

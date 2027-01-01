@@ -4,6 +4,7 @@
 //! is below the engine, which its public API doesn't allow.
 
 mod check_tests;
+mod copy_tests;
 mod crash_tests;
 mod definition_tests;
 pub mod interleave;

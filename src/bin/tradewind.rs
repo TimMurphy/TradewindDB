@@ -25,6 +25,8 @@ These are on a line of their own, without a semicolon:
   .schema [name]   shows how the tables with their indexes, and the views, can be created
   .mode csv        prints rows as CSV, and nothing else
   .mode table      prints rows as a table again
+  .backup <file>   copies the database to a new file
+  .compact         writes the database again without unused space
   .check           goes through the whole database to find damage
   .help            shows this
   .quit            leaves the shell
@@ -371,6 +373,14 @@ fn command(
                 writeln!(output, "{}", escape(&index.name))?;
             }
         }
+        [".backup", _, ..] => {
+            db.back_up(argument(line, ".backup"))?;
+            writeln!(output, "Database copied.")?;
+        }
+        [".compact"] => {
+            db.compact()?;
+            writeln!(output, "Database compacted.")?;
+        }
         [".check"] => {
             let problems = db.check()?;
             for problem in &problems {
@@ -386,10 +396,7 @@ fn command(
             print_schema(output, &tables, &views)?;
         }
         [".schema", ..] => {
-            // A name can have spaces, and be in quotes as in a statement.
-            let name = line.trim()[".schema".len()..].trim();
-            let inner = name.strip_prefix('"').and_then(|n| n.strip_suffix('"'));
-            let name = inner.map_or(name.to_string(), |inner| inner.replace("\"\"", "\""));
+            let name = argument(line, ".schema");
             let (mut tables, mut views) = definitions(db)?;
             tables.retain(|table| table.name.eq_ignore_ascii_case(&name));
             views.retain(|view| view.name.eq_ignore_ascii_case(&name));
@@ -409,6 +416,14 @@ fn command(
         }
     }
     Ok(Done::Yes)
+}
+
+/// What follows a command: one name, which can have spaces, and be in quotes as in a
+/// statement.
+fn argument(line: &str, command: &str) -> String {
+    let name = line.trim()[command.len()..].trim();
+    let inner = name.strip_prefix('"').and_then(|n| n.strip_suffix('"'));
+    inner.map_or(name.to_string(), |inner| inner.replace("\"\"", "\""))
 }
 
 /// The tables and views as they are at one time.

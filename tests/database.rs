@@ -1135,6 +1135,125 @@ fn only_drop_index_can_be_part_of_a_transaction() {
 }
 
 #[test]
+fn databases_can_be_copied_and_compacted() {
+    let file = TempFile::new("original");
+    let copy = TempFile::new("a copy");
+    let mut db = sample(&file);
+    let all = "SELECT * FROM t ORDER BY id";
+    let before = rows(&mut db, all);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let private = std::fs::Permissions::from_mode(0o600);
+        std::fs::set_permissions(&file, private).unwrap();
+    }
+    db.back_up(&copy).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |file: &TempFile| std::fs::metadata(file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&copy), 0o600);
+        // Also what new files usually don't get.
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o666)).unwrap();
+        let open = TempFile::new("an open copy");
+        db.back_up(&open).unwrap();
+        assert_eq!(mode(&open), 0o666);
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    // It isn't written over.
+    let result = db.back_up(&copy);
+    assert!(
+        matches!(&result, Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists),
+        "{result:?}"
+    );
+    db.execute("DELETE FROM t").unwrap();
+    db.execute("BEGIN").unwrap();
+    assert!(matches!(db.back_up("nowhere"), Err(Error::Semantic(_))));
+    assert!(matches!(db.compact(), Err(Error::Semantic(_))));
+    db.execute("ROLLBACK").unwrap();
+
+    let mut other = copy.open();
+    assert_eq!(rows(&mut other, all), before);
+    assert_eq!(other.check().unwrap(), []);
+    let values: Vec<_> = (0..2000)
+        .map(|i| format!("({i}, 'name {i}', NULL)"))
+        .collect();
+    other
+        .execute(&format!("INSERT INTO t VALUES {}", values.join(", ")))
+        .unwrap();
+    other.execute("DELETE FROM t WHERE id > 20").unwrap();
+    let kept = rows(&mut other, all);
+    let size = |file: &TempFile| std::fs::metadata(file).unwrap().len();
+    let second = copy.open();
+    let full = {
+        drop(other);
+        drop(second);
+        size(&copy)
+    };
+    let mut other = copy.open();
+    let mut second = copy.open();
+    assert!(matches!(other.compact(), Err(Error::InUse)));
+    second.close().unwrap();
+    other.compact().unwrap();
+    assert!(size(&copy) < full / 4, "{} of {full}", size(&copy));
+    second = copy.open();
+    assert_eq!(rows(&mut second, all), kept);
+    other
+        .execute("INSERT INTO t VALUES (9999, 'new', TRUE)")
+        .unwrap();
+    assert_eq!(rows(&mut second, all).len(), kept.len() + 1);
+    #[cfg(unix)]
+    for file in [&file, &copy] {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    other.close().unwrap();
+    second.close().unwrap();
+    assert_eq!(copy.open().check().unwrap(), []);
+
+    // A log that is there would be taken for one of the copy.
+    std::fs::remove_file(&copy).unwrap();
+    let mut log = std::ffi::OsString::from(copy.as_ref());
+    log.push("-log");
+    std::fs::write(&log, "something").unwrap();
+    let result = db.back_up(&copy);
+    assert!(result.is_err() && !copy.as_ref().exists(), "{result:?}");
+    std::fs::remove_file(&log).unwrap();
+    db.back_up(&copy).unwrap();
+}
+
+/// Tables and indexes from before they had numbers have their old root pages instead.
+#[test]
+fn old_databases_can_be_compacted() {
+    let file = TempFile::new("compact-version-5");
+    std::fs::write(&file, include_bytes!("data/version-5")).unwrap();
+    let mut db = file.open();
+    let read = |db: &mut Database| {
+        let tables = db.tables().unwrap();
+        let rows = tables.iter().map(|table| {
+            let name = &table.name;
+            rows(db, &format!("SELECT * FROM {name}"))
+        });
+        (rows.collect::<Vec<_>>(), tables.clone())
+    };
+    // Then there are fewer pages than the largest number that something has, which is its
+    // old root page. New numbers have to be larger.
+    db.execute("DROP TABLE ports").unwrap();
+    let before = read(&mut db);
+    for round in 0..3 {
+        db.compact().unwrap();
+        assert_eq!(read(&mut db), before);
+        db.execute(&format!("CREATE TABLE new{round} (a INTEGER PRIMARY KEY)"))
+            .unwrap();
+        assert_eq!(db.check().unwrap(), []);
+        db.close().unwrap();
+        db = file.open();
+        db.execute(&format!("DROP TABLE new{round}")).unwrap();
+    }
+}
+
+#[test]
 fn indexes_can_be_built_again() {
     let file = TempFile::new("reindex");
     let mut db = sample(&file);
