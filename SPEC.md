@@ -1,6 +1,6 @@
 # TradewindDB specification
 
-This is the record of what TradewindDB should do. It describes intent; work is delivered in milestones. Milestones 1 to 5 are done. Milestones 6 to 12 are drafts of what is left until version 1.0, in the order in which they are planned, and each is settled before work on it starts.
+This is the record of what TradewindDB should do. It describes intent; work is delivered in milestones. Milestones 1 to 5 are done. Milestones 6 to 12 are what is left until version 1.0, in the order in which they are worked on. Details that only show during the work are settled then, and recorded here.
 
 ## Overview
 
@@ -176,19 +176,19 @@ Measured on one Linux computer with an NVMe disk, with 3 million rows in a file 
 
 ## Milestone 6
 
-Draft. Queries on one table can calculate, sort, limit and summarize.
+Queries on one table can calculate, sort, limit and summarize.
 
 ### SQL
 
-- `SELECT [DISTINCT] expr [[AS] name], ... FROM t [WHERE expr] [GROUP BY expr, ...] [HAVING expr] [ORDER BY expr [ASC | DESC], ...] [LIMIT n [OFFSET n]]`. A column of the result without a name of its own is called by its expression.
-- Arithmetic on integers: `+`, `-`, `*`, `/` and `%`. Division drops the remainder. A result that doesn't fit in 64 bits and a division by zero fail with an error of their own. Arithmetic with `NULL` gives `NULL`.
-- `||` joins texts. `LENGTH`, `LOWER`, `UPPER`, `SUBSTR`, `ABS` and `COALESCE` are the first functions. `LOWER` and `UPPER` only change ASCII letters.
-- `[NOT] IN (expr, ...)`, `[NOT] BETWEEN`, `[NOT] LIKE` with `%` and `_`, and `CASE`. `LIKE` is case-sensitive.
+- `SELECT [DISTINCT] expr [[AS] name], ... FROM t [WHERE expr] [GROUP BY expr, ...] [HAVING expr] [ORDER BY expr [ASC | DESC], ...] [LIMIT n [OFFSET n]]`. A column of the result without a name of its own is called by its expression, as it is written. `*` can be listed along with others. Without `FROM`, the result is calculated once.
+- Arithmetic on integers: `+`, `-`, `*`, `/` and `%`. Division drops the remainder. A result that doesn't fit in 64 bits and a division by zero fail with an error of their own, `Arithmetic`. Arithmetic with `NULL` gives `NULL`.
+- `||` joins texts. `LENGTH`, `LOWER`, `UPPER`, `SUBSTR`, `ABS` and `COALESCE` are the first functions. `LOWER` and `UPPER` only change ASCII letters. Lengths and places in a text count characters, and the first has the number 1.
+- `[NOT] IN (expr, ...)`, `[NOT] BETWEEN`, `[NOT] LIKE` with `%` and `_`, and `CASE`. `LIKE` is case-sensitive. `ESCAPE` names a character that makes the next one in the pattern stand for itself. There is none by default.
 - Aggregates: `COUNT(*)`, and `COUNT`, `SUM`, `MIN` and `MAX` of an expression, each optionally with `DISTINCT`. They leave out `NULL`. Without `GROUP BY`, they give one row, even for no rows at all. Then `COUNT` is 0 and the others are `NULL`. `AVG` comes with the types of milestone 9.
 - A column outside an aggregate has to be in the `GROUP BY`. `NULL`s make one group, and count as the same for `DISTINCT`.
 - `ORDER BY` can use names and numbers of result columns, and columns that aren't in the result. With `GROUP BY`, the same rule applies to these as to the result, and with `DISTINCT`, only expressions of the result can be used. `NULL` comes first, or last with `DESC`, which is the order of the indexes.
 - These expressions also work in `UPDATE`, `DELETE` and the values of an `INSERT`, except for aggregates.
-- As few new words as possible are reserved, because that breaks tables that use them as names.
+- As few new words as possible are reserved, because that breaks tables that use them as names. `CASE` is one.
 
 ### Running queries
 
@@ -201,7 +201,7 @@ Draft. Queries on one table can calculate, sort, limit and summarize.
 
 ### Steps
 
-1. The chain of steps, arithmetic, functions and names for result columns.
+1. The chain of steps, arithmetic, functions and names for result columns. Done.
 2. `ORDER BY`, `LIMIT`, `OFFSET` and `DISTINCT`.
 3. Aggregates, `GROUP BY` and `HAVING`.
 4. Temporary files.
@@ -210,7 +210,7 @@ Draft. Queries on one table can calculate, sort, limit and summarize.
 
 ## Milestone 7
 
-Draft. The library is safe and quick to use from a program.
+The library is safe and quick to use from a program.
 
 - **Parameters:** `?` and `?1` stand for values that the program passes along with the SQL, so that it never has to put them into the text itself. This is the protection against SQL injection.
 - **Prepared statements:** a statement is parsed once and run many times. It is prepared again by itself if the definitions of tables have changed.
@@ -232,7 +232,7 @@ Draft. The library is safe and quick to use from a program.
 
 ## Milestone 8
 
-Draft. Queries can use several tables.
+Queries can use several tables.
 
 ### SQL
 
@@ -258,7 +258,7 @@ Draft. Queries can use several tables.
 
 ## Milestone 9
 
-Draft. Rows can be large, and there are more types of values. This changes the file format, to version 6. Later milestones raise the version again if they need to, and older files are upgraded when they are opened, as before.
+Rows can be large, and there are more types of values. This changes the file format, to version 6. Later milestones raise the version again if they need to, and older files are upgraded when they are opened, as before.
 
 ### Large rows
 
@@ -297,7 +297,7 @@ The limits, and how large rows are handled, are the same as in PostgreSQL, which
 
 ## Milestone 10
 
-Draft. Tables can be changed and dropped, and can fill in values by themselves.
+Tables can be changed and dropped, and can fill in values by themselves.
 
 - `DROP TABLE t`, which also drops its indexes and large values, and frees their pages in one commit.
 - `ALTER TABLE t RENAME TO name`, `RENAME COLUMN a TO b`, `ADD COLUMN ...` and `DROP COLUMN a`. Adding and dropping a column doesn't rewrite the rows. Rows from before have the new column's default, so a `NOT NULL` column needs one if the table has rows. A column that needs a different value in each row, because it is a key, unique or numbered automatically, can only be added to a table without rows. A column that is part of a key or an index can't be dropped. `ALTER INDEX name RENAME TO name` is there too.
@@ -318,7 +318,7 @@ Draft. Tables can be changed and dropped, and can fill in values by themselves.
 
 ## Milestone 11
 
-Draft. The database can keep more rules by itself.
+The database can keep more rules by itself.
 
 - `CHECK (expr)` for a column or a table. A row is refused if the condition is false, but not if it is `NULL`.
 - `FOREIGN KEY (col, ...) REFERENCES t (col, ...)`, and `REFERENCES` after a column. The columns referred to have to be a primary key or unique. A foreign key with a `NULL` isn't checked.
@@ -340,7 +340,7 @@ Draft. The database can keep more rules by itself.
 
 ## Milestone 12
 
-Draft. The engine can be looked after and relied on, and is released as version 1.0.
+The engine can be looked after and relied on, and is released as version 1.0.
 
 - **Backup:** copies a database to a new file while others use it. The copy is one snapshot.
 - **Compacting:** writes the database to a new file without free and half-empty pages. This needs the database to itself at first.
@@ -428,7 +428,7 @@ These aren't planned in detail, and may never come: a server, recursive `WITH`, 
 
 ## Open questions
 
-None at the moment. The drafts of milestones 6 to 12 are still to be confirmed, each before work on it starts.
+None at the moment.
 
 ## Change log
 
@@ -463,3 +463,5 @@ None at the moment. The drafts of milestones 6 to 12 are still to be confirmed, 
 | 2027-01-01 | Drafted milestones 6 to 12, which lead to version 1.0: queries on one table, the library's API, joins, large rows and types, changing tables, rules, and upkeep and release. |
 | 2027-01-01 | Decided that the largest row, and the handling of large rows, are the same as in PostgreSQL. |
 | 2027-01-01 | Settled the open questions: temporary files for large sorts, exact decimal numbers in milestone 9, UTC only, `GENERATED ... AS IDENTITY`, a new format version whenever one is needed, no stronger isolation before 1.0, and the release as `tradewinddb` for the current stable Rust. |
+| 2027-01-01 | Confirmed milestones 6 to 12. |
+| 2027-01-01 | Added arithmetic, functions, `CASE`, `IN`, `BETWEEN`, `LIKE`, names for result columns, and `SELECT` without a table. |

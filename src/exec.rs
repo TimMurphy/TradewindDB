@@ -4,12 +4,12 @@ use crate::catalog::{Catalog, Table};
 use crate::changes::{self, Changes, KeyChanges, RowId};
 use crate::error::{Error, Result};
 use crate::expr;
-use crate::lookup;
-use crate::sql::ast::{Expr, Statement};
+use crate::query::{self, Query, Read, Source};
+use crate::sql::ast::{Expr, Select, Statement};
 use crate::storage::btree;
 use crate::storage::pager::Pager;
 use crate::storage::row;
-use crate::value::{DataType, Value};
+use crate::value::Value;
 
 /// What a statement produced.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,11 +74,7 @@ pub fn execute(
             columns,
             rows,
         } => insert(pager, changes, catalog, &table, columns, rows),
-        Statement::Select {
-            columns,
-            table,
-            filter,
-        } => select(pager, changes, catalog.table(&table)?, columns, filter),
+        Statement::Select(statement) => select(pager, changes, catalog, statement),
         Statement::Update {
             table,
             changes: assignments,
@@ -163,20 +159,15 @@ fn check_not_null(table: &Table, row: &[Value]) -> Result<()> {
 fn select(
     pager: &mut Pager,
     changes: &Changes,
-    table: &Table,
-    columns: Option<Vec<String>>,
-    filter: Option<Expr>,
+    catalog: &Catalog,
+    select: Select,
 ) -> Result<QueryResult> {
-    let columns = columns.unwrap_or_else(|| table.columns.iter().map(|c| c.name.clone()).collect());
-    let indexes = columns
-        .iter()
-        .map(|name| table.column_index(name))
-        .collect::<Result<Vec<_>>>()?;
+    let Query { columns, mut step } = query::plan(catalog, select)?;
+    let mut source = Source { pager, changes };
     let mut rows = Vec::new();
-    scan(pager, changes, table, filter, |_, row| {
-        rows.push(indexes.iter().map(|&i| row[i].clone()).collect());
-        Ok(())
-    })?;
+    while let Some(row) = step.next(&mut source)? {
+        rows.push(row);
+    }
     Ok(QueryResult::Rows { columns, rows })
 }
 
@@ -248,7 +239,6 @@ fn delete(
 }
 
 /// Calls `found` with the id and values of each row that meets the condition.
-/// Reads only some of the rows if an index helps to find them.
 fn scan(
     pager: &mut Pager,
     changes: &Changes,
@@ -256,40 +246,10 @@ fn scan(
     filter: Option<Expr>,
     mut found: impl FnMut(RowId, &[Value]) -> Result<()>,
 ) -> Result<()> {
-    let filter = filter
-        .map(|f| expr::bind_as(f, DataType::Boolean, "WHERE", &|name| table.resolve(name)))
-        .transpose()?;
-    let lookup = filter
-        .as_ref()
-        .and_then(|filter| lookup::find(table, filter));
-    changes::scan(pager, changes, table.id, lookup.as_ref(), |id, row| {
-        check_stored_row(table, &row)?;
-        if let Some(filter) = &filter
-            && expr::truth(filter, &row)? != Some(true)
-        {
-            return Ok(());
-        }
-        found(id, &row)
-    })
-}
-
-/// Makes sure that a row from the file fits its table.
-fn check_stored_row(table: &Table, row: &[Value]) -> Result<()> {
-    let fits = row.len() == table.columns.len()
-        && table
-            .columns
-            .iter()
-            .zip(row)
-            .all(|(column, value)| match value.data_type() {
-                Some(data_type) => data_type == column.data_type,
-                None => !column.not_null,
-            });
-    if fits {
-        Ok(())
-    } else {
-        Err(Error::corrupt(format!(
-            "a row doesn't fit table '{}'",
-            table.name
-        )))
+    let mut read = Read::new(table, filter)?;
+    let mut source = Source { pager, changes };
+    while let Some((id, row)) = read.next_with_id(&mut source)? {
+        found(id, &row)?;
     }
+    Ok(())
 }

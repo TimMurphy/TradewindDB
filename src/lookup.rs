@@ -7,14 +7,15 @@
 //! to others, so the whole condition still has to be checked.
 
 use crate::catalog::{Index, Table};
+use crate::expr;
 use crate::sql::ast::{CompareOp, Expr};
 use crate::storage::entry;
 use crate::value::Value;
 
 /// A part of an index that has the entries of all rows of interest.
 #[derive(Debug, PartialEq, Eq)]
-pub struct Lookup<'t> {
-    pub index: &'t Index,
+pub struct Lookup {
+    pub index: Index,
     /// No key of these entries is less.
     pub start: Vec<u8>,
     /// All of them are less than this, if there is a limit.
@@ -23,7 +24,7 @@ pub struct Lookup<'t> {
     pub single: bool,
 }
 
-impl Lookup<'_> {
+impl Lookup {
     /// Whether an entry with this key is in the part.
     pub fn contains(&self, key: &[u8]) -> bool {
         key >= &self.start[..] && self.end.as_ref().is_none_or(|end| key < &end[..])
@@ -38,7 +39,7 @@ type Term = (usize, CompareOp, Value);
 /// which all columns have to have certain values. Then it is the number of
 /// columns with such values that counts, and then whether the next one has a
 /// range.
-pub fn find<'t>(table: &'t Table, condition: &Expr<usize>) -> Option<Lookup<'t>> {
+pub fn find(table: &Table, condition: &Expr<usize>) -> Option<Lookup> {
     let mut terms = Vec::new();
     collect_terms(condition, &mut terms);
     let mut best = None;
@@ -71,7 +72,7 @@ pub fn find<'t>(table: &'t Table, condition: &Expr<usize>) -> Option<Lookup<'t>>
     let ((single, ..), (index, equal, ranges)) = best?;
     let (start, end) = bounds(&entry::encode(&equal), &ranges);
     Some(Lookup {
-        index,
+        index: index.clone(),
         start,
         end,
         single,
@@ -93,6 +94,18 @@ fn collect_terms(condition: &Expr<usize>, terms: &mut Vec<Term>) {
                 terms.push((column, op, value));
             }
         }
+        Expr::Between {
+            operand,
+            low,
+            high,
+            negated: false,
+        } => {
+            if let Expr::Column(column) = **operand {
+                let low = constant(low).map(|value| (column, CompareOp::GreaterEq, value));
+                let high = constant(high).map(|value| (column, CompareOp::LessEq, value));
+                terms.extend(low.into_iter().chain(high));
+            }
+        }
         _ => {}
     }
 }
@@ -110,15 +123,12 @@ fn turned_around(op: CompareOp) -> CompareOp {
 
 /// The value of an expression without columns, if it has one that isn't `NULL`.
 fn constant(expr: &Expr<usize>) -> Option<Value> {
-    match expr {
-        Expr::Literal(Value::Null) => None,
-        Expr::Literal(value) => Some(value.clone()),
-        Expr::Negate(operand) => match constant(operand)? {
-            Value::Integer(i) => i.checked_neg().map(Value::Integer),
-            _ => None,
-        },
-        _ => None,
+    if !expr::is_constant(expr) {
+        return None;
     }
+    // If it has none, that is an error when it is evaluated for a row.
+    let value = expr::evaluate(expr, &[]).ok()?;
+    (value != Value::Null).then_some(value)
 }
 
 /// Where the entries start and end that have `prefix`, and whose next column
@@ -159,8 +169,7 @@ mod tests {
     use super::*;
     use crate::catalog::Build;
     use crate::changes::TableId;
-    use crate::expr;
-    use crate::sql::ast::{Column, Command, Statement};
+    use crate::sql::ast::{Column, Command, Select, Statement};
     use crate::sql::parse;
     use crate::value::DataType;
 
@@ -185,7 +194,7 @@ mod tests {
 
     fn condition(table: &Table, sql: &str) -> Expr<usize> {
         let sql = format!("SELECT * FROM t WHERE {sql}");
-        let Ok(Command::Statement(Statement::Select { filter, .. })) = parse(&sql) else {
+        let Ok(Command::Statement(Statement::Select(Select { filter, .. }))) = parse(&sql) else {
             unreachable!()
         };
         expr::bind(filter.unwrap(), &|name| table.resolve(name))
@@ -225,6 +234,12 @@ mod tests {
             ("a = b", None),
             ("1 = 1", None),
             ("a = -(-9223372036854775808)", None),
+            ("a + 0 = 1", None),
+            ("a = 1 / 0", None),
+            ("a NOT BETWEEN 1 AND 2", None),
+            ("a = 2 * 3 - LENGTH('abc')", Some(0)),
+            ("d BETWEEN 1 AND 2", Some(2)),
+            ("d BETWEEN a AND 2", Some(2)),
         ] {
             let found = find(&table, &condition(&table, sql));
             let found = found.map(|lookup| lookup.index.root);
@@ -254,6 +269,8 @@ mod tests {
             "a > -1 AND a < 255",
             "a >= -1 AND a > 0 AND a <= 255 AND a < 9",
             "a > 1 AND a < 0",
+            "a BETWEEN 0 AND 255",
+            "a = 1 AND b BETWEEN 1 AND 0",
             "a > 9223372036854775807",
             "a >= 9223372036854775807",
             "a = 255 AND b = 255",

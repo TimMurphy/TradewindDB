@@ -30,6 +30,7 @@ mod error;
 mod exec;
 mod expr;
 mod lookup;
+mod query;
 mod sql;
 mod storage;
 #[cfg(test)]

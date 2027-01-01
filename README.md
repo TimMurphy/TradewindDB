@@ -62,12 +62,20 @@ Each open `Database` uses about a dozen files, which counts towards the system's
 - `CREATE [UNIQUE] INDEX name ON t (column, ...)`, also for a table that has rows. Others can read and change the table meanwhile. This can't be part of a transaction. With `UNIQUE`, it fails if two rows have the same values, unless one of these is `NULL`.
 - `DROP INDEX name`. The indexes of keys have no name, and stay.
 - `INSERT INTO t [(columns)] VALUES (...), (...)`
-- `SELECT * | columns FROM t [WHERE condition]`
+- `SELECT expression [[AS] name], ... [FROM t] [WHERE condition]`, where `*` stands for all columns
 - `UPDATE t SET column = value, ... [WHERE condition]`
 - `DELETE FROM t [WHERE condition]`
 - `BEGIN`, `COMMIT` and `ROLLBACK`. Any error during a transaction undoes it, and only `ROLLBACK` is accepted after that.
 
-Values and conditions can use column names, but there is no arithmetic yet. Conditions can also use comparisons, `IS [NOT] NULL`, `AND`, `OR`, `NOT` and parentheses.
+Expressions can use:
+
+- column names, numbers, texts in single quotes, `TRUE`, `FALSE` and `NULL`
+- `+`, `-`, `*`, `/` and `%` on integers. Division drops the remainder. A division by zero, or a result that is too large, is an error.
+- `||` to join texts
+- `=`, `<>`, `<`, `<=`, `>`, `>=`, `IS [NOT] NULL`, `[NOT] IN (...)`, `[NOT] BETWEEN ... AND ...`, and `[NOT] LIKE`, in which `%` stands for any characters and `_` for one
+- `AND`, `OR`, `NOT` and parentheses
+- `CASE WHEN ... THEN ... ELSE ... END`
+- `ABS`, `COALESCE`, `LENGTH`, `LOWER`, `SUBSTR(text, start, length)` and `UPPER`
 
 ### Finding rows
 
@@ -96,7 +104,7 @@ To back up a database, copy it while no program has it open and there are no log
 
 - `src/lib.rs`: the library's API, and running statements and transactions
 - `src/sql/`: turns SQL text into a syntax tree
-- `src/exec.rs`, `expr.rs`, `lookup.rs`, `build.rs`, `catalog.rs` and `changes.rs`: run statements, evaluate conditions, choose and build indexes, and keep track of tables and of what a transaction has changed
+- `src/exec.rs`, `query.rs`, `expr.rs`, `lookup.rs`, `build.rs`, `catalog.rs` and `changes.rs`: run statements, evaluate conditions, choose and build indexes, and keep track of tables and of what a transaction has changed
 - `src/storage/`: pages, B+trees, the write-ahead logs, and the locks that sessions share
 - `src/bin/tradewind.rs`: the shell
 - `src/testing/`: a simulated disk, and tests in which programs crash or run at the same time
