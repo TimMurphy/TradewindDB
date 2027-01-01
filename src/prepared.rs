@@ -5,7 +5,7 @@ use std::sync::Arc;
 use crate::error::{Error, Result};
 use crate::nested::Nested;
 use crate::sql;
-use crate::sql::ast::{Command, Expr, Select, Statement, Subquery, map_items, map_list};
+use crate::sql::ast::{Command, Expr, NewRows, Select, Statement, Subquery, map_items, map_list};
 use crate::value::Value;
 
 /// An SQL statement that has been parsed, to be run any number of times with
@@ -166,7 +166,7 @@ struct Inserter<'v> {
 
 impl Inserter<'_> {
     fn query(&mut self, select: Select) -> Result<Select> {
-        let select = select.map_queries(&mut |query| self.query(query))?;
+        let select = select.map_queries(&mut |query, _| self.query(query))?;
         select.map(&mut |expr| self.expr(expr))
     }
 
@@ -214,15 +214,18 @@ fn insert_into_statement(statement: Statement, values: &[Value]) -> Result<State
             columns,
             rows,
             returning,
-        } => {
-            let rows = rows.into_iter().map(|row| map_list(row, &mut map));
-            Statement::Insert {
-                table,
-                columns,
-                rows: rows.collect::<Result<_>>()?,
-                returning: map_items(returning, &mut map)?,
-            }
-        }
+        } => Statement::Insert {
+            table,
+            columns,
+            rows: match rows {
+                NewRows::Values(rows) => {
+                    let rows = rows.into_iter().map(|row| map_list(row, &mut map));
+                    NewRows::Values(rows.collect::<Result<_>>()?)
+                }
+                NewRows::Query(query) => NewRows::Query(Box::new(inserter.query(*query)?)),
+            },
+            returning: map_items(returning, &mut |expr| inserter.expr(expr))?,
+        },
         Statement::Select(_) => unreachable!("this is above"),
         Statement::Update {
             table,

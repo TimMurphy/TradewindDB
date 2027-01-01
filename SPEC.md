@@ -270,8 +270,9 @@ Queries can use several tables.
   - A name stands for a column of the innermost query that has one with it. A query in `FROM` can't use columns of the tables next to it.
   - An aggregate in a subquery that is only about columns of the query around it is refused. In standard SQL, it would belong to that query.
   - Queries can be nested up to 10 levels deep, and fewer if the expressions are deep too.
-- `UNION [ALL]`, `INTERSECT` and `EXCEPT`.
-- `WITH name AS (SELECT ...)`, without recursion.
+- `UNION [ALL]`, `INTERSECT` and `EXCEPT`, where `INTERSECT` comes first and the others go from left to right. `INTERSECT ALL` and `EXCEPT ALL` are not planned. The queries need the same number of columns, with the same types. The names are those of the first one. `ORDER BY`, `LIMIT` and `OFFSET` are for all of it, unless they are in parentheses with one of the queries.
+- `WITH name [(column, ...)] AS (SELECT ...)`, without recursion, before a query, `INSERT`, `UPDATE` or `DELETE`. It works as if the query were in each place where its name is used, so it runs once for each of them. It can't use columns of the queries around it. A statement can have up to 1,000 queries then.
+- Tables and queries in `FROM` can get other names for their columns too, as in `t AS u (a, b)`.
 - `INSERT INTO t SELECT ...`. It reads all rows before it inserts any.
 
 ### Running joins
@@ -295,7 +296,7 @@ Queries can use several tables.
 1. Names of tables and columns, and joins that compare all pairs. Done. They read as many rows as fit in memory, and then the next table once for all of them.
 2. Joins through indexes and hash tables, and the order of tables. Done. With 200,000 rows on each side, a join takes about 0.3 s with a hash table, and looking up 1,000 rows takes 6 ms.
 3. Subqueries. Done.
-4. `UNION`, `INTERSECT`, `EXCEPT`, `WITH` and `INSERT ... SELECT`.
+4. `UNION`, `INTERSECT`, `EXCEPT`, `WITH` and `INSERT ... SELECT`. Done. They use the hash tables of `DISTINCT` and of groups, or ones like these, which need little memory.
 5. Random queries compared with a simple model, and measurements.
 
 ## Milestone 9
@@ -519,3 +520,4 @@ None at the moment.
 | 2027-01-01 | Added joins, which compare all pairs so far, and names of tables and columns. |
 | 2027-01-01 | Joins use indexes and hash tables, and tables are joined in the order that seems best. |
 | 2027-01-01 | Added subqueries, as values, in `IN` and `EXISTS`, and in place of a table. |
+| 2027-01-01 | Added `UNION`, `INTERSECT`, `EXCEPT`, `WITH` and `INSERT ... SELECT`. |

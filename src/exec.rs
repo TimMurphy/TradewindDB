@@ -10,7 +10,7 @@ use crate::nested;
 use crate::order;
 use crate::query::{self, Plan, Query, Read, Source};
 use crate::scope::Scope;
-use crate::sql::ast::{Expr, Item, Name, Select, Statement};
+use crate::sql::ast::{Expr, Item, Name, NewRows, Select, Statement};
 use crate::storage::btree;
 use crate::storage::pager::Pager;
 use crate::storage::row;
@@ -131,7 +131,18 @@ fn explain(source: &mut Source, statement: Statement) -> Result<QueryResult> {
             let table = catalog.table(&table)?;
             let targets = bind_targets(table, columns)?;
             let returning = Returning::new(source, table, returning)?;
-            let (count, name) = (rows.len(), &table.name);
+            let name = &table.name;
+            let rows = match rows {
+                NewRows::Values(rows) => rows,
+                NewRows::Query(query) => {
+                    let query = plan_new_rows(source, table, &targets, *query)?;
+                    plan.add(format_args!("insert rows into table '{name}'"));
+                    explain_values(&[], &returning, source, &mut plan)?;
+                    query.step.explain(source, &mut plan)?;
+                    return Ok(explained(plan));
+                }
+            };
+            let count = rows.len();
             let mut values = Vec::new();
             for row in rows {
                 values.extend(bind_row(source, table, &targets, row)?);
@@ -169,11 +180,15 @@ fn explain(source: &mut Source, statement: Statement) -> Result<QueryResult> {
         }
         _ => unreachable!("the parser only allows the statements above"),
     }
+    Ok(explained(plan))
+}
+
+fn explained(plan: Plan) -> QueryResult {
     let rows = plan.lines.into_iter().map(|line| vec![Value::Text(line)]);
-    Ok(QueryResult::Rows {
+    QueryResult::Rows {
         columns: vec!["plan".into()],
         rows: rows.collect(),
-    })
+    }
 }
 
 /// Shows the subqueries in the values that a statement sets, and in `RETURNING`.
@@ -247,7 +262,7 @@ fn insert(
     catalog: &Catalog,
     table: &str,
     columns: Option<Vec<String>>,
-    rows: Vec<Vec<Expr>>,
+    rows: NewRows,
     returning: Vec<Item>,
 ) -> Result<QueryResult> {
     let table = catalog.table(table)?;
@@ -259,13 +274,11 @@ fn insert(
     };
     let mut returning = Returning::new(source, table, returning)?;
     let targets = bind_targets(table, columns)?;
-    let count = rows.len() as u64;
     let mut keys = KeyChanges::default();
-    // Subqueries don't see any of the new rows, so these are added at the end.
-    let mut encoded = Vec::with_capacity(rows.len());
-    for row in rows {
-        source.pager.interrupter().check()?;
-        let row = build_row(source, table, &targets, row)?;
+    // Queries don't see any of the new rows, so these are added at the end.
+    let mut encoded = Vec::new();
+    let mut add = |source: &mut Source, row: Vec<Value>| {
+        check_not_null(table, &row)?;
         keys.add(table, None, Some(&row))?;
         if let Some(returning) = &mut returning {
             returning.add(source, &row)?;
@@ -273,7 +286,29 @@ fn insert(
         let row = row::encode(&row)?;
         btree::check_size(&row)?;
         encoded.push(row);
+        Result::Ok(())
+    };
+    match rows {
+        NewRows::Values(rows) => {
+            for row in rows {
+                source.pager.interrupter().check()?;
+                let row = build_row(source, table, &targets, row)?;
+                add(source, row)?;
+            }
+        }
+        NewRows::Query(query) => {
+            let mut step = plan_new_rows(source, table, &targets, *query)?.step;
+            while let Some(found) = step.next(source)? {
+                let mut row = vec![Value::Null; table.columns.len()];
+                for (&index, value) in targets.iter().zip(found) {
+                    row[index] = value;
+                }
+                add(source, row)?;
+            }
+        }
     }
+    source.pager.remove_temporary();
+    let count = encoded.len() as u64;
     for row in encoded {
         changes.insert(table.id, row)?;
     }
@@ -338,8 +373,30 @@ fn build_row(
     for (&index, value) in targets.iter().zip(&values) {
         row[index] = expr::evaluate(value, &[], source)?;
     }
-    check_not_null(table, &row)?;
     Ok(row)
+}
+
+/// Checks and plans the query that gives an `INSERT` its rows.
+fn plan_new_rows(
+    source: &mut Source,
+    table: &Table,
+    targets: &[usize],
+    query: Select,
+) -> Result<Query> {
+    let query = query::plan(source, query)?;
+    if query.types.len() != targets.len() {
+        return Err(Error::Semantic(format!(
+            "expected {} values in each row, but the query has {}",
+            targets.len(),
+            query.types.len()
+        )));
+    }
+    for (&index, data_type) in targets.iter().zip(&query.types) {
+        let column = &table.columns[index];
+        let user = format!("column '{}'", column.name);
+        expr::check_type(*data_type, column.data_type, &user)?;
+    }
+    Ok(query)
 }
 
 fn check_not_null(table: &Table, row: &[Value]) -> Result<()> {

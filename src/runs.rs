@@ -312,6 +312,11 @@ impl Parts {
         self.open[(hasher.finish() % PARTS) as usize].push(pager, row)
     }
 
+    /// Whether rows have been added since the last part was taken.
+    pub fn has_new(&self) -> bool {
+        !self.open.is_empty()
+    }
+
     /// The next part. What doesn't fit of it has to be added before this is
     /// called again.
     pub fn next(&mut self, pager: &mut Pager) -> Result<Option<Run>> {

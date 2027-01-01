@@ -822,10 +822,10 @@ impl Step for Group {
 }
 
 /// Leaves out rows that were there before.
-struct Unique {
+pub struct Unique {
     /// Is dropped once all of it has been read.
-    input: Option<Box<dyn Step>>,
-    rows: Distinct,
+    pub input: Option<Box<dyn Step>>,
+    pub rows: Distinct,
 }
 
 impl Step for Unique {
@@ -1325,5 +1325,42 @@ mod tests {
                 assert_eq!(rows, [expected.map(Value::Integer)], "{sql}, {memory}");
             }
         }
+    }
+
+    /// Combining queries gives the same rows if they don't fit in memory.
+    #[test]
+    fn combined_queries_need_little_memory() {
+        let disk = SimDisk::new();
+        let mut db = Database::open_on(Box::new(disk.clone())).unwrap();
+        db.execute("CREATE TABLE t (a INTEGER, b TEXT)").unwrap();
+        for i in 0..600 {
+            let (a, b) = (i * 7 % 200, i % 3);
+            db.execute(&format!("INSERT INTO t VALUES ({a}, '{b}')"))
+                .unwrap();
+        }
+        let mut with_files = 0;
+        for memory in [0, 1000, 5000, 1 << 20] {
+            for (sql, count) in [
+                ("SELECT a FROM t UNION SELECT a + 100 FROM t", 300),
+                ("SELECT a FROM t INTERSECT SELECT a + 100 FROM t", 100),
+                ("SELECT a FROM t EXCEPT SELECT a + 100 FROM t", 100),
+                (
+                    "SELECT a FROM t INTERSECT SELECT a + 50 FROM t INTERSECT SELECT a + 90 FROM t",
+                    110,
+                ),
+                (
+                    "SELECT a FROM t EXCEPT SELECT a + 190 FROM t EXCEPT SELECT a - 190 FROM t",
+                    180,
+                ),
+            ] {
+                let (mut rows, blocks) = run_with(&mut db, &disk, memory, sql);
+                with_files += u32::from(blocks > 0);
+                rows.sort_by_key(|row| format!("{row:?}"));
+                let different = rows.windows(2).all(|pair| pair[0] != pair[1]);
+                assert!(different, "{sql}, {memory}");
+                assert_eq!(rows.len(), count, "{sql}, {memory}");
+            }
+        }
+        assert!(with_files >= 10, "{with_files}");
     }
 }

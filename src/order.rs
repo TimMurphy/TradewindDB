@@ -11,13 +11,14 @@ use std::ops::Range;
 
 use crate::catalog::{Catalog, Index};
 use crate::changes;
-use crate::error::Result;
+use crate::combine;
+use crate::error::{Error, Result};
 use crate::expr::{self, ExprType};
 use crate::join::{Input, Join, Right, Spread};
 use crate::nested::{self, has_subquery};
 use crate::query::{self, Filter, Read, Source, Step};
 use crate::scope::{Scope, columns_of};
-use crate::sql::ast::{CompareOp, Expr, From, Function, Item, JoinCondition, Joined};
+use crate::sql::ast::{CompareOp, Expr, From, Function, Item, JoinCondition, Joined, Select};
 use crate::value::DataType;
 
 /// A table of a query, and how it is joined with the ones before it.
@@ -31,27 +32,51 @@ pub struct Part {
     columns: Range<usize>,
 }
 
+/// The names of a query's columns, without their types.
+fn names_of(catalog: &Catalog, query: &Select) -> Result<Vec<(String, ExprType)>> {
+    let scope = self::scope(catalog, &query.tables)?;
+    let mut columns = Vec::new();
+    for item in &query.items {
+        match item {
+            Item::Expr(_, name) => columns.push((name.clone(), None)),
+            Item::All(table) => {
+                let all = scope.all(table.as_deref())?.into_iter();
+                columns.extend(all.map(|(_, name)| (name.to_string(), None)));
+            }
+        }
+    }
+    Ok(columns)
+}
+
+/// Gives the first columns of a table other names.
+fn rename(
+    mut columns: Vec<(String, ExprType)>,
+    names: &[String],
+    table: &str,
+) -> Result<Vec<(String, ExprType)>> {
+    if names.len() > columns.len() {
+        return Err(Error::Semantic(format!(
+            "there are {} names for the columns of '{table}', which has only {}",
+            names.len(),
+            columns.len()
+        )));
+    }
+    for (column, name) in columns.iter_mut().zip(names) {
+        column.0.clone_from(name);
+    }
+    Ok(columns)
+}
+
 /// The names of the columns in `FROM`, without their types.
 pub fn scope(catalog: &Catalog, tables: &[Joined]) -> Result<Scope> {
     let mut scope = Scope::default();
     for joined in tables {
         let columns = match &joined.table {
             From::Table(table) => columns_of(catalog.table(table)?),
-            From::Query(query) => {
-                let inner = self::scope(catalog, &query.tables)?;
-                let mut columns = Vec::new();
-                for item in &query.items {
-                    match item {
-                        Item::Expr(_, name) => columns.push((name.clone(), None)),
-                        Item::All(table) => {
-                            let all = inner.all(table.as_deref())?.into_iter();
-                            columns.extend(all.map(|(_, name)| (name.to_string(), None)));
-                        }
-                    }
-                }
-                columns
-            }
+            From::Query(query) => names_of(catalog, query)?,
+            From::Combined(_, queries) => names_of(catalog, &queries[0])?,
         };
+        let columns = rename(columns, &joined.columns, &joined.name)?;
         scope.add(columns, &joined.name)?;
         if let JoinCondition::Using(names) = &joined.condition {
             scope.join_using(names)?;
@@ -77,7 +102,9 @@ pub fn bind(source: &mut Source, tables: Vec<Joined>) -> Result<(Scope, Vec<Part
                 let step = Some(query.step);
                 (Input::Query { step, rows }, columns)
             }
+            From::Combined(operator, queries) => combine::bind(source, operator, queries)?,
         };
+        let columns = rename(columns, &joined.columns, &joined.name)?;
         let start = scope.width();
         scope.add(columns, &joined.name)?;
         let condition = match joined.condition {
@@ -206,11 +233,14 @@ pub fn join(
                         keep_rows(input, alone)
                     }
                 };
-                Box::new(Spread {
-                    input,
-                    start,
-                    width,
-                })
+                match end - start == width {
+                    true => input,
+                    false => Box::new(Spread {
+                        input,
+                        start,
+                        width,
+                    }),
+                }
             }
             Some(left) => {
                 let input = match input {

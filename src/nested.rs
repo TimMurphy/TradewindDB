@@ -182,7 +182,10 @@ fn capture(
     select: Select,
     outer: &mut dyn FnMut(Name) -> Expr,
 ) -> Result<Select> {
-    let mut select = select.map_queries(&mut |query| capture(source, scopes, query, outer))?;
+    let mut select = select.map_queries(&mut |query, is_named| match is_named {
+        true => Ok(query),
+        false => capture(source, scopes, query, outer),
+    })?;
     scopes.push(order::scope(source.catalog, &select.tables)?);
     // By itself, a name in these can also be one of the result.
     let names = select.items.iter().filter_map(|item| match item {
@@ -492,6 +495,13 @@ pub fn estimate_rows(source: &mut Source, select: &Select) -> Result<f64> {
                 crate::changes::estimate_rows(source, id)? as f64
             }
             From::Query(query) => estimate_rows(source, query)?,
+            From::Combined(_, queries) => {
+                let mut sum = 0.0;
+                for query in queries {
+                    sum += estimate_rows(source, query)?;
+                }
+                sum
+            }
         };
         rows = rows.max(size);
     }
