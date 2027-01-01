@@ -786,6 +786,7 @@ fn encode_type(data_type: DataType) -> i64 {
         DataType::Integer => 1,
         DataType::Text => 2,
         DataType::Boolean => 3,
+        DataType::Real => 4,
     }
 }
 
@@ -794,6 +795,7 @@ fn decode_type(code: i64) -> Result<DataType> {
         1 => Ok(DataType::Integer),
         2 => Ok(DataType::Text),
         3 => Ok(DataType::Boolean),
+        4 => Ok(DataType::Real),
         _ => Err(damaged()),
     }
 }

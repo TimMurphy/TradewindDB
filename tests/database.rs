@@ -199,7 +199,7 @@ fn expressions_have_the_right_values() {
         );
     }
     for (expr, expected) in [
-        ("1 + 'a'", "'+' needs INTEGER, but was given TEXT"),
+        ("1 + 'a'", "'+' needs a number, but was given TEXT"),
         ("1 || 'a'", "'||' needs TEXT, but was given INTEGER"),
         ("1 IN (1, 'a')", "INTEGER can't be compared with TEXT"),
         (
@@ -1744,7 +1744,7 @@ fn values_can_be_converted() {
         ),
         (
             message::<i64>(&row, "t"),
-            "type error: column 't': a value of type TEXT is not a number",
+            "type error: column 't': a value of type TEXT is not a whole number",
         ),
         (
             message::<String>(&row, "e"),
@@ -3175,4 +3175,172 @@ fn a_file_of_version_5_is_upgraded() {
         rows(&mut db, sql),
         [[int(1), text("one")], [int(4), text(&long)]]
     );
+}
+
+fn real(number: f64) -> Value {
+    Value::Real(number)
+}
+
+#[test]
+fn real_numbers() {
+    let file = TempFile::new("real");
+    let mut db = file.open();
+    for (expr, expected) in [
+        ("1.5e0", real(1.5)),
+        ("-25e-1", real(-2.5)),
+        (".5E+1", real(5.0)),
+        ("1e0 + 1", real(2.0)),
+        ("1 / 2 + 1 / 2e0", real(0.5)),
+        ("-(1e0) * 0", real(0.0)),
+        ("7.5e0 % 2", real(1.5)),
+        ("1e-300 * 1e-300", real(0.0)),
+        ("ABS(-1e0)", real(1.0)),
+        (
+            "1 = 1e0 AND 1e0 IN (0, 1) AND 1 BETWEEN 5e-1 AND 15e-1",
+            true.into(),
+        ),
+        ("9007199254740993 = 9007199254740992e0", false.into()),
+        ("9007199254740993 > 9007199254740992e0", true.into()),
+        ("COALESCE(NULL, 1, 2e0)", real(1.0)),
+        ("CASE 1e0 WHEN 1 THEN 2 ELSE 1e-1 END", real(2.0)),
+        ("CASE WHEN FALSE THEN 2e0 END", Value::Null),
+        ("CAST(1 AS REAL)", real(1.0)),
+        (
+            "CAST(9007199254740993 AS REAL)",
+            real(9_007_199_254_740_992.0),
+        ),
+        ("CAST(25e-1 AS INTEGER)", int(3)),
+        ("CAST(-25e-1 AS INTEGER)", int(-3)),
+        ("CAST(' 12\n' AS INTEGER) + 1", int(13)),
+        ("CAST('1e3' AS REAL)", real(1000.0)),
+        ("CAST(1e3 AS TEXT) || CAST(-5 AS TEXT)", text("1000.0-5")),
+        ("CAST(1e100 AS TEXT)", text("1e100")),
+        ("CAST(CAST('True' AS BOOLEAN) AS TEXT)", text("TRUE")),
+        ("CAST(TRUE AS INTEGER) + CAST(5 AS INTEGER)", int(6)),
+        ("CAST(0 AS BOOLEAN)", false.into()),
+        ("CAST(NULL AS INTEGER) IS NULL", true.into()),
+    ] {
+        let found = rows(&mut db, &format!("SELECT {expr}"));
+        assert_eq!(found, [[expected]], "{expr}");
+    }
+    for (expr, expected) in [
+        ("1e0 / 0", "1.0 can't be divided by zero"),
+        ("1e0 % 0e0", "1.0 can't be divided by zero"),
+        ("-1e300 * 1e300", "-1e300 * 1e300 is out of range"),
+        (
+            "9007199254740993 + 1e0",
+            "9007199254740993 can't be a REAL without being rounded",
+        ),
+        (
+            "COALESCE(9007199254740993, 1e0)",
+            "9007199254740993 can't be a REAL",
+        ),
+        ("CAST(1e19 AS INTEGER)", "1e19 is out of range for INTEGER"),
+        (
+            "CAST('1.5' AS INTEGER)",
+            "'1.5' can't be converted to INTEGER",
+        ),
+        (
+            "CAST('yes' AS BOOLEAN)",
+            "'yes' can't be converted to BOOLEAN",
+        ),
+        ("CAST(TRUE AS REAL)", "BOOLEAN can't be converted to REAL"),
+        (
+            "SUBSTR('abc', 1e0)",
+            "SUBSTR needs INTEGER, but was given REAL",
+        ),
+        ("1e0 = '1'", "REAL can't be compared with TEXT"),
+        ("1e0 || '1'", "'||' needs TEXT, but was given REAL"),
+        ("1e999", "number 1e999 is out of range"),
+        ("1.5", "a number with a point also needs an exponent"),
+        ("1e", "invalid number '1e'"),
+        ("1.5e0x", "invalid number '1.5e0x'"),
+    ] {
+        let error = db.execute(&format!("SELECT {expr}")).unwrap_err();
+        assert!(error.to_string().contains(expected), "{expr}: {error}");
+    }
+
+    db.execute_script(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, r REAL);
+         CREATE INDEX i ON t (r);
+         INSERT INTO t VALUES (1, 1), (2, -15e-1), (3, 1e300), (4, NULL), (5, 0e0), (6, 1 / 3e0)",
+    )
+    .unwrap();
+    for bad in ["(7, '1')", "(1e0, 1)", "(7, 9007199254740993)"] {
+        assert!(db.execute(&format!("INSERT INTO t VALUES {bad}")).is_err());
+    }
+    for number in [f64::NAN, f64::INFINITY] {
+        let result = db.execute_with("INSERT INTO t (id, r) VALUES (7, ?)", &[real(number)]);
+        assert!(matches!(result, Err(Error::Type(_))), "{result:?}");
+    }
+    db.execute("UPDATE t SET r = id - 7 WHERE id = 5").unwrap();
+    db.execute_with("INSERT INTO t VALUES (7, ?)", &[real(-0.0)])
+        .unwrap();
+    drop(db);
+    let mut db = file.open();
+    let expected = [
+        None,
+        Some(-2.0),
+        Some(-1.5),
+        Some(0.0),
+        Some(1.0 / 3.0),
+        Some(1.0),
+        Some(1e300),
+    ];
+    let expected = expected.map(|r| [r.map_or(Value::Null, real)]);
+    assert_eq!(rows(&mut db, "SELECT r FROM t ORDER BY r"), expected);
+    for (condition, ids) in [
+        ("r = 1", vec![1]),
+        ("r < 0", vec![5, 2]),
+        ("r >= -2 AND r <= 1", vec![5, 2, 7, 6, 1]),
+        ("r > 9223372036854775807", vec![3]),
+        ("r IN (1, -15e-1)", vec![2, 1]),
+        ("r IN (SELECT id FROM t)", vec![1]),
+        ("id = 2e0", vec![2]),
+        ("id = 25e-1", vec![]),
+        ("id > 55e-1 AND id < 1e300", vec![7, 6]),
+        ("id <= 15e-1 AND id >= -1e300", vec![1]),
+        ("id IN (SELECT r FROM t)", vec![1]),
+        ("id < -1e300 OR id > 1e300", vec![]),
+    ] {
+        let found = rows(
+            &mut db,
+            &format!("SELECT id FROM t WHERE {condition} ORDER BY r"),
+        );
+        let ids: Vec<_> = ids.into_iter().map(|id| vec![int(id)]).collect();
+        assert_eq!(found, ids, "{condition}");
+    }
+    let plan = rows(&mut db, "EXPLAIN SELECT * FROM t WHERE id = 2e0");
+    assert!(plan[0][0].to_string().contains("the key (id)"), "{plan:?}");
+    let found = rows(
+        &mut db,
+        "SELECT SUM(r), MIN(r), COUNT(DISTINCT r), SUM(id) FROM t WHERE r < 1e9 AND r <> 1 / 3e0",
+    );
+    assert_eq!(found, [[real(-2.5), real(-2.0), int(4), int(15)]]);
+    let found = rows(
+        &mut db,
+        "SELECT 1 UNION SELECT 1e0 UNION SELECT NULL ORDER BY 1",
+    );
+    assert_eq!(found, [[Value::Null], [real(1.0)]]);
+    let found = rows(&mut db, "SELECT 2 INTERSECT SELECT 2e0");
+    assert_eq!(found, [[real(2.0)]]);
+    assert!(
+        db.execute("SELECT SUM(r) * 0 + SUM(r * 1e300) FROM t")
+            .is_err()
+    );
+
+    // A NULL from the query around it keeps its type.
+    let sql = "SELECT (SELECT COALESCE(x.r, 1)) / 2 FROM t x WHERE id = 4";
+    assert_eq!(rows(&mut db, sql), [[real(0.5)]]);
+    let result = db.execute_with("SELECT CAST(? AS TEXT)", &[real(-0.0)]);
+    let Ok(QueryResult::Rows { rows, .. }) = result else {
+        panic!("{result:?}");
+    };
+    assert_eq!(rows, [[text("0.0")]]);
+
+    let QueryResult::Rows { rows, .. } = db.execute("SELECT 15e-1, 2").unwrap() else {
+        panic!()
+    };
+    let read = |place: usize| <f64 as tradewinddb::FromValue>::from_value(&rows[0][place]);
+    assert_eq!((read(0).unwrap(), read(1).unwrap()), (1.5, 2.0));
 }

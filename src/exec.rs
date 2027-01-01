@@ -7,6 +7,7 @@ use crate::changes::{self, Changes, KeyChanges, RowId};
 use crate::error::{Error, Result};
 use crate::expr;
 use crate::nested;
+use crate::number;
 use crate::order;
 use crate::query::{self, Plan, Query, Read, Source};
 use crate::scope::Scope;
@@ -302,7 +303,7 @@ fn insert(
             while let Some(found) = step.next(source)? {
                 let mut row = vec![Value::Null; table.columns.len()];
                 for (&index, value) in targets.iter().zip(found) {
-                    row[index] = value;
+                    row[index] = number::widen(value, table.columns[index].data_type)?;
                 }
                 add(source, row)?;
             }
@@ -372,7 +373,8 @@ fn build_row(
     let values = bind_row(source, table, targets, exprs)?;
     let mut row = vec![Value::Null; table.columns.len()];
     for (&index, value) in targets.iter().zip(&values) {
-        row[index] = expr::evaluate(value, &[], source)?;
+        let value = expr::evaluate(value, &[], source)?;
+        row[index] = number::widen(value, table.columns[index].data_type)?;
     }
     Ok(row)
 }
@@ -468,7 +470,8 @@ fn update(
     scan(source, table, filter, used, |source, id, row, encoded| {
         let mut new = row.to_vec();
         for (index, value) in &bound {
-            new[*index] = expr::evaluate(value, row, source)?;
+            let value = expr::evaluate(value, row, source)?;
+            new[*index] = number::widen(value, table.columns[*index].data_type)?;
             check_not_null(table, *index, &new[*index])?;
         }
         keys.add(table, Some(row), Some(&new))?;

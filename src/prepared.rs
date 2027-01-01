@@ -3,9 +3,12 @@
 use std::sync::Arc;
 
 use crate::error::{Error, Result};
+use crate::expr::ExprType;
 use crate::nested::Nested;
 use crate::sql;
-use crate::sql::ast::{Command, Expr, NewRows, Select, Statement, Subquery, map_items, map_list};
+use crate::sql::ast::{
+    Cast, Command, Expr, NewRows, Select, Statement, Subquery, map_items, map_list,
+};
 use crate::value::Value;
 
 /// An SQL statement that has been parsed, to be run any number of times with
@@ -109,7 +112,7 @@ impl private::Sql for &String {
 
 impl private::Sql for &Prepared {
     fn command(&self, values: &[Value]) -> Result<Command> {
-        check_count(self.parameters, values)?;
+        check_values(self.parameters, values)?;
         // Also without parameters, because subqueries keep what they have found,
         // which is only right for one run.
         match self.command.clone() {
@@ -121,7 +124,11 @@ impl private::Sql for &Prepared {
     }
 }
 
-fn check_count(parameters: usize, values: &[Value]) -> Result<()> {
+fn check_values(parameters: usize, values: &[Value]) -> Result<()> {
+    let is_finite = |value: &Value| !matches!(value, Value::Real(real) if !real.is_finite());
+    if let Some(value) = values.iter().find(|value| !is_finite(value)) {
+        return Err(Error::Type(format!("{value} can't be used as a value")));
+    }
     if parameters == values.len() {
         return Ok(());
     }
@@ -136,7 +143,7 @@ fn check_count(parameters: usize, values: &[Value]) -> Result<()> {
 /// syntax tree and are never part of any text, so nothing in them can be taken
 /// for SQL.
 fn insert_values(command: Command, parameters: usize, values: &[Value]) -> Result<Command> {
-    check_count(parameters, values)?;
+    check_values(parameters, values)?;
     match command {
         Command::Statement(statement) if parameters > 0 => {
             insert_into_statement(statement, values).map(Command::Statement)
@@ -146,10 +153,16 @@ fn insert_values(command: Command, parameters: usize, values: &[Value]) -> Resul
 }
 
 /// Does that in a query, and in those inside of it. The ones that have no
-/// parameters stay what they are, with all that they have found.
-pub(crate) fn insert_into_query(select: Select, values: &[Value]) -> Result<Select> {
+/// parameters stay what they are, with all that they have found. `types` are those
+/// of the parameters, which a `NULL` doesn't tell.
+pub(crate) fn insert_into_query(
+    select: Select,
+    values: &[Value],
+    types: &[ExprType],
+) -> Result<Select> {
     Inserter {
         values,
+        types,
         count: 0,
         keep: true,
     }
@@ -158,6 +171,8 @@ pub(crate) fn insert_into_query(select: Select, values: &[Value]) -> Result<Sele
 
 struct Inserter<'v> {
     values: &'v [Value],
+    /// Empty if they aren't known.
+    types: &'v [ExprType],
     /// How many parameters have been replaced.
     count: usize,
     /// Whether subqueries without parameters stay the same, rather than start again.
@@ -174,7 +189,16 @@ impl Inserter<'_> {
         match expr {
             Expr::Parameter(index) => {
                 self.count += 1;
-                Ok(Expr::Literal(self.values[index].clone()))
+                Ok(match (&self.values[index], self.types.get(index)) {
+                    (Value::Null, Some(Some(data_type))) => Expr::Cast(Box::new(Cast {
+                        operand: Expr::Literal(Value::Null),
+                        data_type: *data_type,
+                        is_explicit: true,
+                    })),
+                    // There is only one zero.
+                    (Value::Real(real), _) => Expr::Literal(Value::Real(real + 0.0)),
+                    (value, _) => Expr::Literal(value.clone()),
+                })
             }
             Expr::Subquery(subquery) => self.subquery(subquery),
             expr => expr.map_children(&mut Ok, &mut |operand| self.expr(operand)),
@@ -198,6 +222,7 @@ impl Inserter<'_> {
 fn insert_into_statement(statement: Statement, values: &[Value]) -> Result<Statement> {
     let mut inserter = Inserter {
         values,
+        types: &[],
         count: 0,
         keep: false,
     };

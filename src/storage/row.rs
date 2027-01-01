@@ -1,7 +1,7 @@
 //! Encodes rows as bytes.
 //!
-//! Each value is a tag byte followed by its content: 8 bytes for an integer,
-//! a `u32` length and UTF-8 bytes for text, and nothing for the rest.
+//! Each value is a tag byte followed by its content: 8 bytes for an integer or a
+//! real number, a `u32` length and UTF-8 bytes for text, and nothing for the rest.
 //!
 //! In a table, a large value isn't in the row itself. Its tag is followed by a
 //! [`Reference`] instead. Large values are also compressed if that helps, whether
@@ -20,6 +20,7 @@ const TRUE: u8 = 4;
 const MOVED_TEXT: u8 = 5;
 const COMPRESSED_TEXT: u8 = 6;
 const MOVED_COMPRESSED_TEXT: u8 = 7;
+const REAL: u8 = 8;
 /// Is only at the start of a row.
 const MOVED_ROW: u8 = 255;
 
@@ -116,6 +117,10 @@ pub fn encode_small(value: &Value, bytes: &mut Vec<u8>) {
             bytes.push(INTEGER);
             bytes.extend(i.to_le_bytes());
         }
+        Value::Real(r) => {
+            bytes.push(REAL);
+            bytes.extend((r + 0.0).to_le_bytes());
+        }
         Value::Boolean(false) => bytes.push(FALSE),
         Value::Boolean(true) => bytes.push(TRUE),
         Value::Text(_) => unreachable!("texts are encoded by themselves"),
@@ -182,6 +187,10 @@ pub fn take_field<'b>(bytes: &mut &'b [u8]) -> Result<Field<'b>> {
     Ok(match tag {
         NULL => Field::Small(Value::Null),
         INTEGER => Field::Small(Value::Integer(i64::from_le_bytes(take(bytes)?))),
+        REAL => Field::Small(match f64::from_le_bytes(take(bytes)?) {
+            real if real.is_finite() => Value::Real(real),
+            _ => return Err(damaged()),
+        }),
         TEXT => {
             let length = u32::from_le_bytes(take(bytes)?) as usize;
             let (text, rest) = bytes.split_at_checked(length).ok_or_else(damaged)?;
@@ -289,6 +298,7 @@ mod tests {
         let row = vec![
             Value::Null,
             Value::Integer(i64::MIN),
+            Value::Real(-1.5e-300),
             Value::Boolean(true),
             Value::Boolean(false),
             Value::Text("héllo".into()),

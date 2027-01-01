@@ -323,12 +323,14 @@ The limits, and how large rows are handled, are the same as in PostgreSQL, which
 
 ### Types
 
-- `REAL`, a 64-bit floating-point number. `NaN` can't be stored, and a calculation that gives `NaN` or infinity is an error. `-0.0` and `0.0` are the same value.
+- `REAL`, a 64-bit floating-point number. `NaN` can't be stored, and a calculation that gives `NaN` or infinity is an error. `-0.0` and `0.0` are the same value. As a text, it has as many digits as it takes to tell it from all others, and always a point or an exponent.
 - `DECIMAL(precision, scale)`, an exact number with up to 38 digits, of which `scale` are after the point. `NUMERIC` means the same. Without a scale, it is 0. A number with a point, such as `12.50`, is a `DECIMAL`, and one with an exponent, such as `1e3`, a `REAL`.
 - Calculations with `DECIMAL` are exact, except that a division and a value with more digits than its column has are rounded, with halves away from zero. A result with more than 38 digits is an error.
 - `BLOB`, any bytes, written as `X'00FF'`.
 - `DATE`, and `TIMESTAMP` in UTC with microseconds, written as `DATE '2027-01-01'` and `TIMESTAMP '2027-01-01 12:00:00'`, with functions for the current time and for the parts of a date. Time zones aren't supported: programs convert to local time themselves.
-- `CAST(expr AS type)` converts between types. Typing stays strict otherwise, with one exception: an `INTEGER` can be used where a `DECIMAL` is needed, and either of them where a `REAL` is. An `INTEGER` that a `REAL` can't represent exactly is an error.
+- `CAST(expr AS type)` converts between types. Typing stays strict otherwise, with one exception: an `INTEGER` can be used where a `DECIMAL` is needed, and either of them where a `REAL` is. An `INTEGER` that a `REAL` can't represent exactly is an error. Comparing an `INTEGER` with a `REAL` is always exact, and never an error.
+- A `CAST` from any number to an `INTEGER` rounds halves away from zero. One from an `INTEGER` to a `REAL` gives the nearest one. Any type can become a `TEXT`, and a `TEXT` that is written like a value of a type can become that. `INTEGER` and `BOOLEAN` can become each other, where 1 is `TRUE`.
+- An index can also be used for a comparison with a number of another type. That number is rounded to the type of the column, and the comparison changed to one that is true for the same rows.
 - `AVG`, which gives a `DECIMAL` for a `DECIMAL` and a `REAL` for anything else, and `ROUND`.
 - All types can be in indexes, whose order is that of the values.
 
@@ -336,7 +338,7 @@ The limits, and how large rows are handled, are the same as in PostgreSQL, which
 
 1. Format version 6, upgrading, and the trees for large values. Done.
 2. Compression. Done. It takes about 4 seconds for a gigabyte, and source code gets half as large.
-3. `REAL` and `CAST`.
+3. `REAL` and `CAST`. Done. Until there is `DECIMAL`, a number with a point needs an exponent too.
 4. `DECIMAL` and `AVG`.
 5. `BLOB`, `DATE` and `TIMESTAMP`.
 6. Crash, damage and stress tests with large rows, and measurements.
@@ -528,3 +530,4 @@ None at the moment.
 | 2027-01-01 | Plain queries in `FROM` become a part of the query around them. Milestone 8 is done. |
 | 2027-01-01 | Format version 6. Texts can have up to 1 GB, rows 8,160 bytes without their large values, and tables 1,600 columns. |
 | 2027-01-01 | Large values are compressed. |
+| 2027-01-01 | Added `REAL` and `CAST`. Numbers of different types can be compared and calculated with. |

@@ -12,6 +12,8 @@ pub enum Token {
     /// Unsigned, because the sign is a separate token. The parser checks the
     /// range.
     Integer(u64),
+    /// Any other unsigned number, as it is written.
+    Number(String),
     Text(String),
     /// `?`, or `?` and a number.
     Parameter(Option<usize>),
@@ -40,6 +42,7 @@ impl fmt::Display for Token {
         let symbol = match self {
             Token::Word(w) => return write!(f, "'{w}'"),
             Token::Integer(i) => return write!(f, "'{i}'"),
+            Token::Number(number) => return write!(f, "'{number}'"),
             Token::Text(_) => "a string",
             Token::Parameter(None) => "'?'",
             Token::Parameter(Some(number)) => return write!(f, "'?{number}'"),
@@ -99,6 +102,7 @@ pub fn tokenize(sql: &str) -> Result<Vec<(Token, usize)>> {
             (b')', _) => (Token::RightParen, 1),
             (b',', _) => (Token::Comma, 1),
             (b';', _) => (Token::Semicolon, 1),
+            (b'0'..=b'9', _) | (b'.', Some(b'0'..=b'9')) => number(sql, start)?,
             (b'.', _) => (Token::Dot, 1),
             (b'*', _) => (Token::Star, 1),
             (b'+', _) => (Token::Plus, 1),
@@ -119,8 +123,8 @@ pub fn tokenize(sql: &str) -> Result<Vec<(Token, usize)>> {
                     .iter()
                     .take_while(|b| is_word_byte(**b))
                     .count();
-                let word = &sql[start..start + length];
-                (word_or_integer(sql, start, word)?, length)
+                let word = sql[start..start + length].to_ascii_lowercase();
+                (Token::Word(word), length)
             }
             _ => {
                 let c = sql[start..].chars().next().unwrap_or_default();
@@ -143,16 +147,39 @@ fn is_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-fn word_or_integer(sql: &str, start: usize, word: &str) -> Result<Token> {
-    if !word.starts_with(|c: char| c.is_ascii_digit()) {
-        return Ok(Token::Word(word.to_ascii_lowercase()));
+/// Reads the number at `start`: digits, maybe with a point among them or before
+/// them, and maybe with an exponent. Returns the token and its length in the
+/// source.
+fn number(sql: &str, start: usize) -> Result<(Token, usize)> {
+    let bytes = &sql.as_bytes()[start..];
+    let digits = |from: usize| {
+        let rest = bytes[from..].iter();
+        rest.take_while(|byte| byte.is_ascii_digit()).count()
+    };
+    let whole = digits(0);
+    let mut length = whole;
+    if bytes.get(length) == Some(&b'.') && digits(length + 1) > 0 {
+        length += 1 + digits(length + 1);
     }
-    if !word.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(syntax_error(sql, start, format!("invalid number '{word}'")));
+    if let Some(b'e' | b'E') = bytes.get(length) {
+        let sign = usize::from(matches!(bytes.get(length + 1), Some(b'+' | b'-')));
+        let exponent = digits(length + 1 + sign);
+        if exponent > 0 {
+            length += 1 + sign + exponent;
+        }
     }
-    word.parse()
-        .map(Token::Integer)
-        .map_err(|_| syntax_error(sql, start, format!("integer {word} is out of range")))
+    let rest = bytes[length..].iter();
+    let rest = rest.take_while(|byte| is_word_byte(**byte)).count();
+    let text = &sql[start..start + length + rest];
+    if rest > 0 {
+        return Err(syntax_error(sql, start, format!("invalid number '{text}'")));
+    }
+    if length > whole {
+        return Ok((Token::Number(text.into()), length));
+    }
+    text.parse()
+        .map(|number| (Token::Integer(number), length))
+        .map_err(|_| syntax_error(sql, start, format!("integer {text} is out of range")))
 }
 
 /// Reads the parameter whose question mark is at `start`. Returns the token and

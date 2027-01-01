@@ -2,12 +2,14 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use super::ast::{
-    Aggregate, Column, Command, CompareOp, Expr, From, Function, Item, JoinCondition, Joined, Kind,
-    Name, NewRows, Operator, OrderBy, Select, SetOperator, Statement, Subquery, Summary, UniqueKey,
+    Aggregate, Cast, Column, Command, CompareOp, Expr, From, Function, Item, JoinCondition, Joined,
+    Kind, Name, NewRows, Operator, OrderBy, Select, SetOperator, Statement, Subquery, Summary,
+    UniqueKey,
 };
 use super::lexer::{MAX_PARAMETERS, Token, syntax_error, tokenize};
 use crate::error::Result;
 use crate::nested::Nested;
+use crate::number;
 use crate::value::{DataType, Value};
 
 /// How deeply expressions can nest. Parsing, evaluating and dropping an
@@ -379,15 +381,7 @@ impl<'a> Parser<'a> {
     /// Parses a column. If it is a key by itself, adds that to `keys`.
     fn column(&mut self, keys: &mut Vec<UniqueKey>) -> Result<Column> {
         let name = self.identifier("a column name")?;
-        let data_type = if self.accept_word("integer") {
-            DataType::Integer
-        } else if self.accept_word("text") {
-            DataType::Text
-        } else if self.accept_word("boolean") {
-            DataType::Boolean
-        } else {
-            return Err(self.expected("INTEGER, TEXT or BOOLEAN"));
-        };
+        let data_type = self.data_type()?;
         let (mut not_null, mut has_key) = (false, false);
         loop {
             if !not_null && self.accept_word("not") {
@@ -412,6 +406,20 @@ impl<'a> Parser<'a> {
             data_type,
             not_null,
         })
+    }
+
+    fn data_type(&mut self) -> Result<DataType> {
+        for (name, data_type) in [
+            ("integer", DataType::Integer),
+            ("real", DataType::Real),
+            ("text", DataType::Text),
+            ("boolean", DataType::Boolean),
+        ] {
+            if self.accept_word(name) {
+                return Ok(data_type);
+            }
+        }
+        Err(self.expected("INTEGER, REAL, TEXT or BOOLEAN"))
     }
 
     fn insert(&mut self) -> Result<Statement> {
@@ -843,6 +851,7 @@ impl<'a> Parser<'a> {
             let length = match &self.tokens[pos].0 {
                 Token::Text(text) => text.len() + text.matches('\'').count() + 2,
                 Token::Word(word) => word.len(),
+                Token::Number(number) => number.len(),
                 Token::Integer(_) => token.bytes().take_while(u8::is_ascii_digit).count(),
                 Token::Parameter(_) => {
                     let digits = token.bytes().skip(1).take_while(u8::is_ascii_digit);
@@ -1093,6 +1102,7 @@ impl<'a> Parser<'a> {
                 Ok(i) => Value::Integer(i),
                 Err(_) => return Err(self.error(format!("integer {i} is out of range"))),
             },
+            Token::Number(number) => self.number(number)?,
             Token::Text(s) => Value::Text(s.clone()),
             Token::Word(w) if w == "true" => Value::Boolean(true),
             Token::Word(w) if w == "false" => Value::Boolean(false),
@@ -1125,6 +1135,15 @@ impl<'a> Parser<'a> {
         };
         self.advance();
         Ok(Expr::Literal(value))
+    }
+
+    /// The value of a number that isn't an integer.
+    fn number(&self, number: &str) -> Result<Value> {
+        if !number.contains(['e', 'E']) {
+            return Err(self.error("a number with a point also needs an exponent, as in 1.5e0"));
+        }
+        let value = number::parse_real(number);
+        value.ok_or_else(|| self.error(format!("number {number} is out of range")))
     }
 
     fn column_name(&mut self) -> Result<Name> {
@@ -1163,12 +1182,29 @@ impl<'a> Parser<'a> {
         if let Some(function) = Summary::find(&name) {
             return self.aggregate(function);
         }
+        if name == "cast" {
+            return self.cast();
+        }
         let Some(function) = Function::find(&name) else {
             self.pos = position;
             return Err(self.error(format!("there is no function '{name}'")));
         };
         let arguments = self.parenthesized_list(|p| p.nested(Self::expr))?;
         Ok(Expr::Call(function, arguments))
+    }
+
+    /// Parses what follows `CAST`.
+    fn cast(&mut self) -> Result<Expr> {
+        self.expect(&Token::LeftParen)?;
+        let operand = self.nested(Self::expr)?;
+        self.expect_word("as")?;
+        let data_type = self.data_type()?;
+        self.expect(&Token::RightParen)?;
+        Ok(Expr::Cast(Box::new(Cast {
+            operand,
+            data_type,
+            is_explicit: true,
+        })))
     }
 
     /// Parses what follows the name of an aggregate.
@@ -1378,7 +1414,7 @@ mod tests {
             ("a TEXT, UNIQUE ()", "expected a column name, found ')'"),
             (
                 "PRIMARY KEY (a)",
-                "expected INTEGER, TEXT or BOOLEAN, found 'key'",
+                "expected INTEGER, REAL, TEXT or BOOLEAN, found 'key'",
             ),
         ] {
             assert_eq!(error(&format!("CREATE TABLE t ({definition})")).0, expected);

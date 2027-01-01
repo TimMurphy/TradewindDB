@@ -15,10 +15,11 @@ use std::cmp::Reverse;
 
 use crate::catalog::{Index, Table};
 use crate::expr;
+use crate::number;
 use crate::runs::SortKey;
 use crate::sql::ast::{CompareOp, Expr};
 use crate::storage::entry;
-use crate::value::Value;
+use crate::value::{DataType, Value};
 
 /// How many ranges to look at, at most.
 const MAX_RANGES: usize = 100_000;
@@ -124,7 +125,7 @@ fn find_best(
     condition: &Expr<usize>,
 ) -> Option<(Rank, Vec<Lookup>)> {
     let (mut terms, mut choices) = (Vec::new(), Vec::new());
-    collect_terms(condition, &mut terms, &mut choices);
+    collect_terms(table, condition, &mut terms, &mut choices);
     let terms: Vec<&Term> = outer.iter().copied().chain(&terms).collect();
     if let Some(rank) = find_impossible(&terms) {
         return Some((rank, Vec::new()));
@@ -292,7 +293,7 @@ pub fn in_order(
     let mut terms = Vec::new();
     let mut other = None;
     if let Some(condition) = condition {
-        collect_terms(condition, &mut terms, &mut Vec::new());
+        collect_terms(table, condition, &mut terms, &mut Vec::new());
         if let Some(((single, equal, has_range, _), lookups)) = find_best(table, &[], condition) {
             // There are few rows then.
             let [lookup] = &lookups[..] else {
@@ -385,14 +386,20 @@ fn direction(
 /// Finds the terms that have to be true for the condition to be, and those
 /// joined by `OR` of which one has to be.
 fn collect_terms<'e>(
+    table: &Table,
     condition: &'e Expr<usize>,
     terms: &mut Vec<Term>,
     choices: &mut Vec<&'e [Expr<usize>]>,
 ) {
+    let mut add = |column: usize, op, value| {
+        if let Some(test) = test(op, value, table.columns[column].data_type) {
+            terms.push((column, test));
+        }
+    };
     match condition {
         Expr::And(parts) => {
             for part in parts {
-                collect_terms(part, terms, choices);
+                collect_terms(table, part, terms, choices);
             }
         }
         Expr::Or(parts) => choices.push(parts),
@@ -402,15 +409,8 @@ fn collect_terms<'e>(
                 (value, Expr::Column(column)) => (*column, turned_around(*op), value),
                 _ => return,
             };
-            match constant(value) {
-                None => {}
-                // No comparison with NULL is true.
-                Some(Value::Null) => terms.push((column, Test::OneOf(Vec::new()))),
-                Some(value) if op == CompareOp::Eq => {
-                    terms.push((column, Test::OneOf(vec![value])));
-                }
-                Some(_) if op == CompareOp::NotEq => {}
-                Some(value) => terms.push((column, Test::Compare(op, value))),
+            if let Some(value) = constant(value) {
+                add(column, op, value);
             }
         }
         Expr::Between {
@@ -421,10 +421,8 @@ fn collect_terms<'e>(
         } => {
             if let Expr::Column(column) = **operand {
                 for (op, value) in [(CompareOp::GreaterEq, low), (CompareOp::LessEq, high)] {
-                    match constant(value) {
-                        None => {}
-                        Some(Value::Null) => terms.push((column, Test::OneOf(Vec::new()))),
-                        Some(value) => terms.push((column, Test::Compare(op, value))),
+                    if let Some(value) = constant(value) {
+                        add(column, op, value);
                     }
                 }
             }
@@ -435,10 +433,12 @@ fn collect_terms<'e>(
             negated: false,
         } => {
             if let Expr::Column(column) = **operand
-                && let Some(mut values) = list.iter().map(constant).collect::<Option<Vec<_>>>()
+                && let Some(values) = list.iter().map(constant).collect::<Option<Vec<_>>>()
             {
-                values.retain(|value| *value != Value::Null);
-                terms.push((column, Test::OneOf(values)));
+                let data_type = table.columns[column].data_type;
+                let values = values.into_iter().filter(|value| *value != Value::Null);
+                let values = values.filter_map(|value| same(value, data_type));
+                terms.push((column, Test::OneOf(values.collect())));
             }
         }
         Expr::IsNull {
@@ -450,6 +450,36 @@ fn collect_terms<'e>(
             }
         }
         _ => {}
+    }
+}
+
+/// The value of this type that is the same, if there is one.
+fn same(value: Value, data_type: DataType) -> Option<Value> {
+    let (value, is_same) = number::floor(value, data_type)?;
+    is_same.then_some(value)
+}
+
+/// What a comparison with a value demands of a column of this type, unless it
+/// doesn't help.
+fn test(op: CompareOp, value: Value, data_type: DataType) -> Option<Test> {
+    let never = Some(Test::OneOf(Vec::new()));
+    // No comparison with NULL is true.
+    if value == Value::Null {
+        return never;
+    }
+    match op {
+        CompareOp::NotEq => None,
+        CompareOp::Eq => Some(Test::OneOf(same(value, data_type).into_iter().collect())),
+        // Another number can be between two values of the type, or outside of all.
+        _ => match (number::floor(value, data_type), op) {
+            (Some((value, true)), op) => Some(Test::Compare(op, value)),
+            (Some((value, false)), CompareOp::Less | CompareOp::LessEq) => {
+                Some(Test::Compare(CompareOp::LessEq, value))
+            }
+            (Some((value, false)), _) => Some(Test::Compare(CompareOp::Greater, value)),
+            (None, CompareOp::Less | CompareOp::LessEq) => never,
+            (None, _) => None,
+        },
     }
 }
 
@@ -516,7 +546,6 @@ mod tests {
     use crate::catalog::Build;
     use crate::sql::ast::{Column, Command, Statement};
     use crate::sql::parse_command;
-    use crate::value::DataType;
 
     /// A table with the integers `a` to `d`, and an index for each list of
     /// columns, whose root page is its place in the list.

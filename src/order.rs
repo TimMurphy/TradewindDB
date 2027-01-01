@@ -600,10 +600,13 @@ fn tables_of(expr: &Expr<usize>, parts: &[Part]) -> Tables {
     tables
 }
 
-/// Whether there can be an error when an expression is evaluated.
+/// Whether there can be an error when an expression is evaluated. As long as the
+/// names aren't resolved, this misses integers that turn out to be too large for
+/// a `REAL` in `CASE` or `COALESCE`. No error comes up for rows that aren't needed
+/// then.
 pub fn can_fail<C>(expr: &Expr<C>) -> bool {
     let mut can_fail = match expr {
-        Expr::Calculate(..) | Expr::Negate(_) | Expr::Subquery(_) => true,
+        Expr::Calculate(..) | Expr::Negate(_) | Expr::Cast(_) | Expr::Subquery(_) => true,
         Expr::Call(function, _) => matches!(function, Function::Abs | Function::Substr),
         Expr::Like { escape, .. } => escape.is_some(),
         _ => false,
@@ -870,9 +873,12 @@ mod tests {
             let mut random = Random::new(seed);
             let disk = SimDisk::new();
             let mut db = Database::open_on(Box::new(disk.clone())).unwrap();
+            let mut types = Vec::new();
             for table in 0..3 {
                 let key = ["", " PRIMARY KEY"][random.below(2) as usize];
-                let sql = format!("CREATE TABLE t{table} (id INTEGER{key}, a INTEGER, b INTEGER)");
+                let [a, b] = [(); 2].map(|()| ["INTEGER", "REAL"][random.below(2) as usize]);
+                let sql = format!("CREATE TABLE t{table} (id INTEGER{key}, a {a}, b {b})");
+                types.push([a, b]);
                 db.execute(&sql).unwrap();
                 for (number, columns) in ["a", "a, b", "b"].iter().enumerate() {
                     if random.below(3) == 0 {
@@ -886,7 +892,7 @@ mod tests {
                 if is_own {
                     db.execute("BEGIN").unwrap();
                 }
-                for table in 0..3 {
+                for (table, types) in types.iter().enumerate() {
                     let most = [6, 30][random.below(2) as usize];
                     for id in 0..=random.below(most) {
                         let id = id + if is_own { 100 } else { 0 };
@@ -895,6 +901,14 @@ mod tests {
                             value => value.to_string(),
                         };
                         let (a, b) = (value(), value());
+                        // Half of a column of type REAL is between whole numbers.
+                        let [a, b] =
+                            [(a, types[0]), (b, types[1])].map(
+                                |(value, data_type)| match data_type {
+                                    "REAL" => format!("{value} + {id} % 2 / 2e0"),
+                                    _ => value,
+                                },
+                            );
                         db.execute(&format!("INSERT INTO t{table} VALUES ({id}, {a}, {b})"))
                             .unwrap();
                     }
