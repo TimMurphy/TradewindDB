@@ -115,7 +115,7 @@ Many readers and writers can use a database at once, from threads of one program
 
 ## Milestone 5
 
-So far, tables can have primary keys and unique keys, and refuse duplicates. Indexes aren't used to find rows yet, and can't be created by themselves.
+So far, tables can have primary keys and unique keys, which refuse duplicates and help to find rows. Indexes can't be created by themselves yet.
 
 Tables can have primary keys and indexes, so that finding a few rows doesn't mean reading the whole table.
 
@@ -131,7 +131,7 @@ Tables can have primary keys and indexes, so that finding a few rows doesn't mea
 ### Finding rows
 
 - `SELECT`, `UPDATE` and `DELETE` use an index if terms of the `WHERE` condition that are joined by `AND` compare its first columns with constants: any number of them with `=`, and the one after those with `<`, `<=`, `>` or `>=`.
-- If several indexes fit, a unique one with `=` for all its columns comes first, then the one with the most columns compared with `=`, then one with a range. There are no statistics about the data.
+- If several indexes fit, a unique one with `=` for all its columns comes first, then the one with the most columns compared with `=`, then one with a range. There are no statistics about the data, so an index is used even if it leads to most of the table. To keep that from taking much longer than reading the whole table, the ids of the rows are sorted, and the rows read in that order.
 - The whole condition is still checked for each row that an index leads to. Conditions that no index fits read the whole table, as before. That includes `OR`, `<>` and `IS NULL`.
 - Without `ORDER BY`, the order of the rows in a result isn't specified, and depends on whether an index is used.
 
@@ -166,7 +166,7 @@ Tables can have primary keys and indexes, so that finding a few rows doesn't mea
 1. Trees with byte strings as keys, and the encoding of values. Done.
 2. The file format, the catalog's entries, and refusing other versions in the lock folder. Done.
 3. `PRIMARY KEY` and `UNIQUE` in `CREATE TABLE`, with indexes that are kept up to date, and claims. Done.
-4. Finding rows through indexes.
+4. Finding rows through indexes. Done.
 5. `CREATE INDEX`, built while others commit, and `DROP INDEX`.
 6. Crash, damage and stress tests with indexes, including builds that are interrupted, and measurements on large tables.
 
@@ -268,3 +268,4 @@ Tables can have primary keys and indexes, so that finding a few rows doesn't mea
 | 2027-01-01 | Planned milestone 5: primary keys and indexes, which can have several columns. A primary key is an index of its own, and `CREATE INDEX` doesn't hold up other commits. |
 | 2027-01-01 | Format version 5, with entries for indexes in the catalog. The lock folder has a version number, and sessions of versions that differ in it can't have a database open at the same time. |
 | 2027-01-01 | Added `PRIMARY KEY` and `UNIQUE` in `CREATE TABLE`. Transactions that use the same key wait for each other. |
+| 2027-01-01 | `SELECT`, `UPDATE` and `DELETE` find rows through the indexes of keys. |

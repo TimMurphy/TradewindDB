@@ -67,6 +67,15 @@ pub fn entry(values: &[Value], unique: bool, row: u64) -> Result<(Vec<u8>, Vec<u
     Ok((key, value))
 }
 
+/// The least key that is greater than all that start with `prefix`, if there is
+/// one.
+pub fn after(prefix: &[u8]) -> Option<Vec<u8>> {
+    let last = prefix.iter().rposition(|&byte| byte < 255)?;
+    let mut key = prefix[..=last].to_vec();
+    key[last] += 1;
+    Some(key)
+}
+
 /// The id of the row that an entry is for.
 pub fn row_id(key: &[u8], value: &[u8]) -> Result<u64> {
     let id = match value.len() {
@@ -175,6 +184,19 @@ mod tests {
         }
         assert!(matches!(row_id(&[1; 7], &[]), Err(Error::Corrupt(_))));
         assert!(matches!(row_id(&[1; 20], &[1]), Err(Error::Corrupt(_))));
+    }
+
+    #[test]
+    fn the_key_after_a_prefix() {
+        for (prefix, expected) in [
+            (&[1, 2][..], Some(vec![1, 3])),
+            (&[1, 255, 255], Some(vec![2])),
+            (&[254], Some(vec![255])),
+            (&[255, 255], None),
+            (&[], None),
+        ] {
+            assert_eq!(after(prefix), expected);
+        }
     }
 
     #[test]

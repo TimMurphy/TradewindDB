@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use crate::catalog::{Catalog, Table};
 use crate::error::{Error, Result};
+use crate::lookup::Lookup;
 use crate::storage::btree::{self, Cursor, Key};
 use crate::storage::pager::{PageNo, Pager};
 use crate::storage::{entry, row};
@@ -366,29 +367,109 @@ pub fn append<'r>(
     Ok(first)
 }
 
-/// Calls `found` with each row of a table as a transaction sees them: those in
-/// the file with its changes made, then those that it inserted.
+/// Calls `found` with the rows of a table as a transaction sees them: those in
+/// the file with its changes made, and those that it inserted.
+///
+/// With a `lookup`, this leaves out rows that aren't in that part of the index,
+/// except for those that the transaction has changed.
 pub fn scan(
     pager: &mut Pager,
     changes: &Changes,
     table: TableId,
-    mut found: impl FnMut(RowId, &[u8]) -> Result<()>,
+    lookup: Option<&Lookup>,
+    mut found: impl FnMut(RowId, Vec<Value>) -> Result<()>,
 ) -> Result<()> {
     let changes = changes.tables.get(&table);
     if let TableId::Stored(root) = table {
-        let mut cursor = Cursor::<u64>::new(pager, root)?;
-        while let Some((key, row)) = cursor.next(pager)? {
-            match changes.and_then(|changes| changes.stored.get(&key)) {
-                None => found(RowId::Stored(key), row)?,
-                Some(Some(row)) => found(RowId::Stored(key), row)?,
-                Some(None) => {}
+        let changed = |id: u64| changes.and_then(|changes| changes.stored.get(&id));
+        if let Some(lookup) = lookup {
+            look_up(pager, root, lookup, |id, row| match changed(id) {
+                None => found(RowId::Stored(id), row),
+                Some(_) => Ok(()),
+            })?;
+            // The index doesn't know what these have now.
+            for (&id, row) in changes.iter().flat_map(|changes| &changes.stored) {
+                if let Some(row) = row {
+                    found(RowId::Stored(id), row::decode(row)?)?;
+                }
+            }
+        } else {
+            let mut cursor = Cursor::<u64>::new(pager, root)?;
+            while let Some((id, row)) = cursor.next(pager)? {
+                match changed(id) {
+                    None => found(RowId::Stored(id), row::decode(row)?)?,
+                    Some(Some(row)) => found(RowId::Stored(id), row::decode(row)?)?,
+                    Some(None) => {}
+                }
             }
         }
     }
     for (&number, row) in changes.iter().flat_map(|changes| &changes.new) {
-        found(RowId::New(number), row)?;
+        found(RowId::New(number), row::decode(row)?)?;
     }
     Ok(())
+}
+
+/// If the next row that a lookup needs is at most this many ids further, the
+/// ones before it are read as well, which takes less time than going down the
+/// tree again.
+const NEAR: u64 = 30;
+
+/// Calls `found` with each row in the file that a part of an index leads to, in
+/// the order of their ids. `root` is the table's root page.
+///
+/// Going through the table in the order of the index would mean reading pages
+/// again and again if there are many rows.
+fn look_up(
+    pager: &mut Pager,
+    root: PageNo,
+    lookup: &Lookup,
+    mut found: impl FnMut(u64, Vec<Value>) -> Result<()>,
+) -> Result<()> {
+    let disagrees = || Error::corrupt("an index doesn't agree with its table");
+    let mut ids = find_ids(pager, lookup)?;
+    ids.sort_unstable();
+    let mut rows: Option<(Cursor<u64>, u64)> = None;
+    for id in ids {
+        let mut cursor = match rows.take() {
+            Some((cursor, last)) if id - last <= NEAR => cursor,
+            _ => Cursor::at(pager, root, &id)?,
+        };
+        let row = loop {
+            match cursor.next(pager)? {
+                Some((key, _)) if key < id => {}
+                Some((key, row)) if key == id => break row::decode(row)?,
+                // The row is missing, or two entries lead to it.
+                _ => return Err(disagrees()),
+            }
+        };
+        // If the row belongs somewhere else, others may be missing here.
+        if !lookup.contains(&lookup.index.entry(&row, id)?.0) {
+            return Err(disagrees());
+        }
+        found(id, row)?;
+        rows = Some((cursor, id));
+    }
+    Ok(())
+}
+
+/// The ids of the rows that a part of an index leads to.
+fn find_ids(pager: &mut Pager, lookup: &Lookup) -> Result<Vec<u64>> {
+    let root = lookup.index.root;
+    if lookup.single {
+        let value = btree::get(pager, root, &lookup.start)?;
+        let id = value.map(|value| entry::row_id(&lookup.start, value));
+        return Ok(id.transpose()?.into_iter().collect());
+    }
+    let mut ids = Vec::new();
+    let mut cursor = Cursor::at(pager, root, &lookup.start)?;
+    while let Some((key, value)) = cursor.next(pager)? {
+        if !lookup.contains(key) {
+            break;
+        }
+        ids.push(entry::row_id(key, value)?);
+    }
+    Ok(ids)
 }
 
 #[cfg(test)]
@@ -422,11 +503,11 @@ pub mod tests {
         for table in catalog.tables() {
             let mut rows = Vec::new();
             let none = Changes::default();
-            scan(&mut db.pager, &none, table.id, |id, row| {
+            scan(&mut db.pager, &none, table.id, None, |id, row| {
                 let RowId::Stored(id) = id else {
                     unreachable!()
                 };
-                rows.push((id, row::decode(row)?));
+                rows.push((id, row));
                 Ok(())
             })
             .unwrap();
@@ -584,6 +665,156 @@ pub mod tests {
             }
         }
         assert!(refused > 200 && changed > 1000, "{refused}, {changed}");
+    }
+
+    /// Runs the same random statements on a table with keys and on one without,
+    /// which always reads all rows.
+    #[test]
+    fn indexes_find_the_same_rows_as_reading_everything() {
+        let (mut found, mut looked_up) = (0, 0);
+        for seed in 0..25 {
+            let mut random = Random::new(seed);
+            let mut db = Database::open_on(Box::new(SimDisk::new())).unwrap();
+            db.execute("CREATE TABLE plain (id INTEGER, a INTEGER, b TEXT, c BOOLEAN)")
+                .unwrap();
+            db.execute(
+                "CREATE TABLE keyed (id INTEGER PRIMARY KEY, a INTEGER, b TEXT, c BOOLEAN,
+                 UNIQUE (a, b, id), UNIQUE (c, a, id), UNIQUE (b, id))",
+            )
+            .unwrap();
+            let mut next_id = 0;
+            for step in 0..150 {
+                let literal = |random: &mut Random, column: u64| match (column, random.below(12)) {
+                    (_, 0) => "NULL".to_string(),
+                    (0, _) => random.below(205).to_string(),
+                    (1, n) => (n as i64 % 7 - 3).to_string(),
+                    (2, n) => format!("'{}'", "ab".repeat(n as usize % 5 * 20)),
+                    (_, n) => if n % 2 == 0 { "TRUE" } else { "FALSE" }.to_string(),
+                };
+                let mut terms = Vec::new();
+                for _ in 0..=random.below(3) {
+                    let column = random.below(4);
+                    let op = ["=", "=", "=", "<", "<=", ">", ">=", "<>"][random.below(8) as usize];
+                    let (name, value) = (
+                        ["id", "a", "b", "c"][column as usize],
+                        literal(&mut random, column),
+                    );
+                    terms.push(match random.below(8) {
+                        0 => format!("{value} {op} {name}"),
+                        1 => format!("({name} {op} {value} OR a = 1)"),
+                        _ => format!("{name} {op} {value}"),
+                    });
+                }
+                let condition = terms.join(" AND ");
+                let sql = match random.below(10) {
+                    _ if step < 5 => {
+                        let mut values = Vec::new();
+                        for _ in 0..40 {
+                            let id = next_id;
+                            next_id += 1;
+                            let [a, b, c] = [1, 2, 3].map(|column| literal(&mut random, column));
+                            values.push(format!("({id}, {a}, {b}, {c})"));
+                        }
+                        format!("INSERT INTO TABLE VALUES {}", values.join(", "))
+                    }
+                    0 => "BEGIN".to_string(),
+                    1 => if random.below(3) == 0 {
+                        "ROLLBACK"
+                    } else {
+                        "COMMIT"
+                    }
+                    .to_string(),
+                    2 => {
+                        let value = literal(&mut random, 1);
+                        format!("UPDATE TABLE SET a = {value} WHERE {condition}")
+                    }
+                    3 if random.below(3) == 0 => format!("DELETE FROM TABLE WHERE {condition}"),
+                    _ => format!("SELECT * FROM TABLE WHERE {condition}"),
+                };
+                let is_end = sql == "COMMIT" || sql == "ROLLBACK";
+                if !sql.contains("TABLE") {
+                    if db.in_transaction() == is_end {
+                        db.execute(&sql).unwrap();
+                    }
+                    continue;
+                }
+                let [expected, result] = ["plain", "keyed"].map(|table| {
+                    let result = db.execute(&sql.replace("TABLE", table)).unwrap();
+                    match result {
+                        QueryResult::Rows { columns, mut rows } => {
+                            let id = |row: &Vec<Value>| match row[0] {
+                                Value::Integer(id) => id,
+                                _ => unreachable!(),
+                            };
+                            rows.sort_by_key(id);
+                            QueryResult::Rows { columns, rows }
+                        }
+                        other => other,
+                    }
+                });
+                assert_eq!(result, expected, "seed {seed}: {sql}");
+                if let QueryResult::Rows { rows, .. } = result {
+                    found += rows.len();
+                    looked_up += 1;
+                }
+            }
+            if db.in_transaction() {
+                db.execute("COMMIT").unwrap();
+            }
+            check_indexes(&mut db);
+        }
+        assert!(found > 5000 && looked_up > 1500, "{found}, {looked_up}");
+    }
+
+    #[test]
+    fn an_index_that_does_not_agree_with_its_table_is_noticed() {
+        let lookups = ["a = 2", "a > 1", "b = 2 AND a = 2"];
+        // Takes away the row, or gives it other values.
+        for row in [None, Some([9, 2]), Some([2, 9])] {
+            let mut db = Database::open_on(Box::new(SimDisk::new())).unwrap();
+            db.execute("CREATE TABLE t (a INTEGER PRIMARY KEY, b INTEGER, UNIQUE (b, a))")
+                .unwrap();
+            db.execute("INSERT INTO t VALUES (1, 1), (2, 2), (3, 3)")
+                .unwrap();
+            let TableId::Stored(root) = db.catalog.table("t").unwrap().id else {
+                unreachable!()
+            };
+            db.pager.start_writing().unwrap();
+            match row {
+                None => btree::remove(&mut db.pager, root, &2u64).unwrap(),
+                Some(row) => {
+                    let row = row::encode(&row.map(Value::Integer)).unwrap();
+                    btree::replace(&mut db.pager, root, &2u64, &row).unwrap();
+                }
+            }
+            db.pager.commit().unwrap();
+            let errors = lookups.map(|condition| {
+                let result = db.execute(&format!("SELECT * FROM t WHERE {condition}"));
+                matches!(result, Err(Error::Corrupt(_)))
+            });
+            let expected = match row {
+                // The primary key still agrees if only the other column differs.
+                Some([2, _]) => [false, false, true],
+                // This row is still where the range leads to.
+                Some(_) => [true, false, true],
+                None => [true; 3],
+            };
+            assert_eq!(errors, expected);
+            db.execute("SELECT * FROM t WHERE a = 1").unwrap();
+        }
+
+        // Two entries for the same row, which must not be found twice.
+        let mut db = Database::open_on(Box::new(SimDisk::new())).unwrap();
+        db.execute("CREATE TABLE t (a INTEGER PRIMARY KEY)")
+            .unwrap();
+        db.execute("INSERT INTO t VALUES (1), (2)").unwrap();
+        let index = db.catalog.table("t").unwrap().indexes[0].root;
+        db.pager.start_writing().unwrap();
+        let (key, value) = entry::entry(&[Value::Integer(3)], true, 2).unwrap();
+        btree::insert(&mut db.pager, index, &key, &value).unwrap();
+        db.pager.commit().unwrap();
+        let result = db.execute("SELECT * FROM t WHERE a > 0");
+        assert!(matches!(result, Err(Error::Corrupt(_))), "{result:?}");
     }
 
     /// Two rows in one statement, and across statements of a transaction.

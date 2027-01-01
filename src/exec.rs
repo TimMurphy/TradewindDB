@@ -4,6 +4,7 @@ use crate::catalog::{Catalog, Table};
 use crate::changes::{self, Changes, KeyChanges, RowId};
 use crate::error::{Error, Result};
 use crate::expr;
+use crate::lookup;
 use crate::sql::ast::{Expr, Statement};
 use crate::storage::btree;
 use crate::storage::pager::Pager;
@@ -229,6 +230,7 @@ fn delete(
 }
 
 /// Calls `found` with the id and values of each row that meets the condition.
+/// Reads only some of the rows if an index helps to find them.
 fn scan(
     pager: &mut Pager,
     changes: &Changes,
@@ -239,8 +241,10 @@ fn scan(
     let filter = filter
         .map(|f| expr::bind_as(f, DataType::Boolean, "WHERE", &|name| table.resolve(name)))
         .transpose()?;
-    changes::scan(pager, changes, table.id, |id, bytes| {
-        let row = row::decode(bytes)?;
+    let lookup = filter
+        .as_ref()
+        .and_then(|filter| lookup::find(table, filter));
+    changes::scan(pager, changes, table.id, lookup.as_ref(), |id, row| {
         check_stored_row(table, &row)?;
         if let Some(filter) = &filter
             && expr::truth(filter, &row)? != Some(true)

@@ -332,7 +332,6 @@ impl<K: Key> Cursor<K> {
     }
 
     /// Starts at the first entry whose key isn't less than `key`.
-    #[cfg_attr(not(test), expect(dead_code, reason = "for lookups in indexes"))]
     pub fn at(pager: &mut Pager, root: PageNo, key: &K) -> Result<Cursor<K>> {
         let mut path = Vec::new();
         // If that is in the next leaf, `next` goes there.
