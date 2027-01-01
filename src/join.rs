@@ -74,6 +74,8 @@ pub struct Right {
     terms: Vec<Expr<usize>>,
     /// The places of its columns in the joined rows.
     columns: Range<usize>,
+    /// Whether each of them is needed.
+    used: Arc<[bool]>,
 }
 
 /// A term with more parts than this isn't used to look up rows, because that
@@ -91,12 +93,18 @@ fn is_small(expr: &Expr<usize>) -> bool {
 
 impl Right {
     /// `filter` has terms that are only about the columns of the table.
-    pub fn new(input: Input, filter: Vec<Expr<usize>>, columns: Range<usize>) -> Right {
+    pub fn new(
+        input: Input,
+        filter: Vec<Expr<usize>>,
+        columns: Range<usize>,
+        used: Arc<[bool]>,
+    ) -> Right {
         Right {
             input,
             terms: filter.iter().filter(|t| is_small(t)).cloned().collect(),
             filter: all(filter).map(Arc::new),
             columns,
+            used,
         }
     }
 
@@ -104,7 +112,8 @@ impl Right {
     fn read(&mut self) -> RightRows {
         match &mut self.input {
             Input::Table(table) => {
-                RightRows::Table(Box::new(Read::filtered(table, self.filter.clone())))
+                let (filter, used) = (self.filter.clone(), self.used.clone());
+                RightRows::Table(Box::new(Read::filtered(table, filter, used)))
             }
             Input::Query { step, .. } => {
                 RightRows::Query(step.take().expect("it is only read once"))
@@ -338,7 +347,7 @@ impl Join {
         let alone = alone.and_then(|filter| lookup::find(table, filter));
         let filter = self.rules.right.filter.clone();
         Ok((lookups.is_some() && lookups != alone)
-            .then(|| Read::with_lookups(table, filter, lookups)))
+            .then(|| Read::with_lookups(table, filter, self.rules.right.used.clone(), lookups)))
     }
 }
 
@@ -502,7 +511,12 @@ impl Lookup {
                 let lookups = lookup::find(table, &probe);
                 let ranges = lookups.iter().flatten().map(|lookup| lookup.ranges.len());
                 self.work += LOOKUP * (1 + ranges.sum::<usize>() as u64);
-                let read = Read::with_lookups(table, rules.right.filter.clone(), lookups);
+                let read = Read::with_lookups(
+                    table,
+                    rules.right.filter.clone(),
+                    rules.right.used.clone(),
+                    lookups,
+                );
                 self.current = Some((row, false, read));
             }
         }
@@ -749,7 +763,8 @@ impl LeftInMemory {
             RightRows::Table(_) => match &rules.right.input {
                 Input::Table(table) => {
                     let filter = rules.right.filter.clone();
-                    RightRows::Table(Box::new(Read::filtered(table, filter)))
+                    let used = rules.right.used.clone();
+                    RightRows::Table(Box::new(Read::filtered(table, filter, used)))
                 }
                 Input::Query { .. } => unreachable!("this is a table"),
             },

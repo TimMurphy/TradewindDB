@@ -514,7 +514,6 @@ fn least(a: Option<Vec<u8>>, b: Option<Vec<u8>>) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
     use crate::catalog::Build;
-    use crate::changes::TableId;
     use crate::sql::ast::{Column, Command, Statement};
     use crate::sql::parse_command;
     use crate::value::DataType;
@@ -530,12 +529,7 @@ mod tests {
         let indexes = indexes.iter().enumerate();
         let indexes =
             indexes.map(|(i, (unique, columns))| Index::sample(i as u32, columns, *unique));
-        Table {
-            name: "t".into(),
-            id: TableId::New(0),
-            columns: columns.to_vec(),
-            indexes: indexes.collect(),
-        }
+        Table::sample(columns.to_vec(), indexes.collect())
     }
 
     fn condition(table: &Table, sql: &str) -> Expr<usize> {

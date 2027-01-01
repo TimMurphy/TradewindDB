@@ -362,7 +362,7 @@ SELECT 1
     assert!(!success);
     let ports = "\
 CREATE TABLE ports (
-  id INTEGER NOT NULL UNIQUE,
+  id INTEGER PRIMARY KEY,
   name TEXT NOT NULL,
   a TEXT UNIQUE,
   UNIQUE (name, a)

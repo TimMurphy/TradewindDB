@@ -11,9 +11,8 @@ use crate::order;
 use crate::query::{self, Plan, Query, Read, Source};
 use crate::scope::Scope;
 use crate::sql::ast::{Expr, Item, Name, NewRows, Select, Statement};
-use crate::storage::btree;
+use crate::storage::large::{NewField, NewRow};
 use crate::storage::pager::Pager;
-use crate::storage::row;
 use crate::value::{DataType, Value};
 
 /// What a statement produced.
@@ -165,7 +164,8 @@ fn explain(source: &mut Source, statement: Statement) -> Result<QueryResult> {
             let returning = Returning::new(source, table, returning)?;
             plan.add(format_args!("change rows of table '{}'", table.name));
             explain_values(&values, &returning, source, &mut plan)?;
-            read(source, table, filter)?.explain(source, &mut plan)?;
+            read(source, table, filter, vec![false; table.columns.len()])?
+                .explain(source, &mut plan)?;
         }
         Statement::Delete {
             table,
@@ -176,7 +176,8 @@ fn explain(source: &mut Source, statement: Statement) -> Result<QueryResult> {
             let returning = Returning::new(source, table, returning)?;
             plan.add(format_args!("delete rows of table '{}'", table.name));
             explain_values(&[], &returning, source, &mut plan)?;
-            read(source, table, filter)?.explain(source, &mut plan)?;
+            read(source, table, filter, vec![false; table.columns.len()])?
+                .explain(source, &mut plan)?;
         }
         _ => unreachable!("the parser only allows the statements above"),
     }
@@ -278,14 +279,14 @@ fn insert(
     // Queries don't see any of the new rows, so these are added at the end.
     let mut encoded = Vec::new();
     let mut add = |source: &mut Source, row: Vec<Value>| {
-        check_not_null(table, &row)?;
+        for (column, value) in row.iter().enumerate() {
+            check_not_null(table, column, value)?;
+        }
         keys.add(table, None, Some(&row))?;
         if let Some(returning) = &mut returning {
             returning.add(source, &row)?;
         }
-        let row = row::encode(&row)?;
-        btree::check_size(&row)?;
-        encoded.push(row);
+        encoded.push(NewRow::new(row.iter().map(NewField::Value))?);
         Result::Ok(())
     };
     match rows {
@@ -310,7 +311,7 @@ fn insert(
     source.pager.remove_temporary();
     let count = encoded.len() as u64;
     for row in encoded {
-        changes.insert(table.id, row)?;
+        changes.insert(table.id, row);
     }
     changes::check_unique(pager, changes, catalog, table, &keys)?;
     let result = QueryResult::Inserted(count);
@@ -399,14 +400,13 @@ fn plan_new_rows(
     Ok(query)
 }
 
-fn check_not_null(table: &Table, row: &[Value]) -> Result<()> {
-    for (column, value) in table.columns.iter().zip(row) {
-        if column.not_null && *value == Value::Null {
-            return Err(Error::Constraint(format!(
-                "column '{}' can't be NULL",
-                column.name
-            )));
-        }
+fn check_not_null(table: &Table, column: usize, value: &Value) -> Result<()> {
+    let column = &table.columns[column];
+    if column.not_null && *value == Value::Null {
+        return Err(Error::Constraint(format!(
+            "column '{}' can't be NULL",
+            column.name
+        )));
     }
     Ok(())
 }
@@ -459,20 +459,30 @@ fn update(
 
     // Changed only after the scan, which reads `changes`.
     let (mut rows, mut keys) = (Vec::new(), KeyChanges::default());
-    scan(source, table, filter, |source, id, row| {
+    let mut used = used_columns(table, &returning);
+    let mut is_set = vec![false; table.columns.len()];
+    for (index, value) in &bound {
+        is_set[*index] = true;
+        expr::add_columns(value, &mut used);
+    }
+    scan(source, table, filter, used, |source, id, row, encoded| {
         let mut new = row.to_vec();
         for (index, value) in &bound {
             new[*index] = expr::evaluate(value, row, source)?;
+            check_not_null(table, *index, &new[*index])?;
         }
-        check_not_null(table, &new)?;
         keys.add(table, Some(row), Some(&new))?;
         if let Some(returning) = &mut returning {
             returning.add(source, &new)?;
         }
-        let new = row::encode(&new)?;
-        // Checked here so that rows that can't be stored don't pile up.
-        btree::check_size(&new)?;
-        rows.push((id, new));
+        // What stays the same is taken as it is, which leaves large values where
+        // they are.
+        let fields = encoded.iter().enumerate();
+        let fields = fields.map(|(place, field)| match is_set[place] {
+            true => NewField::Value(&new[place]),
+            false => NewField::Encoded(field),
+        });
+        rows.push((id, NewRow::new(fields)?));
         Ok(())
     })?;
     source.pager.remove_temporary();
@@ -480,7 +490,7 @@ fn update(
     changes::claim(pager, table.id, &ids)?;
     let count = rows.len() as u64;
     for (id, row) in rows {
-        changes.replace(table.id, id, row);
+        changes.replace(table.id, id, row)?;
     }
     changes::check_unique(pager, changes, catalog, table, &keys)?;
     let result = QueryResult::Updated(count);
@@ -526,7 +536,8 @@ fn delete(
     };
     let mut returning = Returning::new(source, table, returning)?;
     let (mut ids, mut keys) = (Vec::new(), KeyChanges::default());
-    scan(source, table, filter, |source, id, row| {
+    let used = used_columns(table, &returning);
+    scan(source, table, filter, used, |source, id, row, _| {
         ids.push(id);
         if let Some(returning) = &mut returning {
             returning.add(source, row)?;
@@ -536,29 +547,49 @@ fn delete(
     source.pager.remove_temporary();
     changes::claim(pager, table.id, &ids)?;
     for &id in &ids {
-        changes.remove(table.id, id);
+        changes.remove(table.id, id)?;
     }
     changes::check_unique(pager, changes, catalog, table, &keys)?;
     let result = QueryResult::Deleted(ids.len() as u64);
     Ok(Returning::finish(returning, result))
 }
 
-/// Calls `found` with the id and values of each row that meets the condition.
+/// The columns of changed rows that are needed for the indexes, and for what the
+/// statement gives back.
+fn used_columns(table: &Table, returning: &Option<Returning>) -> Vec<bool> {
+    let usable = table.indexes.iter().filter(|index| index.is_usable());
+    let mut used = table.columns_in(usable.map(|index| &index.columns[..]));
+    for expr in returning.iter().flat_map(|returning| &returning.exprs) {
+        expr::add_columns(expr, &mut used);
+    }
+    used
+}
+
+/// Calls `found` with each row that meets the condition: its id, its values, of
+/// which only those that are used or in the condition are there, and all of them
+/// as they are encoded.
 fn scan(
     source: &mut Source,
     table: &Arc<Table>,
     filter: Option<Expr>,
-    mut found: impl FnMut(&mut Source, RowId, &[Value]) -> Result<()>,
+    used: Vec<bool>,
+    mut found: impl FnMut(&mut Source, RowId, &[Value], &[&[u8]]) -> Result<()>,
 ) -> Result<()> {
-    let mut read = read(source, table, filter)?;
+    let mut read = read(source, table, filter, used)?;
+    read.keep_encoded();
     while let Some((id, row)) = read.next_with_id(source)? {
-        found(source, id, &row)?;
+        found(source, id, &row, &read.encoded()?)?;
     }
     Ok(())
 }
 
 /// Reads the rows that an UPDATE or DELETE is about.
-fn read(source: &mut Source, table: &Arc<Table>, filter: Option<Expr>) -> Result<Read> {
+fn read(
+    source: &mut Source,
+    table: &Arc<Table>,
+    filter: Option<Expr>,
+    used: Vec<bool>,
+) -> Result<Read> {
     let scope = Scope::of_table(table);
     let filter = filter.map(|filter| nested::prepare(source, filter, &scope));
     let filter = filter.transpose()?;
@@ -567,5 +598,6 @@ fn read(source: &mut Source, table: &Arc<Table>, filter: Option<Expr>) -> Result
     Ok(Read::new(
         table,
         filter.transpose()?.map(order::cheap_first),
+        used.into(),
     ))
 }

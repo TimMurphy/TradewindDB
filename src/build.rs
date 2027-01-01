@@ -12,6 +12,7 @@ use crate::catalog::{self, Build, Index, Table};
 use crate::changes::TableId;
 use crate::error::{Error, Result};
 use crate::storage::btree::{self, Cursor};
+use crate::storage::large::Values;
 use crate::storage::pager::Pager;
 use crate::storage::row;
 
@@ -70,12 +71,21 @@ fn add_rows(
     let (TableId::Stored(root), Some(first)) = (table.id, last.checked_add(1)) else {
         return Ok(Ok(Build::Finished));
     };
+    let columns = table.columns_in([&index.columns[..]].into_iter());
+    let values = Values {
+        root: table.values,
+        pending: None,
+    };
     let mut cursor = Cursor::at(pager, root, &first)?;
     for _ in 0..rows {
         let Some((id, row)) = cursor.next(pager)? else {
             return Ok(Ok(Build::Finished));
         };
-        let row = row::decode(row)?;
+        let (mut row, moved) = match row::moved_row(row)? {
+            Some(reference) => row::decode_some(&values.read(pager, reference)?, &columns)?,
+            None => row::decode_some(row, &columns)?,
+        };
+        values.fill(pager, &mut row, moved)?;
         let (key, value) = match index.entry(&row, id) {
             Ok(entry) => entry,
             Err(e @ Error::Limit(_)) => return Ok(Err(e)),

@@ -513,7 +513,7 @@ pub mod tests {
 
     use super::*;
     use crate::storage::disk::FileId;
-    use crate::storage::node::{Kind, MAX_INDEX_VALUE, MAX_KEY, MAX_VALUE};
+    use crate::storage::node::{Kind, MAX_INDEX_VALUE, MAX_KEY, MAX_PIECE, MAX_VALUE, Piece};
     use crate::testing::Random;
     use crate::testing::sim_disk::SimDisk;
 
@@ -530,6 +530,17 @@ pub mod tests {
 
         fn from_number(number: u64) -> u64 {
             number
+        }
+    }
+
+    impl TestKey for Piece {
+        const MAX_VALUE: usize = MAX_PIECE;
+
+        fn from_number(number: u64) -> Piece {
+            Piece {
+                number: number / 5,
+                place: (number % 5) as u32,
+            }
         }
     }
 
@@ -649,6 +660,9 @@ pub mod tests {
         }
         for seed in 4..7 {
             change_randomly::<Vec<u8>>(seed, MAX_INDEX_VALUE as u64);
+        }
+        for seed in 7..9 {
+            change_randomly::<Piece>(seed, MAX_PIECE as u64);
         }
     }
 

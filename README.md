@@ -140,7 +140,7 @@ To back up a database, copy it while no program has it open and there are no log
 ## Limits
 
 - It is young software, so keep backups of anything that matters.
-- A row can take up at most 1,000 bytes, and so can the values of a key.
+- A text can have up to 1 GB. A row can take up at most 8,160 bytes without its large texts, which are stored separately, and a table can have up to 1,600 columns. The values of a key or an index can take up at most 1,000 bytes.
 - The changes of a transaction are held in memory until it ends.
 - A database file never gets smaller. The space of deleted rows is used again once a whole page is empty, or for changes to rows on the same page.
 - Each commit waits for the disk. Sessions that commit at the same time share that wait, but a single one doesn't get faster.

@@ -316,7 +316,7 @@ The limits, and how large rows are handled, are the same as in PostgreSQL, which
 - A compressed value is only kept if that saves at least a quarter of its size. The compression is a simple and fast one of the LZ family, written from scratch like everything else.
 - What is left of a moved value is a reference of 18 bytes or less, with the value's number, its length, its stored length, and whether it is compressed.
 - Each table with such values has another tree for them. They are cut into pieces, of which four fit in a page, and the key of a piece is the value's number and the position of the piece. The numbers are never used again in the same table.
-- Moved values are only read if a statement needs them. An `UPDATE` that doesn't change a moved value keeps it as it is, and doesn't write it again. One that changes it, and a `DELETE`, remove the old pieces in the same commit.
+- Moved values are only read if a statement needs them. A condition counts as one need: if it uses a large column, the column is read for every row that the condition is checked for. An `UPDATE` that doesn't change a moved value keeps it as it is, and doesn't write it again. One that changes it, and a `DELETE`, remove the old pieces in the same commit.
 - If a row is still larger than a quarter of a page, because it has many columns, it is cut into pieces in the same way, up to the 8,160 bytes. PostgreSQL keeps such a row in one page. Here that wouldn't fit, and a tree needs several rows in a page. The limit is the same, and only speed differs.
 - Keys of indexes stay limited to 1,000 bytes. The values in them are neither compressed nor moved out.
 - A transaction holds its changed rows in memory until it ends, so its large values need that much memory too.
@@ -334,7 +334,7 @@ The limits, and how large rows are handled, are the same as in PostgreSQL, which
 
 ### Steps
 
-1. Format version 6, upgrading, and the trees for large values.
+1. Format version 6, upgrading, and the trees for large values. Done. Until values are compressed, a row that is longer than a quarter of a page has its largest values moved out at once.
 2. Compression.
 3. `REAL` and `CAST`.
 4. `DECIMAL` and `AVG`.
@@ -414,14 +414,15 @@ These aren't planned in detail, and may never come: a server, recursive `WITH`, 
 - By convention, the name of a database file ends in `.tradewind`. This isn't enforced.
 - A database is one file of 4,096-byte pages, with up to two more files for the write-ahead logs while it is in use. Integers are little-endian.
 - Page 0 is the header: magic bytes, format version, page size, page count, the root page of the catalog, a random id that every checkpoint changes, a checksum, the first free page, and a counter that changes with every table definition. A file with the wrong magic, version or page size is refused.
-- The format version is 5. Files of versions 2 to 4 can still be opened, and are upgraded at once, because an older program wouldn't notice the second log, or keep indexes up to date. Files of version 1 are refused with advice to recreate them.
+- The format version is 6. Files of versions 2 to 5 can still be opened, and are upgraded at once, because an older program wouldn't notice the second log, keep indexes up to date, or find large values. Files of version 1 are refused with advice to recreate them.
 - Every page has a CRC-32C checksum of its number and contents, which is checked whenever the page is read from disk. It is in the last 4 bytes, except in page 0, where it follows the header so that both are in one disk sector.
 - Every table is a B+tree, and so is every index. Leaf pages hold keys with their rows or values, and link to the next leaf. Interior pages hold keys and child page numbers.
 - A table's rows are keyed by hidden, increasing 64-bit ids.
 - A tree's root page never moves.
 - A page that becomes empty is taken out of its tree, except for the root, and put on the list of free pages. New pages are taken from that list first. Pages that are only partly empty aren't merged, and the file never gets shorter.
-- The catalog, which holds the definitions of tables and indexes, is itself a B+tree. An index refers to its table by the table's root page, and to its columns by their positions.
-- An encoded row can be at most 1,000 bytes. A larger row is refused with an error. Milestone 9 raises this limit.
+- The catalog, which holds the definitions of tables and indexes, is itself a B+tree. An index refers to its table by the table's root page, and to its columns by their positions. The entry of a table has the root page of its tree for large values, if it has one, and that of a key says whether it is the primary one. That isn't known for tables from before version 6, whose primary keys are shown as `NOT NULL UNIQUE`.
+- An encoded row takes up to 1,000 bytes in the tree of its table. Large values of a longer one are moved to the table's tree for them, and a row that is still longer is moved there as a whole, as described under [Large rows](#large-rows). That tree is made by the first commit that needs it.
+- The tree for large values holds pieces of up to 1,000 bytes, with the value's number and the piece's position as the key. It also has the next number, under the number 0. A transaction only gives its values their final numbers when it commits, so sessions don't have to agree on them before that.
 - A damaged file never causes a panic. Damage produces an error when the page it is in is read. A scan also checks that the leaf links agree with the interior pages.
 
 ## Write-ahead log
@@ -525,3 +526,4 @@ None at the moment.
 | 2027-01-01 | Added subqueries, as values, in `IN` and `EXISTS`, and in place of a table. |
 | 2027-01-01 | Added `UNION`, `INTERSECT`, `EXCEPT`, `WITH` and `INSERT ... SELECT`. |
 | 2027-01-01 | Plain queries in `FROM` become a part of the query around them. Milestone 8 is done. |
+| 2027-01-01 | Format version 6. Texts can have up to 1 GB, rows 8,160 bytes without their large values, and tables 1,600 columns. |

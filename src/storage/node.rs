@@ -2,7 +2,7 @@
 //!
 //! | Bytes | Contents |
 //! | --- | --- |
-//! | 0..2 | Kind: 1 for a leaf and 2 for an interior page of a table, 4 and 5 for those of an index |
+//! | 0..2 | Kind: 1 for a leaf and 2 for an interior page of a table, 4 and 5 for those of an index, 6 and 7 for those of large values |
 //! | 2..4 | Number of cells |
 //! | 4..6 | Offset of the lowest cell |
 //! | 6..8 | Unused |
@@ -13,7 +13,8 @@
 //! Cells fill the page from the checksum towards the slots. In a table's tree,
 //! a cell is a `u64` key, a `u16` length and that many bytes of payload. In an
 //! index, whose keys are byte strings, it is the lengths of the key and of the
-//! payload as `u16`s, the key and the payload.
+//! payload as `u16`s, the key and the payload. In a tree of large values, it is
+//! like in a table, but the key has another 4 bytes.
 //!
 //! In a leaf the payload is the value. In an interior page it is the number of
 //! the child page whose keys are no greater than the cell's key; the last child
@@ -37,6 +38,8 @@ pub enum Kind {
     Free = 3,
     IndexLeaf = 4,
     IndexInterior = 5,
+    PieceLeaf = 6,
+    PieceInterior = 7,
 }
 
 /// What a tree's entries are ordered by. Each type of key has its own kinds of
@@ -172,6 +175,63 @@ impl Key for Vec<u8> {
     }
 }
 
+/// The key of a part of a large value: the number of the value, and the place of
+/// the part, counting from 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Piece {
+    pub number: u64,
+    pub place: u32,
+}
+
+/// The largest part. Four of them fit in a page.
+pub const MAX_PIECE: usize = 1000;
+
+impl Key for Piece {
+    type Ref<'p> = Piece;
+
+    const LEAF: Kind = Kind::PieceLeaf;
+    const INTERIOR: Kind = Kind::PieceInterior;
+    const MAX_CELL: usize = SLOT + 14 + MAX_PIECE;
+
+    fn to_owned(key: Piece) -> Piece {
+        key
+    }
+
+    fn compare(&self, other: &Piece) -> Ordering {
+        self.cmp(other)
+    }
+
+    fn check_size(&self, value: &[u8]) -> Result<()> {
+        match value.len() > MAX_PIECE {
+            true => Err(Error::corrupt("a piece of a value is too large")),
+            false => Ok(()),
+        }
+    }
+
+    fn describe(&self) -> String {
+        format!("piece {} of value {}", self.place, self.number)
+    }
+
+    fn size(&self) -> usize {
+        14
+    }
+
+    fn write(&self, cell: &mut [u8], payload: usize) {
+        cell[..8].copy_from_slice(&self.number.to_le_bytes());
+        cell[8..12].copy_from_slice(&self.place.to_le_bytes());
+        cell[12..14].copy_from_slice(&(payload as u16).to_le_bytes());
+    }
+
+    fn read(bytes: &[u8]) -> Option<(Piece, usize, usize)> {
+        let (number, rest) = bytes.split_first_chunk()?;
+        let key = Piece {
+            number: u64::from_le_bytes(*number),
+            place: u32::from_le_bytes(*rest.first_chunk()?),
+        };
+        Some((key, 14, 14 + take_u16(bytes, 12)?))
+    }
+}
+
 /// The space a cell takes up, including its slot.
 pub fn cell_size<K: Key>(key: &K, payload: usize) -> usize {
     SLOT + key.size() + payload
@@ -181,6 +241,7 @@ pub fn cell_size<K: Key>(key: &K, payload: usize) -> usize {
 pub const CAPACITY: usize = PAGE_END - HEADER;
 const _: () = assert!(4 * <u64 as Key>::MAX_CELL <= CAPACITY);
 const _: () = assert!(4 * <Vec<u8> as Key>::MAX_CELL <= CAPACITY);
+const _: () = assert!(4 * <Piece as Key>::MAX_CELL <= CAPACITY);
 
 fn damaged() -> Error {
     Error::corrupt("a page is damaged")
@@ -210,6 +271,8 @@ pub fn kind(page: &Page) -> Result<Kind> {
         3 => Ok(Kind::Free),
         4 => Ok(Kind::IndexLeaf),
         5 => Ok(Kind::IndexInterior),
+        6 => Ok(Kind::PieceLeaf),
+        7 => Ok(Kind::PieceInterior),
         _ => Err(damaged()),
     }
 }

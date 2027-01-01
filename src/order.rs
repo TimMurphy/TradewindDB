@@ -8,6 +8,7 @@
 //! that.
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use crate::catalog::{Catalog, Index};
 use crate::changes;
@@ -408,11 +409,13 @@ struct Checks {
 }
 
 /// Joins at least one table, and keeps the rows that meet the condition. They
-/// have the columns of all tables, in the order of the statement.
+/// have the columns of all tables, in the order of the statement. What neither the
+/// conditions nor `used` have of a table may be `NULL`.
 pub fn join(
     source: &mut Source,
     mut parts: Vec<Part>,
     filter: Option<Expr<usize>>,
+    mut used: Vec<bool>,
     types: &[ExprType],
 ) -> Result<Box<dyn Step>> {
     let mut terms = Vec::new();
@@ -438,6 +441,10 @@ pub fn join(
         split(filter, &parts, &mut terms);
     }
 
+    let own = checks.iter().flat_map(|c| c.alone.iter().chain(&c.joining));
+    for expr in own.chain(terms.iter().map(|term| &term.expr)) {
+        expr::add_columns(expr, &mut used);
+    }
     let terms = cheap_terms_first(terms, |term| &term.expr);
     let order = find_order(source, &parts, &terms, &checks)?;
     // Where a term is that the statement has before a later one.
@@ -476,6 +483,7 @@ pub fn join(
             ..
         } = &mut parts[place];
         let Range { start, end } = *columns;
+        let used: Arc<[bool]> = used[start..end].into();
         let alone = alone
             .into_iter()
             .map(|term| shift(term, &|column| column - start));
@@ -483,7 +491,7 @@ pub fn join(
         let step: Box<dyn Step> = match joined.take() {
             None => {
                 let input: Box<dyn Step> = match input {
-                    Input::Table(table) => Box::new(Read::new(table, all(alone))),
+                    Input::Table(table) => Box::new(Read::new(table, all(alone), used)),
                     Input::Query { step, .. } => {
                         let input = step.take().expect("it is only used here");
                         keep_rows(input, alone)
@@ -508,7 +516,7 @@ pub fn join(
                         rows: *rows,
                     },
                 };
-                let right = Right::new(input, alone, start..end);
+                let right = Right::new(input, alone, start..end, used);
                 Box::new(Join::new(left, right, joining, *keep, types)?)
             }
         };

@@ -42,6 +42,14 @@ pub fn bind(expr: Expr, resolve: &Resolve) -> Result<(Expr<usize>, ExprType)> {
     }
 }
 
+/// Marks the columns that an expression uses.
+pub fn add_columns(expr: &Expr<usize>, columns: &mut [bool]) {
+    if let Expr::Column(column) = expr {
+        columns[*column] = true;
+    }
+    expr.for_each_child(&mut |child| add_columns(child, columns));
+}
+
 /// The first aggregate in an expression.
 pub fn find_aggregate(expr: &Expr<usize>) -> Option<&Aggregate<usize>> {
     if let Expr::Aggregate(aggregate) = expr {

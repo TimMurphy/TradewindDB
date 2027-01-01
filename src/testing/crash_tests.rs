@@ -125,6 +125,34 @@ fn index_workload() -> Vec<Step> {
     ]
 }
 
+/// With values that are moved out of their rows, and rows that are.
+fn large_workload() -> Vec<Step> {
+    let sql = |sql: &str| Step::Commit(vec![sql.to_string()]);
+    let columns: Vec<_> = (0..150).map(|i| format!("c{i} INTEGER")).collect();
+    let values = vec!["7"; 150].join(", ");
+    vec![
+        sql("CREATE TABLE a (id INTEGER PRIMARY KEY, name TEXT)"),
+        insert("a", 0..2, 9000),
+        Step::Commit(vec![
+            "BEGIN".into(),
+            format!(
+                "CREATE TABLE b (id INTEGER, name TEXT, {})",
+                columns.join(", ")
+            ),
+            format!("INSERT INTO b VALUES (1, '{}', {values})", "z".repeat(3000)),
+            "UPDATE a SET id = -id".into(),
+            "COMMIT".into(),
+        ]),
+        Step::Reopen,
+        Step::Hold,
+        sql("UPDATE a SET name = name || '!' WHERE id < 0"),
+        sql("UPDATE b SET id = 2, c9 = 1"),
+        Step::Release,
+        sql("DELETE FROM a"),
+        insert("a", 5..7, 3000),
+    ]
+}
+
 fn open(disk: &SimDisk) -> Result<Database> {
     let mut db = Database::open_on(Box::new(disk.clone()))?;
     db.build_rows = 5;
@@ -323,6 +351,11 @@ fn committed_data_survives_a_crash_at_any_moment() {
 #[test]
 fn indexes_survive_a_crash_at_any_moment() {
     check_crashes(&index_workload());
+}
+
+#[test]
+fn large_values_survive_a_crash_at_any_moment() {
+    check_crashes(&large_workload());
 }
 
 fn check_crashes(workload: &[Step]) {
@@ -547,6 +580,11 @@ fn a_disk_error_at_any_moment_loses_nothing() {
 #[test]
 fn a_disk_error_at_any_moment_keeps_indexes_right() {
     check_disk_errors(&index_workload());
+}
+
+#[test]
+fn a_disk_error_at_any_moment_keeps_large_values_right() {
+    check_disk_errors(&large_workload());
 }
 
 fn check_disk_errors(workload: &[Step]) {
@@ -868,12 +906,12 @@ fn check_interrupted_upgrades(old: impl Fn() -> SimDisk, expected: &Contents) {
             if let Ok(mut db) = open(&disk) {
                 assert_eq!(contents(&mut db), *expected);
                 // By now an older program has to refuse the database.
-                assert_eq!(disk.content(FileId::Main)[8], 5);
+                assert_eq!(disk.content(FileId::Main)[8], 6);
                 disk.set_fault(disk.operations() + crash, Fault::Crash);
                 committed = db.execute("CREATE TABLE b (id INTEGER)").is_ok();
             }
             if in_use(&disk, FileId::Log2) {
-                assert_eq!(disk.content(FileId::Main)[8], 5);
+                assert_eq!(disk.content(FileId::Main)[8], 6);
                 second_log += 1;
             }
             for _ in 0..6 {
@@ -917,7 +955,7 @@ fn version_4_files_are_upgraded() {
     for frame in log[44..].as_chunks_mut::<{ 36 + PAGE_SIZE }>().0 {
         let (header, page) = frame.split_at_mut(36);
         if header[..4] == [0; 4] && page[..8] == *b"TRADEWND" {
-            assert_eq!(page[8], 5);
+            assert_eq!(page[8], 6);
             page[8] = 4;
             seal(0, page.first_chunk_mut().unwrap());
             let checksum = crc32c(&[&header[..32], page]);
@@ -933,7 +971,7 @@ fn version_4_files_are_upgraded() {
     assert_eq!(contents(&mut db), expected);
     db.close().unwrap();
     // The log's copy of the header must not bring the old number back.
-    assert_eq!(disk.content(FileId::Main)[8], 5);
+    assert_eq!(disk.content(FileId::Main)[8], 6);
     assert_eq!(contents(&mut open(&disk).unwrap()), expected);
 
     check_interrupted_upgrades(old, &expected);
@@ -959,7 +997,7 @@ fn version_2_files_are_upgraded() {
     db.execute("CREATE TABLE b (id INTEGER NOT NULL, name TEXT)")
         .unwrap();
     db.close().unwrap();
-    assert_eq!(disk.content(FileId::Main)[8], 5);
+    assert_eq!(disk.content(FileId::Main)[8], 6);
     assert_eq!(
         contents(&mut open(&disk).unwrap()).tables,
         [Some(vec![1]), Some(vec![])]
