@@ -467,7 +467,7 @@ mod tests {
         assert!(now.duration_since(back).unwrap() < Duration::from_micros(1));
         let before = UNIX_EPOCH - Duration::from_nanos(1_500);
         assert_eq!(Timestamp::try_from(before).unwrap().micros(), -2);
-        let late = UNIX_EPOCH + Duration::from_secs(1 << 40);
+        let late = UNIX_EPOCH + Duration::from_secs(1 << 38);
         assert!(Timestamp::try_from(late).is_err());
     }
 }
