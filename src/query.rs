@@ -5,14 +5,14 @@
 //! that need many rows at once keep them in memory.
 
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::catalog::{Catalog, Table};
 use crate::changes::{Changes, RowId, Scan};
 use crate::error::{Error, Result};
 use crate::expr;
 use crate::lookup;
-use crate::sql::ast::{Column, Expr, Item, OrderBy, Select};
+use crate::sql::ast::{Aggregate, Column, Expr, Item, OrderBy, Select, Summary};
 use crate::storage::pager::Pager;
 use crate::value::{DataType, Value};
 
@@ -56,13 +56,13 @@ pub fn plan(catalog: &Catalog, select: Select) -> Result<Query> {
                 exprs.extend((0..table.columns.len()).map(Expr::Column));
             }
             (Item::Expr(expr, name), _) => {
-                exprs.push(expr::bind(expr, &resolve)?.0);
+                exprs.push(expr::bind_with_aggregates(expr, &resolve)?.0);
                 columns.push(name);
             }
         }
     }
 
-    let step: Box<dyn Step> = match table {
+    let mut step: Box<dyn Step> = match table {
         Some(table) => Box::new(Read::new(table, select.filter)?),
         None => {
             let filter = select.filter;
@@ -81,13 +81,56 @@ pub fn plan(catalog: &Catalog, select: Select) -> Result<Query> {
         &mut exprs,
         &resolve,
     )?;
+    let keys = plan_keys(select.group, &columns, &exprs, &resolve)?;
+    let group_filter = match select.group_filter {
+        Some(filter) => {
+            let (filter, data_type) = expr::bind_with_aggregates(filter, &resolve)?;
+            expr::check_type(data_type, DataType::Boolean, "HAVING")?;
+            Some(filter)
+        }
+        None => None,
+    };
+    let has_groups = !keys.is_empty()
+        || group_filter.is_some()
+        || exprs
+            .iter()
+            .any(|expr| expr::find_aggregate(expr).is_some());
+    if has_groups {
+        // From here on, expressions use the columns of the groups.
+        let names = |index: usize| match table {
+            Some(table) => &table.columns[index].name[..],
+            None => unreachable!("there are no columns without a table"),
+        };
+        let mut aggregates = Vec::new();
+        let mut regrouped = Vec::with_capacity(exprs.len());
+        for expr in exprs {
+            regrouped.push(regroup(expr, &keys, &mut aggregates, &names)?);
+        }
+        exprs = regrouped;
+        let filter = group_filter
+            .map(|filter| regroup(filter, &keys, &mut aggregates, &names))
+            .transpose()?;
+        step = Box::new(Group {
+            input: Some(step),
+            keys,
+            aggregates,
+            groups: Vec::new().into_iter(),
+        });
+        if let Some(filter) = filter {
+            step = Box::new(Filter {
+                input: step,
+                filter,
+            });
+        }
+    }
     let limit = plan_count(select.limit, "LIMIT")?;
     let offset = plan_count(select.offset, "OFFSET")?.unwrap_or(0);
 
     // Often the result is just the rows of the table.
     let table_width = table.map_or(0, |table| table.columns.len());
     let mut places = exprs.iter().enumerate();
-    let is_same = exprs.len() == table_width
+    let is_same = !has_groups
+        && exprs.len() == table_width
         && places.all(|(place, expr)| matches!(expr, Expr::Column(index) if *index == place));
     let has_more = exprs.len() > width;
     let mut step = match is_same {
@@ -122,6 +165,145 @@ pub fn plan(catalog: &Catalog, select: Select) -> Result<Query> {
     Ok(Query { columns, step })
 }
 
+/// The column of the result that a number in `clause` stands for.
+fn place_of_number(number: i64, width: usize, clause: &str) -> Result<usize> {
+    let place = usize::try_from(number).ok().and_then(|n| n.checked_sub(1));
+    place
+        .filter(|&place| place < width)
+        .ok_or_else(|| Error::Semantic(format!("the result has no column {number} for {clause}")))
+}
+
+/// The column of the result that a name in `clause` stands for, if there is one.
+fn place_of_name(
+    name: &str,
+    columns: &[String],
+    exprs: &[Expr<usize>],
+    clause: &str,
+) -> Result<Option<usize>> {
+    let mut places = (0..columns.len()).filter(|&place| columns[place] == name);
+    let place = places.next();
+    if place.is_some_and(|first| places.any(|other| exprs[other] != exprs[first])) {
+        return Err(Error::Semantic(format!(
+            "'{name}' in {clause} could be any of several columns of the result"
+        )));
+    }
+    Ok(place)
+}
+
+/// Finds out what to group by. A name means a column of the table first, unlike
+/// in `ORDER BY`, as in PostgreSQL.
+fn plan_keys(
+    group: Vec<Expr>,
+    columns: &[String],
+    exprs: &[Expr<usize>],
+    resolve: &dyn Fn(&str) -> Result<(usize, DataType)>,
+) -> Result<Vec<Expr<usize>>> {
+    let mut keys = Vec::with_capacity(group.len());
+    for expr in group {
+        let place = match &expr {
+            Expr::Literal(Value::Integer(number)) => {
+                Some(place_of_number(*number, columns.len(), "GROUP BY")?)
+            }
+            Expr::Column(name) if resolve(name).is_err() => {
+                place_of_name(name, columns, exprs, "GROUP BY")?
+            }
+            _ => None,
+        };
+        let key = match place {
+            Some(place) if expr::find_aggregate(&exprs[place]).is_some() => {
+                return Err(Error::Semantic(format!(
+                    "GROUP BY can't use '{}', which is calculated from the groups",
+                    columns[place]
+                )));
+            }
+            Some(place) => exprs[place].clone(),
+            None => expr::bind(expr, resolve)?.0,
+        };
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+    Ok(keys)
+}
+
+/// Makes an expression use the columns of the groups, which are the keys and
+/// then the aggregates, instead of those of the table. Adds the aggregates that
+/// it needs.
+fn regroup<'n>(
+    expr: Expr<usize>,
+    keys: &[Expr<usize>],
+    aggregates: &mut Vec<Aggregate<usize>>,
+    names: &dyn Fn(usize) -> &'n str,
+) -> Result<Expr<usize>> {
+    if let Some(place) = keys.iter().position(|key| *key == expr) {
+        return Ok(Expr::Column(place));
+    }
+    if let Expr::Aggregate(aggregate) = expr {
+        let place = aggregates.iter().position(|other| *other == *aggregate);
+        let place = place.unwrap_or_else(|| {
+            aggregates.push(*aggregate);
+            aggregates.len() - 1
+        });
+        return Ok(Expr::Column(keys.len() + place));
+    }
+    if let Some((length, place)) = leading_key(&expr, keys) {
+        let mut regroup = |operand| regroup(operand, keys, aggregates, names);
+        return regroup_rest(expr, length, Expr::Column(place), &mut regroup);
+    }
+    expr.map_children(
+        &mut |index| {
+            Err(Error::Semantic(format!(
+                "'{}' has to be in GROUP BY or in an aggregate",
+                names(index)
+            )))
+        },
+        &mut |operand| regroup(operand, keys, aggregates, names),
+    )
+}
+
+/// The longest key that a chain of terms starts with, as `a + b + 1` does with
+/// `a + b`: how many terms the key has after the first one, and its place.
+fn leading_key(expr: &Expr<usize>, keys: &[Expr<usize>]) -> Option<(usize, usize)> {
+    let lengths = keys.iter().enumerate().filter_map(|(place, key)| {
+        let length = match (expr, key) {
+            (Expr::Calculate(first, rest), Expr::Calculate(key_first, key_rest)) => {
+                (first == key_first && rest.starts_with(key_rest)).then_some(key_rest.len())
+            }
+            (Expr::And(terms), Expr::And(key)) | (Expr::Or(terms), Expr::Or(key)) => {
+                terms.starts_with(key).then_some(key.len() - 1)
+            }
+            _ => None,
+        };
+        Some((length?, place))
+    });
+    lengths.max()
+}
+
+/// Puts `key` in the place of a chain's first term and the next `length`.
+fn regroup_rest(
+    expr: Expr<usize>,
+    length: usize,
+    key: Expr<usize>,
+    regroup: &mut dyn FnMut(Expr<usize>) -> Result<Expr<usize>>,
+) -> Result<Expr<usize>> {
+    let mut regroup_terms = |terms: Vec<Expr<usize>>| {
+        let rest = terms.into_iter().skip(length + 1).map(&mut *regroup);
+        std::iter::once(Ok(key.clone()))
+            .chain(rest)
+            .collect::<Result<Vec<_>>>()
+    };
+    match expr {
+        Expr::And(terms) => regroup_terms(terms).map(Expr::And),
+        Expr::Or(terms) => regroup_terms(terms).map(Expr::Or),
+        Expr::Calculate(_, rest) => {
+            let rest = rest.into_iter().skip(length);
+            let rest = rest.map(|(operator, operand)| Ok((operator, regroup(operand)?)));
+            Ok(Expr::Calculate(Box::new(key), rest.collect::<Result<_>>()?))
+        }
+        _ => unreachable!("only chains start with a key"),
+    }
+}
+
 /// A column to sort by, and whether the order is turned around.
 type SortKey = (usize, bool);
 
@@ -139,28 +321,15 @@ fn plan_order(
         // A number or a name by itself means a column of the result first.
         let place = match &expr {
             Expr::Literal(Value::Integer(number)) => {
-                let place = usize::try_from(*number).ok().and_then(|n| n.checked_sub(1));
-                let place = place.filter(|&place| place < columns.len());
-                Some(place.ok_or_else(|| {
-                    Error::Semantic(format!("the result has no column {number} to sort by"))
-                })?)
+                Some(place_of_number(*number, columns.len(), "ORDER BY")?)
             }
-            Expr::Column(name) => {
-                let mut places = (0..columns.len()).filter(|&place| columns[place] == *name);
-                let place = places.next();
-                if place.is_some_and(|first| places.any(|other| exprs[other] != exprs[first])) {
-                    return Err(Error::Semantic(format!(
-                        "'{name}' in ORDER BY could be any of several columns of the result"
-                    )));
-                }
-                place
-            }
+            Expr::Column(name) => place_of_name(name, columns, exprs, "ORDER BY")?,
             _ => None,
         };
         let place = match place {
             Some(place) => place,
             None => {
-                let expr = expr::bind(expr, resolve)?.0;
+                let expr = expr::bind_with_aggregates(expr, resolve)?.0;
                 let found = exprs.iter().position(|other| *other == expr);
                 if distinct && found.is_none() {
                     return Err(Error::Semantic(
@@ -292,6 +461,140 @@ impl Step for Calculate {
             values.push(expr::evaluate(expr, &row)?);
         }
         Ok(Some(values))
+    }
+}
+
+struct Filter {
+    input: Box<dyn Step>,
+    filter: Expr<usize>,
+}
+
+impl Step for Filter {
+    fn next(&mut self, source: &mut Source) -> Result<Option<Row>> {
+        while let Some(row) = self.input.next(source)? {
+            if expr::truth(&self.filter, &row)? == Some(true) {
+                return Ok(Some(row));
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// Makes one row of all that have the same keys, where `NULL`s are the same. Its
+/// columns are the keys and then the aggregates. Without keys, there is always
+/// one row.
+struct Group {
+    /// Is dropped once all of it has been read.
+    input: Option<Box<dyn Step>>,
+    keys: Vec<Expr<usize>>,
+    aggregates: Vec<Aggregate<usize>>,
+    groups: std::vec::IntoIter<Row>,
+}
+
+impl Group {
+    fn read(&self, mut input: Box<dyn Step>, source: &mut Source) -> Result<Vec<Row>> {
+        let start = || self.aggregates.iter().map(Total::new).collect();
+        // The groups are in the order of their first rows.
+        let mut numbers: HashMap<Row, usize> = HashMap::new();
+        let mut totals: Vec<Vec<Total>> = Vec::new();
+        if self.keys.is_empty() {
+            numbers.insert(Vec::new(), 0);
+            totals.push(start());
+        }
+        while let Some(row) = input.next(source)? {
+            let keys = self.keys.iter().map(|key| expr::evaluate(key, &row));
+            let keys: Row = keys.collect::<Result<_>>()?;
+            let number = *numbers.entry(keys).or_insert(totals.len());
+            if number == totals.len() {
+                totals.push(start());
+            }
+            for (aggregate, total) in self.aggregates.iter().zip(&mut totals[number]) {
+                match &aggregate.operand {
+                    Some(operand) => total.add(expr::evaluate(operand, &row)?),
+                    None => total.count += 1,
+                }
+            }
+        }
+        let mut groups = vec![Row::new(); totals.len()];
+        for (keys, number) in numbers {
+            groups[number] = keys;
+        }
+        for (group, totals) in groups.iter_mut().zip(totals) {
+            for (aggregate, total) in self.aggregates.iter().zip(totals) {
+                group.push(total.finish(aggregate.function)?);
+            }
+        }
+        Ok(groups)
+    }
+}
+
+impl Step for Group {
+    fn next(&mut self, source: &mut Source) -> Result<Option<Row>> {
+        if let Some(input) = self.input.take() {
+            self.groups = self.read(input, source)?.into_iter();
+        }
+        Ok(self.groups.next())
+    }
+}
+
+/// What an aggregate has found in a group so far.
+struct Total {
+    /// How many values there were, without `NULL`s.
+    count: i64,
+    /// Is wider than the result, so that the order of the values doesn't decide
+    /// whether they fit.
+    sum: i128,
+    /// The smallest or largest value, if that is wanted.
+    extreme: Option<(Ordering, Value)>,
+    /// The values so far, if equal ones count only once.
+    seen: Option<HashSet<Value>>,
+}
+
+impl Total {
+    fn new(aggregate: &Aggregate<usize>) -> Total {
+        let extreme = match aggregate.function {
+            Summary::Min => Some((Ordering::Less, Value::Null)),
+            Summary::Max => Some((Ordering::Greater, Value::Null)),
+            Summary::Count | Summary::Sum => None,
+        };
+        Total {
+            count: 0,
+            sum: 0,
+            // This makes no difference for the smallest and largest value.
+            seen: (aggregate.distinct && extreme.is_none()).then(HashSet::new),
+            extreme,
+        }
+    }
+
+    fn add(&mut self, value: Value) {
+        if value == Value::Null {
+            return;
+        }
+        if let Some(seen) = &mut self.seen
+            && !seen.insert(value.clone())
+        {
+            return;
+        }
+        self.count += 1;
+        if let Value::Integer(number) = value {
+            self.sum += i128::from(number);
+        }
+        if let Some((wanted, extreme)) = &mut self.extreme
+            && (*extreme == Value::Null || value.sort_cmp(extreme) == *wanted)
+        {
+            *extreme = value;
+        }
+    }
+
+    fn finish(self, function: Summary) -> Result<Value> {
+        Ok(match (function, self.extreme) {
+            (Summary::Count, _) => Value::Integer(self.count),
+            (_, Some((_, extreme))) => extreme,
+            _ if self.count == 0 => Value::Null,
+            _ => Value::Integer(i64::try_from(self.sum).map_err(|_| {
+                Error::Arithmetic(format!("a SUM of {} is out of range", self.sum))
+            })?),
+        })
     }
 }
 
@@ -541,6 +844,129 @@ mod tests {
             }
         }
         assert!(compared > 50_000, "{compared}");
+    }
+
+    /// Groups random rows, and does the same in a simple way.
+    #[test]
+    fn groups_have_the_right_totals() {
+        let mut compared = 0;
+        for seed in 0..40 {
+            let mut random = Random::new(seed);
+            let mut db = Database::open_on(Box::new(SimDisk::new())).unwrap();
+            db.execute("CREATE TABLE t (a INTEGER, b INTEGER, c TEXT)")
+                .unwrap();
+            let mut table: Vec<Row> = Vec::new();
+            for _ in 0..[0, 1, 20, 300][random.below(4) as usize] {
+                let mut number = |range: u64| match random.below(range) {
+                    0 => Value::Null,
+                    n => Value::Integer(n as i64 - 3),
+                };
+                let (a, b) = (number(5), number(8));
+                let c = match random.below(4) {
+                    0 => Value::Null,
+                    n => Value::Text("x".repeat(n as usize)),
+                };
+                let text = match &c {
+                    Value::Text(text) => format!("'{text}'"),
+                    other => other.to_string(),
+                };
+                db.execute(&format!("INSERT INTO t VALUES ({a}, {b}, {text})"))
+                    .unwrap();
+                table.push(vec![a, b, c]);
+            }
+            for _ in 0..30 {
+                let names = ["a", "b", "c"];
+                let keys: Vec<usize> = (0..3).filter(|_| random.below(2) == 0).collect();
+                let wanted: Vec<(u64, usize, bool)> = (0..=random.below(3))
+                    .map(|_| {
+                        (
+                            random.below(5),
+                            random.below(3) as usize,
+                            random.below(2) == 0,
+                        )
+                    })
+                    .map(|(f, column, distinct)| {
+                        (f, if f == 2 { column % 2 } else { column }, distinct)
+                    })
+                    .collect();
+                let mut items: Vec<String> = keys.iter().map(|&key| names[key].into()).collect();
+                items.extend(wanted.iter().map(|&(function, column, distinct)| {
+                    let function = match function {
+                        0 => return "COUNT(*)".into(),
+                        1 => "COUNT",
+                        2 => "SUM",
+                        3 => "MIN",
+                        _ => "MAX",
+                    };
+                    let distinct = if distinct { "DISTINCT " } else { "" };
+                    format!("{function}({distinct}{})", names[column])
+                }));
+                let mut sql = format!("SELECT {} FROM t", items.join(", "));
+                if !keys.is_empty() {
+                    let keys = items[..keys.len()].join(", ");
+                    sql += &format!(" GROUP BY {keys}");
+                }
+                let having = random.below(3) as i64;
+                if having > 0 {
+                    sql += &format!(" HAVING COUNT(*) > {having}");
+                }
+                if !keys.is_empty() {
+                    sql += &format!(" ORDER BY {}", items[..keys.len()].join(", "));
+                }
+
+                let mut groups: Vec<(Row, Vec<&Row>)> = Vec::new();
+                if keys.is_empty() {
+                    groups.push((Vec::new(), Vec::new()));
+                }
+                for row in &table {
+                    let key: Row = keys.iter().map(|&key| row[key].clone()).collect();
+                    match groups.iter_mut().find(|(other, _)| *other == key) {
+                        Some((_, rows)) => rows.push(row),
+                        None => groups.push((key, vec![row])),
+                    }
+                }
+                groups.retain(|(_, rows)| having == 0 || rows.len() as i64 > having);
+                groups.sort_by(|(a, _), (b, _)| {
+                    let pairs = a.iter().zip(b);
+                    pairs
+                        .map(|(a, b)| a.sort_cmp(b))
+                        .fold(Ordering::Equal, Ordering::then)
+                });
+                let expected: Vec<Row> = groups
+                    .into_iter()
+                    .map(|(mut row, rows)| {
+                        for &(function, column, distinct) in &wanted {
+                            let values = rows.iter().map(|row| row[column].clone());
+                            let mut values: Vec<_> = values.filter(|v| *v != Value::Null).collect();
+                            values.sort_by(Value::sort_cmp);
+                            if distinct {
+                                values.dedup();
+                            }
+                            row.push(match function {
+                                0 => Value::Integer(rows.len() as i64),
+                                1 => Value::Integer(values.len() as i64),
+                                _ if values.is_empty() => Value::Null,
+                                2 => Value::Integer(
+                                    values
+                                        .iter()
+                                        .map(|value| match value {
+                                            Value::Integer(i) => *i,
+                                            other => panic!("{other:?}"),
+                                        })
+                                        .sum(),
+                                ),
+                                3 => values.swap_remove(0),
+                                _ => values.pop().unwrap(),
+                            });
+                        }
+                        row
+                    })
+                    .collect();
+                assert_eq!(run(&mut db, &sql), expected, "seed {seed}: {sql}");
+                compared += expected.len();
+            }
+        }
+        assert!(compared > 5_000, "{compared}");
     }
 
     /// A limit without sorting doesn't read more than it needs.
