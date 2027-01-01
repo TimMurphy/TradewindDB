@@ -56,8 +56,9 @@ const WAIT_LIMIT: Duration = Duration::from_secs(10);
 /// several. To use a database from several threads, open it in each of them.
 ///
 /// Transactions see the database as it was at their `BEGIN`, plus their own
-/// changes. They only get in each other's way if they change the same row, or
-/// create tables with the same name. Then the second waits until the first has
+/// changes. They only get in each other's way if they change the same row, use
+/// the same key in a table with a `PRIMARY KEY` or `UNIQUE`, or create tables
+/// with the same name. Then the second waits until the first has
 /// ended, and if that was committed, fails with [`Error::Conflict`].
 pub struct Database {
     pager: Pager,
@@ -99,7 +100,7 @@ impl Database {
     }
 
     /// Sets how long a statement may wait for other transactions that have
-    /// changed the same rows, before it fails with [`Error::Timeout`]. `None`
+    /// changed the same rows or keys, before it fails with [`Error::Timeout`]. `None`
     /// is for as long as it takes. It is 10 seconds unless this is called.
     pub fn set_wait_limit(&mut self, limit: Option<Duration>) {
         self.wait_limit = limit;
@@ -174,7 +175,7 @@ impl Database {
                 Ok(QueryResult::RolledBack)
             }
             Command::Statement(statement) if open => self.run_statement(statement),
-            Command::Statement(statement) => self.run_alone(statement),
+            Command::Statement(statement) => self.run_alone(statement, sql),
         }
     }
 
@@ -189,15 +190,8 @@ impl Database {
 
     /// Runs a statement as a transaction of its own. If that conflicts with
     /// another, runs it again, because nobody has seen anything of it yet.
-    fn run_alone(&mut self, statement: Statement) -> Result<QueryResult> {
-        // Others never conflict, and an `INSERT` can be large.
-        let can_conflict = !matches!(
-            statement,
-            Statement::Insert { .. } | Statement::Select { .. }
-        );
-        let copy = can_conflict.then(|| statement.clone());
-        let mut next = Some(statement);
-        while let Some(statement) = next {
+    fn run_alone(&mut self, mut statement: Statement, sql: &str) -> Result<QueryResult> {
+        loop {
             self.begin()?;
             match self.run_statement(statement) {
                 Err(Error::Conflict(_)) => {
@@ -217,11 +211,15 @@ impl Database {
             // If it has the rows, nobody is left to wait for. Otherwise it gave
             // them up because of a circle.
             if !self.pager.has_claims() && self.pager.waited_too_long() {
-                break;
+                return Err(Error::Timeout);
             }
-            next = copy.clone();
+            // Conflicts are rare, so this is better than keeping a copy of
+            // every statement, which can be large.
+            let Command::Statement(again) = sql::parse(sql)? else {
+                unreachable!("this was a statement before");
+            };
+            statement = again;
         }
-        Err(Error::Timeout)
     }
 
     /// Takes a snapshot of the database as it is now.
@@ -239,11 +237,11 @@ impl Database {
         }
         self.pager.start_writing()?;
         let knows_all = self.catalog.is_current(&self.pager);
-        let roots = self.catalog.apply(&mut self.pager)?;
-        self.changes.apply(&mut self.pager, &roots)?;
+        self.catalog.apply(&mut self.pager)?;
+        self.changes.apply(&mut self.pager, &self.catalog)?;
         let version = knows_all.then(|| self.pager.schema_version());
         self.pager.commit()?;
-        self.catalog.commit(&roots, version);
+        self.catalog.commit(version);
         self.changes.clear();
         Ok(())
     }

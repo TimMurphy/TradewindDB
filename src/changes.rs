@@ -3,11 +3,14 @@
 //! They are kept as rows rather than pages, and replayed on the tables at
 //! commit. That way, they don't depend on which page a row is in.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
+use crate::catalog::{Catalog, Table};
 use crate::error::{Error, Result};
-use crate::storage::btree::{self, Cursor};
+use crate::storage::btree::{self, Cursor, Key};
 use crate::storage::pager::{PageNo, Pager};
+use crate::storage::{entry, row};
+use crate::value::Value;
 
 /// Identifies a table during a transaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -36,6 +39,52 @@ struct TableChanges {
     new: BTreeMap<u64, Vec<u8>>,
     /// The number for the next inserted row. Numbers aren't used again.
     next: u64,
+    /// For each index of the table, the unique keys of all the rows above.
+    keys: Vec<HashSet<Vec<u8>>>,
+}
+
+/// What a statement does to the unique keys of a table.
+#[derive(Default)]
+pub struct KeyChanges {
+    /// For each of the table's indexes.
+    indexes: Vec<IndexKeys>,
+}
+
+#[derive(Default)]
+struct IndexKeys {
+    /// Those that rows had before, and don't have any more.
+    removed: Vec<Vec<u8>>,
+    /// Those of changed rows that stay the same.
+    kept: Vec<Vec<u8>>,
+    added: Vec<Vec<u8>>,
+}
+
+impl KeyChanges {
+    /// Adds a row that is inserted, changed or deleted. `old` is what it was
+    /// before, and `new` is what it will be. Fails if that has too large a key.
+    pub fn add(
+        &mut self,
+        table: &Table,
+        old: Option<&[Value]>,
+        new: Option<&[Value]>,
+    ) -> Result<()> {
+        self.indexes
+            .resize_with(table.indexes.len(), IndexKeys::default);
+        for (index, keys) in table.indexes.iter().zip(&mut self.indexes) {
+            let key = |row: Option<&[Value]>| match row {
+                Some(row) => index.unique_key(row),
+                None => Ok(None),
+            };
+            let (old, new) = (key(old)?, key(new)?);
+            if old == new {
+                keys.kept.extend(new);
+            } else {
+                keys.removed.extend(old);
+                keys.added.extend(new);
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The rows that a transaction has changed.
@@ -82,25 +131,166 @@ impl Changes {
         self.tables.clear();
     }
 
-    /// Makes the changes in the tables' pages. `roots` has the root page of
-    /// each table that the transaction created. If this fails, the caller
-    /// rolls the pager back.
-    pub fn apply(&self, pager: &mut Pager, roots: &[PageNo]) -> Result<()> {
-        for (&table, changes) in &self.tables {
-            let root = match table {
-                TableId::Stored(root) => root,
-                TableId::New(index) => roots[index],
+    /// Makes the changes in the pages of the tables and their indexes. The
+    /// catalog must have given those that the transaction created their root
+    /// pages. If this fails, the caller rolls the pager back.
+    pub fn apply(&self, pager: &mut Pager, catalog: &Catalog) -> Result<()> {
+        for (&id, changes) in &self.tables {
+            let table = catalog.table_with_id(id)?;
+            let TableId::Stored(root) = table.id else {
+                return Err(Error::corrupt("a table has no root page"));
             };
+            // Rows can take over each other's keys, so all old entries go
+            // before there are any new ones.
+            let mut entries = Vec::new();
             for (&key, row) in &changes.stored {
+                if !table.indexes.is_empty() {
+                    let old = btree::get(pager, root, &key)?;
+                    let old = old.ok_or_else(|| Error::corrupt("a row is missing"))?;
+                    let old = row::decode(old)?;
+                    let new = row.as_ref().map(|row| row::decode(row)).transpose()?;
+                    for index in &table.indexes {
+                        let old = index.entry(&old, key)?;
+                        let new = match &new {
+                            Some(new) => Some(index.entry(new, key)?),
+                            None => None,
+                        };
+                        if new.as_ref() != Some(&old) {
+                            btree::remove(pager, index.root, &old.0)?;
+                            entries.extend(new.map(|new| (index.root, new)));
+                        }
+                    }
+                }
                 match row {
                     Some(row) => btree::replace(pager, root, &key, row)?,
                     None => btree::remove(pager, root, &key)?,
                 }
             }
-            append(pager, root, changes.new.values())?;
+            for (index, (key, value)) in entries {
+                add_entry(pager, index, &key, &value)?;
+            }
+            let first = append(pager, root, changes.new.values())?;
+            if !table.indexes.is_empty() {
+                for (id, row) in (first..).zip(changes.new.values()) {
+                    let row = row::decode(row)?;
+                    for index in &table.indexes {
+                        let (key, value) = index.entry(&row, id)?;
+                        add_entry(pager, index.root, &key, &value)?;
+                    }
+                }
+            }
         }
         Ok(())
     }
+}
+
+/// Adds an entry to an index. The transaction has made sure that no other row
+/// has the key, as far as it knew the index.
+fn add_entry(pager: &mut Pager, index: PageNo, key: &Vec<u8>, value: &[u8]) -> Result<()> {
+    if !btree::insert_new(pager, index, key, value)? {
+        return Err(same_key());
+    }
+    Ok(())
+}
+
+fn same_key() -> Error {
+    Error::Conflict("another transaction has changed a row with the same key".into())
+}
+
+/// Makes sure that no two rows have the same key in a unique index, once a
+/// statement has added its changes of rows to `changes`. If this fails, they
+/// have to be forgotten, with all others of the transaction.
+///
+/// Claims the keys that the statement adds and removes. Waits if another
+/// transaction has done the same with one of them, and fails if it was
+/// committed since the snapshot.
+pub fn check_unique(
+    pager: &mut Pager,
+    changes: &mut Changes,
+    table: &Table,
+    keys: &KeyChanges,
+) -> Result<()> {
+    for (number, (index, keys)) in table.indexes.iter().zip(&keys.indexes).enumerate() {
+        if keys.removed.is_empty() && keys.kept.is_empty() && keys.added.is_empty() {
+            continue;
+        }
+        // Nobody else can see tables that the transaction created.
+        let is_stored = matches!(table.id, TableId::Stored(_));
+        if is_stored {
+            claim_keys(pager, index.root, keys)?;
+        }
+        let duplicate = || {
+            let columns = index.columns.iter();
+            let names: Vec<_> = columns
+                .map(|&column| format!("'{}'", table.columns[column].name))
+                .collect();
+            let (value, column) = match names.len() {
+                1 => ("value", "column"),
+                _ => ("values", "columns"),
+            };
+            Error::Constraint(format!(
+                "two rows of table '{}' have the same {value} in {column} {}",
+                table.name,
+                names.join(", ")
+            ))
+        };
+
+        let changes = changes.tables.entry(table.id).or_default();
+        if changes.keys.len() <= number {
+            changes.keys.resize_with(number + 1, HashSet::new);
+        }
+        // Rows can take over each other's keys.
+        let own = &mut changes.keys[number];
+        for key in &keys.removed {
+            own.remove(key);
+        }
+        own.extend(keys.kept.iter().cloned());
+        for key in &keys.added {
+            if !own.insert(key.clone()) {
+                return Err(duplicate());
+            }
+            if !is_stored {
+                continue;
+            }
+            if let Some(value) = btree::get(pager, index.root, key)? {
+                // The index still has what changed rows had before.
+                let row = entry::row_id(key, value)?;
+                if !changes.stored.contains_key(&row) {
+                    return Err(duplicate());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Claims keys of a unique index before the transaction changes who has them.
+fn claim_keys(pager: &mut Pager, index: PageNo, keys: &IndexKeys) -> Result<()> {
+    let claimed = keys.removed.iter().chain(&keys.added);
+    let mut hashes: Vec<_> = claimed.map(|key| hash(key)).collect();
+    if hashes.is_empty() {
+        return Ok(());
+    }
+    hashes.sort_unstable();
+    hashes.dedup();
+    pager.claim(index, &hashes)?;
+    // Two keys can have the same hash. A key may therefore be claimed already,
+    // but not compared yet, so this doesn't rely on which of them are new. The
+    // removed ones belong to rows that have been compared.
+    if keys.added.is_empty() || !pager.look_for_changes()? {
+        return Ok(());
+    }
+    let result = check_unchanged(pager, index, &keys.added, same_key);
+    finish_check(pager, result)
+}
+
+/// A number for something that isn't a row, to claim it by. Two with the same
+/// number only make one transaction wait for no reason. This is FNV-1a, and
+/// every program has to agree on it.
+pub fn hash(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xCBF2_9CE4_8422_2325, |hash, &byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01B3)
+    })
 }
 
 /// Claims rows that a [`scan`] found, before the transaction changes them.
@@ -120,7 +310,33 @@ pub fn claim(pager: &mut Pager, table: TableId, ids: &[RowId]) -> Result<()> {
         return Ok(());
     }
     // From now on nobody else can change them, so one look is enough.
-    let result = check_unchanged(pager, root, &new);
+    let conflict = || Error::Conflict("another transaction has changed the same row".into());
+    let result = check_unchanged(pager, root, &new, conflict);
+    finish_check(pager, result)
+}
+
+/// Fails with `conflict` if one of the keys has another value now than in the
+/// snapshot, or is only in one of them. [`finish_check`] has to follow.
+fn check_unchanged<K: Key>(
+    pager: &mut Pager,
+    root: PageNo,
+    keys: &[K],
+    conflict: impl Fn() -> Error,
+) -> Result<()> {
+    for key in keys {
+        pager.show_snapshot();
+        let before = btree::get(pager, root, key)?.map(<[u8]>::to_vec);
+        pager.show_written();
+        if btree::get(pager, root, key)? != before.as_deref() {
+            return Err(conflict());
+        }
+    }
+    Ok(())
+}
+
+/// Goes back to reading the snapshot. After a conflict, makes sure that the
+/// next one has what the transaction conflicts with.
+fn finish_check(pager: &mut Pager, result: Result<()>) -> Result<()> {
     pager.show_snapshot();
     if let Err(Error::Conflict(_)) = result {
         pager.settle()?;
@@ -128,38 +344,26 @@ pub fn claim(pager: &mut Pager, table: TableId, ids: &[RowId]) -> Result<()> {
     result
 }
 
-fn check_unchanged(pager: &mut Pager, root: PageNo, keys: &[u64]) -> Result<()> {
-    for &key in keys {
-        pager.show_snapshot();
-        let before = btree::get(pager, root, &key)?.map(<[u8]>::to_vec);
-        pager.show_written();
-        if btree::get(pager, root, &key)? != before.as_deref() {
-            return Err(Error::Conflict(
-                "another transaction has changed the same row".into(),
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// Adds rows to the end of a tree, giving each the next unused key.
+/// Adds rows to the end of a tree, giving each the next unused key. Returns
+/// the first one's.
 pub fn append<'r>(
     pager: &mut Pager,
     root: PageNo,
     rows: impl IntoIterator<Item = &'r Vec<u8>>,
-) -> Result<()> {
+) -> Result<u64> {
     let mut rows = rows.into_iter().peekable();
     if rows.peek().is_none() {
-        return Ok(());
+        return Ok(0);
     }
     let mut last = btree::last_key(pager, root)?.unwrap_or(0);
+    let first = last.saturating_add(1);
     for row in rows {
         last = last
             .checked_add(1)
             .ok_or_else(|| Error::Limit("the table has run out of row ids".into()))?;
         btree::insert(pager, root, &last, row)?;
     }
-    Ok(())
+    Ok(first)
 }
 
 /// Calls `found` with each row of a table as a transaction sees them: those in
@@ -188,10 +392,13 @@ pub fn scan(
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
     use crate::testing::Random;
     use crate::testing::sim_disk::SimDisk;
-    use crate::{Database, QueryResult, Value};
+    use crate::{Database, QueryResult};
 
     fn rows(db: &mut Database, table: &str) -> Vec<(i64, i64)> {
         match db.execute(&format!("SELECT * FROM {table}")).unwrap() {
@@ -204,6 +411,211 @@ mod tests {
                 .collect(),
             other => panic!("{other:?}"),
         }
+    }
+
+    /// Makes sure that the indexes of all tables have an entry for each row,
+    /// and no others. Returns how many entries there are.
+    pub fn check_indexes(db: &mut Database) -> usize {
+        db.pager.begin().unwrap();
+        let catalog = Catalog::load(&mut db.pager).unwrap();
+        let mut count = 0;
+        for table in catalog.tables() {
+            let mut rows = Vec::new();
+            let none = Changes::default();
+            scan(&mut db.pager, &none, table.id, |id, row| {
+                let RowId::Stored(id) = id else {
+                    unreachable!()
+                };
+                rows.push((id, row::decode(row)?));
+                Ok(())
+            })
+            .unwrap();
+            for index in &table.indexes {
+                let entries = rows.iter().map(|(id, row)| index.entry(row, *id).unwrap());
+                let expected: BTreeMap<_, _> = entries.collect();
+                assert_eq!(expected.len(), rows.len(), "a key is there twice");
+                let mut found = BTreeMap::new();
+                let mut cursor = Cursor::<Vec<u8>>::new(&mut db.pager, index.root).unwrap();
+                while let Some((key, value)) = cursor.next(&mut db.pager).unwrap() {
+                    found.insert(key.to_vec(), value.to_vec());
+                }
+                assert!(found == expected, "an index of '{}' is wrong", table.name);
+                count += found.len();
+            }
+        }
+        db.pager.end();
+        count
+    }
+
+    type Row = (i64, Option<i64>, String);
+
+    fn keyed_rows(db: &mut Database) -> Vec<Row> {
+        let QueryResult::Rows { rows, .. } = db.execute("SELECT * FROM t").unwrap() else {
+            unreachable!()
+        };
+        let rows = rows.into_iter().map(|row| match &row[..] {
+            [Value::Integer(a), Value::Null, Value::Text(c)] => (*a, None, c.clone()),
+            [Value::Integer(a), Value::Integer(b), Value::Text(c)] => (*a, Some(*b), c.clone()),
+            _ => panic!("{row:?}"),
+        });
+        let mut rows: Vec<_> = rows.collect();
+        rows.sort();
+        rows
+    }
+
+    /// Whether the rows may be in the table together.
+    fn is_allowed(rows: &[Row]) -> bool {
+        rows.iter().enumerate().all(|(i, x)| {
+            let same = |y: &Row| x.0 == y.0 || (x.1.is_some() && (x.1, &x.2) == (y.1, &y.2));
+            !rows[..i].iter().any(same)
+        })
+    }
+
+    /// Runs random statements on a table with two keys, and predicts which of
+    /// them fail. Values are from a small range, so that rows often take over
+    /// keys that others had, and long enough that the indexes take up many pages.
+    #[test]
+    fn keys_stay_unique_and_indexes_agree_with_tables() {
+        let (mut refused, mut changed) = (0, 0);
+        for seed in 0..40 {
+            let mut random = Random::new(seed);
+            let disk = SimDisk::new();
+            let mut db = Database::open_on(Box::new(disk.clone())).unwrap();
+            let create = "CREATE TABLE t (a INTEGER PRIMARY KEY, b INTEGER, c TEXT, UNIQUE (b, c))";
+            db.execute(create).unwrap();
+            let mut committed: Vec<Row> = Vec::new();
+            for _ in 0..40 {
+                // Also the changes of a transaction that created the table.
+                let is_new = random.below(20) == 0;
+                let in_transaction = is_new || random.below(3) > 0;
+                let mut rows = committed.clone();
+                if is_new {
+                    db.close().unwrap();
+                    db = Database::open_on(Box::new(SimDisk::new())).unwrap();
+                    rows.clear();
+                }
+                if in_transaction {
+                    db.execute("BEGIN").unwrap();
+                }
+                if is_new {
+                    db.execute(create).unwrap();
+                }
+                let mut failed = false;
+                for _ in 0..if in_transaction { random.below(6) } else { 1 } {
+                    let text = |n: u64| format!("{n}{}", "x".repeat(n as usize % 3 * 300));
+                    let a = random.below(40) as i64;
+                    let (sql, result) = match random.below(8) {
+                        0..=3 => {
+                            let mut values = Vec::new();
+                            for _ in 0..=random.below(4) {
+                                let a = random.below(40) as i64;
+                                let b = Some(random.below(4) as i64).filter(|&b| b > 0);
+                                let c = text(random.below(12));
+                                rows.push((a, b, c.clone()));
+                                let b = b.map_or("NULL".into(), |b| b.to_string());
+                                values.push(format!("({a}, {b}, '{c}')"));
+                            }
+                            let count = values.len() as u64;
+                            let sql = format!("INSERT INTO t VALUES {}", values.join(", "));
+                            (sql, QueryResult::Inserted(count))
+                        }
+                        // Exchanges the two values of a row, so that rows can
+                        // take over each other's keys.
+                        4 => {
+                            let (x, y) = (a - 20, -a);
+                            let found = rows.iter_mut().filter(|row| row.1 == Some(x));
+                            let count = found.map(|row| row.0 = y).count();
+                            let sql = format!("UPDATE t SET a = {y} WHERE b = {x}");
+                            (sql, QueryResult::Updated(count as u64))
+                        }
+                        5 => {
+                            let b = random.below(4) as i64;
+                            let found = rows.iter_mut().filter(|row| row.0 < a && row.0 > a - 3);
+                            let count = found.map(|row| row.1 = Some(b)).count();
+                            let sql =
+                                format!("UPDATE t SET b = {b} WHERE a < {a} AND a > {}", a - 3);
+                            (sql, QueryResult::Updated(count as u64))
+                        }
+                        // All values negated, and so all keys changed at once.
+                        6 => {
+                            rows.iter_mut().for_each(|row| row.0 = -row.0);
+                            let sql = "UPDATE t SET a = -a".to_string();
+                            (sql, QueryResult::Updated(rows.len() as u64))
+                        }
+                        _ => {
+                            let before = rows.len();
+                            rows.retain(|row| row.0 >= a || row.0 < a - 8);
+                            let sql = format!("DELETE FROM t WHERE a < {a} AND NOT a < {}", a - 8);
+                            (sql, QueryResult::Deleted((before - rows.len()) as u64))
+                        }
+                    };
+                    let outcome = db.execute(&sql);
+                    if is_allowed(&rows) {
+                        assert_eq!(outcome.unwrap(), result, "seed {seed}: {sql}");
+                        changed += 1;
+                    } else {
+                        let refusal = matches!(outcome, Err(Error::Constraint(_)));
+                        assert!(refusal, "seed {seed}: {sql}: {outcome:?}");
+                        refused += 1;
+                        failed = true;
+                        break;
+                    }
+                    rows.sort();
+                    assert_eq!(keyed_rows(&mut db), rows, "seed {seed}: {sql}");
+                }
+                if in_transaction {
+                    let keep = !failed && random.below(5) > 0;
+                    let end = if keep { "COMMIT" } else { "ROLLBACK" };
+                    db.execute(end).unwrap();
+                    failed = !keep;
+                }
+                if is_new {
+                    // It was only in this transaction.
+                    if !failed {
+                        assert_eq!(keyed_rows(&mut db), rows, "seed {seed}");
+                        assert_eq!(check_indexes(&mut db), 2 * rows.len());
+                    }
+                    db = Database::open_on(Box::new(disk.clone())).unwrap();
+                } else if !failed {
+                    committed = rows;
+                }
+                assert_eq!(keyed_rows(&mut db), committed, "seed {seed}");
+                assert_eq!(check_indexes(&mut db), 2 * committed.len());
+            }
+        }
+        assert!(refused > 200 && changed > 1000, "{refused}, {changed}");
+    }
+
+    /// Two rows in one statement, and across statements of a transaction.
+    #[test]
+    fn rows_can_take_over_keys() {
+        let disk = SimDisk::new();
+        let mut db = Database::open_on(Box::new(disk.clone())).unwrap();
+        db.execute("CREATE TABLE t (a INTEGER PRIMARY KEY, b INTEGER, c TEXT UNIQUE)")
+            .unwrap();
+        db.execute("INSERT INTO t VALUES (1, -1, 'x'), (-1, 1, 'y')")
+            .unwrap();
+        db.execute("UPDATE t SET a = b").unwrap();
+        check_indexes(&mut db);
+        for sql in [
+            "BEGIN",
+            "DELETE FROM t WHERE a = 1",
+            "INSERT INTO t VALUES (1, 7, 'z')",
+            "UPDATE t SET a = -a",
+            "UPDATE t SET b = 8",
+            "COMMIT",
+        ] {
+            db.execute(sql).unwrap();
+        }
+        let expected = [(-1, Some(8), "z".into()), (1, Some(8), "x".into())];
+        let found = keyed_rows(&mut db);
+        assert_eq!(found, expected);
+        assert_eq!(check_indexes(&mut db), 4);
+        // A row that a transaction has changed keeps its other keys.
+        db.execute("BEGIN").unwrap();
+        db.execute("UPDATE t SET b = 9").unwrap();
+        let result = db.execute("INSERT INTO t VALUES (1, 0, 'new')");
+        assert!(matches!(result, Err(Error::Constraint(_))), "{result:?}");
     }
 
     /// Runs random transactions, and checks each table against a list after

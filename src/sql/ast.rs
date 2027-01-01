@@ -15,6 +15,7 @@ pub enum Statement {
     CreateTable {
         name: String,
         columns: Vec<Column>,
+        keys: Vec<UniqueKey>,
     },
     Insert {
         table: String,
@@ -46,6 +47,13 @@ pub struct Column {
     pub name: String,
     pub data_type: DataType,
     pub not_null: bool,
+}
+
+/// A `PRIMARY KEY` or `UNIQUE`, of a column or of the whole table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UniqueKey {
+    pub columns: Vec<String>,
+    pub primary: bool,
 }
 
 /// An expression.

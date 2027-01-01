@@ -89,7 +89,7 @@ Many readers and writers can use a database at once, from threads of one program
 
 - Each thread or program opens the database for itself, and each open `Database` is one session with its own page cache. The same mechanism coordinates threads and programs.
 - A transaction sees a snapshot of the database from its `BEGIN`, plus its own changes. A statement outside a transaction has a snapshot of its own.
-- Transactions only conflict when they change the same row, or create tables with the same name. Two transactions can therefore each read what the other changes, and both commit. Inserted rows never conflict.
+- Transactions only conflict when they change the same row, or create tables with the same name. Two transactions can therefore each read what the other changes, and both commit. Inserted rows never conflict, except over the keys of milestone 5.
 - A transaction that changes a row that another open one has changed waits until that one ends. If it was committed, the waiting transaction fails with an error of its own, `Conflict`, and has to be run again. So does one that changes a row that was changed and committed since its snapshot.
 - Waiting has a time limit of 10 seconds for each statement, which a program can change or turn off. After it, the transaction fails with another error, `Timeout`. When transactions wait for each other in a circle, one of them fails at once.
 - A statement outside a transaction that conflicts is run again by the engine on a new snapshot. The time limit is for all of its waiting together.
@@ -115,13 +115,13 @@ Many readers and writers can use a database at once, from threads of one program
 
 ## Milestone 5
 
-This can't be used yet. The sections after this one describe the engine without it.
+So far, tables can have primary keys and unique keys, and refuse duplicates. Indexes aren't used to find rows yet, and can't be created by themselves.
 
 Tables can have primary keys and indexes, so that finding a few rows doesn't mean reading the whole table.
 
 ### SQL
 
-- `CREATE TABLE t (col TYPE [NOT NULL] [PRIMARY KEY | UNIQUE], ..., [PRIMARY KEY (col, ...)], [UNIQUE (col, ...)], ...)`. A table has at most one primary key. Its columns are `NOT NULL`, whether or not that is written.
+- `CREATE TABLE t (col TYPE [NOT NULL] [PRIMARY KEY | UNIQUE], ..., [PRIMARY KEY (col, ...)], [UNIQUE (col, ...)], ...)`. `NOT NULL` can also come after the key, and keys of the table can be between its columns, but not before the first. None of these words are reserved. A table has at most one primary key. Its columns are `NOT NULL`, whether or not that is written.
 - `CREATE [UNIQUE] INDEX name ON t (col, ...)`, also for a table that has rows, and `DROP INDEX name`. Index names are unique in a database. Indexes that belong to a primary key or a `UNIQUE` in `CREATE TABLE` have no name, and can't be dropped.
 - `CREATE INDEX` isn't allowed in a transaction, because it is saved in several commits. Indexes that are made with their table, and `DROP INDEX`, are part of a transaction like any other change.
 - Two rows can't have the same values in all columns of a primary key or a unique index. That is an error, `Constraint`. Rows with a `NULL` in one of the columns are left out of this, as in standard SQL.
@@ -138,7 +138,7 @@ Tables can have primary keys and indexes, so that finding a few rows doesn't mea
 ### Transactions
 
 - A snapshot includes the indexes, because they are made of pages like the tables. Rows that the transaction itself has changed are in memory, and are compared with the condition one by one.
-- A transaction claims each value that it adds to a unique index or takes out of it, in the same way as the name of a new table. Another that needs the same value waits. It then fails with `Conflict` if the value was added and committed since its snapshot, and with `Constraint` once it is run again. Inserted rows can therefore conflict in tables that have a primary key or a unique index, but still not in others.
+- A transaction claims each value that it adds to a unique index or takes out of it, in the same way as the name of a new table. Another that needs the same value waits. It then fails with `Conflict` if the value was added and committed since its snapshot, and with `Constraint` once it is run again. Inserted rows can therefore conflict in tables that have a primary key or a unique index, but still not in others. A change that leaves a row's value as it was doesn't claim it.
 - Entries in indexes are written at commit, when the rows are replayed. This uses the newest definitions, so that a transaction that began before an index was created still adds its rows to it. Uniqueness is checked again then. If that fails, because the index is new, the error is `Conflict`.
 
 ### Building an index
@@ -165,7 +165,7 @@ Tables can have primary keys and indexes, so that finding a few rows doesn't mea
 
 1. Trees with byte strings as keys, and the encoding of values. Done.
 2. The file format, the catalog's entries, and refusing other versions in the lock folder. Done.
-3. `PRIMARY KEY` and `UNIQUE` in `CREATE TABLE`, with indexes that are kept up to date, and claims.
+3. `PRIMARY KEY` and `UNIQUE` in `CREATE TABLE`, with indexes that are kept up to date, and claims. Done.
 4. Finding rows through indexes.
 5. `CREATE INDEX`, built while others commit, and `DROP INDEX`.
 6. Crash, damage and stress tests with indexes, including builds that are interrupted, and measurements on large tables.
@@ -181,7 +181,7 @@ Tables can have primary keys and indexes, so that finding a few rows doesn't mea
 - Page 0 is the header: magic bytes, format version, page size, page count, the root page of the catalog, a random id that every checkpoint changes, a checksum, the first free page, and a counter that changes with every table definition. A file with the wrong magic, version or page size is refused.
 - The format version is 5. Files of versions 2 to 4 can still be opened, and are upgraded at once, because an older program wouldn't notice the second log, or keep indexes up to date. Files of version 1 are refused with advice to recreate them.
 - Every page has a CRC-32C checksum of its number and contents, which is checked whenever the page is read from disk. It is in the last 4 bytes, except in page 0, where it follows the header so that both are in one disk sector.
-- Every table is a B+tree, and indexes will be too. Leaf pages hold keys and rows and link to the next leaf. Interior pages hold keys and child page numbers.
+- Every table is a B+tree, and so is every index. Leaf pages hold keys with their rows or values, and link to the next leaf. Interior pages hold keys and child page numbers.
 - A table's rows are keyed by hidden, increasing 64-bit ids.
 - A tree's root page never moves.
 - A page that becomes empty is taken out of its tree, except for the root, and put on the list of free pages. New pages are taken from that list first. Pages that are only partly empty aren't merged, and the file never gets shorter.
@@ -217,7 +217,7 @@ Tables can have primary keys and indexes, so that finding a few rows doesn't mea
 - A session that changes rows gets a number, and two files: one that it keeps locked, and one with its transaction's claims, which are the rows that it has changed. Rows are claimed before they are changed, and stay claimed until the transaction has ended and others can see what it committed. If the lock is free, the session was closed or killed, and its claims don't count.
 - A statement that changes several rows claims those that are free at once, and waits for the rest. If it is run again because of a conflict, it keeps its claims, so that small changes can't hold up a large one for ever.
 - A transaction that has to wait says for which others. Each time that it looks, it follows these entries, and gives up if they lead back to itself. The session then claims nothing for a tenth of a second, so that the others can go on. It looks again whether the rows are free after 1 millisecond, and then at growing intervals of up to 50.
-- Once a transaction has claimed a row, it compares it with the newest version, and fails if that is different from what its snapshot has. A new table claims its name in the same way. The newest version includes commits that haven't been synced, because a session may have been killed before it did that. They are synced before the transaction fails, so that it can be run again.
+- Once a transaction has claimed a row, it compares it with the newest version, and fails if that is different from what its snapshot has. A new table claims its name in the same way, and a value in a unique index is claimed under the index's root page. Both are claimed by a 64-bit hash, so two that share one may wait for each other for no reason. The newest version includes commits that haven't been synced, because a session may have been killed before it did that. They are synced before the transaction fails, so that it can be run again.
 - If a sync fails, all sessions have to close the database before it can be used again.
 
 ## Recovery
@@ -267,3 +267,4 @@ Tables can have primary keys and indexes, so that finding a few rows doesn't mea
 | 2027-01-01 | The tests of each platform run in four parts at the same time. |
 | 2027-01-01 | Planned milestone 5: primary keys and indexes, which can have several columns. A primary key is an index of its own, and `CREATE INDEX` doesn't hold up other commits. |
 | 2027-01-01 | Format version 5, with entries for indexes in the catalog. The lock folder has a version number, and sessions of versions that differ in it can't have a database open at the same time. |
+| 2027-01-01 | Added `PRIMARY KEY` and `UNIQUE` in `CREATE TABLE`. Transactions that use the same key wait for each other. |
