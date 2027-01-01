@@ -1,0 +1,19 @@
+# A package of its own, so that nothing here is a dependency of the engine. Cargo leaves it
+# out of every command that is run in the directory above, and so does the continuous
+# integration.
+[package]
+name = "tradewind-compare"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.101"
+description = "Compares the speed of TradewindDB, SQLite and PostgreSQL"
+license = "MIT"
+publish = false
+
+[workspace]
+
+[dependencies]
+postgres = "0.19"
+# Brings SQLite along, so that its version is the same everywhere. Needs a C compiler.
+rusqlite = { version = "0.44", features = ["bundled"] }
+tradewinddb = { path = ".." }

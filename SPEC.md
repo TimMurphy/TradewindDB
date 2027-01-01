@@ -24,6 +24,8 @@ TradewindDB is a database engine that supports SQL. It is written from scratch i
 
 SQLite is only used to check results, and never by the engine, its Rust tests or the shell. The comparison is a Python script, `tests/compare_with_sqlite.py`, that runs the shell. It uses the SQLite that comes with Python, so there is still no crate.
 
+The one exception is the [comparison of speed](#speed) in `compare/`, which uses `rusqlite` and `postgres` to reach the other engines. It is a package of its own, with its own `Cargo.lock`, so that nothing of it becomes a dependency of the engine.
+
 ## Platforms
 
 TradewindDB runs on Linux, macOS and Windows. Every pull request, and every push to `main`, is tested on all three with the current stable Rust, and has to pass `cargo fmt --check` and `cargo clippy` without warnings. The stress tests, in which real programs share databases and some are killed, also run there for a minute. The tests are split into four parts that run at the same time.
@@ -461,6 +463,7 @@ Measured with 250,000 rows of three columns and two indexes: writing 13 MB of SQ
 ### Speed
 
 - `cargo bench` runs a set of measurements that is the same each time, and prints how long each took. `cargo bench -- 1000000 index` uses a million rows, and prints only those with `index` in their names. It isn't part of the continuous integration, because the times depend on the computer.
+- A program in `compare/`, also written in Rust, runs the same work in TradewindDB, SQLite and PostgreSQL, and prints the times side by side. It must not be part of the continuous integration. All three sync each commit and have the same limits for memory, and the program fails if their results differ. It starts a PostgreSQL server of its own, or uses one that is running. [Its README](compare/README.md) says how it measures.
 - [Building an index](#building-an-index) sorts the rows first. Dropping a table or an index changes only the root pages of its trees, so it needs little memory, however large they are.
 - The page cache keeps the pages that were used last, and only forgets those that haven't been used for the longest time, in two parts. It used to forget all when it was full.
 
@@ -649,3 +652,4 @@ None at the moment.
 | 2027-01-02 | The state in the lock folder isn't trusted if one of its two places is incomplete. A session could rarely miss a commit, even its own. |
 | 2027-01-02 | A difference from SQLite doesn't fail the run if SQLite agrees without its indexes, because that is a bug in SQLite. |
 | 2027-01-02 | The formats of the file, the logs and the lock folder start at version 1 with the first release. What was made before it can't be opened. Everything in the catalog has its number there. |
+| 2027-01-02 | Added a program that compares the speed with SQLite and PostgreSQL, as a package of its own in `compare/`. It is not part of the continuous integration. |
