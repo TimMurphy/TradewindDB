@@ -1,13 +1,17 @@
 //! Keeps data on disk: fixed-size pages, and B+trees built from them.
 
 pub mod btree;
+pub mod bulk;
+mod cache;
+pub mod check;
 pub mod checksum;
-mod claims;
+pub mod claims;
 pub mod disk;
 pub mod entry;
+pub mod fixed;
 pub mod large;
 mod lz;
-mod node;
+pub mod node;
 pub mod pager;
 pub mod row;
 mod state;

@@ -20,48 +20,77 @@
 //! # std::fs::remove_file(&path)?;
 //! # Ok::<(), tradewinddb::Error>(())
 //! ```
+//!
+//! [`Database`] is where to start. [`Options`] opens one with other settings, [`Prepared`] is a
+//! statement that runs often, and [`Interrupter`] stops one that takes too long.
+//!
+//! The [guide](https://github.com/TimMurphy/TradewindDB/blob/main/docs/guide.md) shows how to use
+//! all of it, and the [SQL reference](https://github.com/TimMurphy/TradewindDB/blob/main/docs/sql.md)
+//! has every statement.
 
 #![forbid(unsafe_code)]
+#![warn(missing_docs)]
 
+mod actions;
 mod build;
 mod catalog;
 mod changes;
+mod check;
 mod combine;
+mod decimal;
+mod dump;
 mod error;
 mod exec;
 mod expr;
+mod foreign;
 mod group;
+mod identity;
 mod interrupt;
 mod join;
 mod lookup;
 mod nested;
+mod number;
+mod options;
 mod order;
 mod prepared;
 mod query;
 mod rows;
+mod rules;
 mod runs;
 mod scope;
 mod sql;
 mod storage;
 #[cfg(test)]
 mod testing;
+mod time;
 mod value;
+mod views;
 
+use std::ffi::OsString;
+use std::fmt;
+use std::fs::{File, OpenOptions};
+use std::io::{self, BufWriter, Write};
 use std::path::Path;
 use std::time::Duration;
 
+pub use check::Problem;
+pub use decimal::Decimal;
 pub use error::{Error, Result};
 pub use exec::QueryResult;
 pub use interrupt::Interrupter;
+pub use options::Options;
 pub use prepared::{Prepared, Sql};
 pub use rows::{Column, Row, Rows};
-pub use value::{DataType, FromValue, Value};
+pub use time::{Date, Timestamp};
+pub use value::{DataType, Digits, FromValue, Value};
 
+use build::Progress;
 use catalog::Catalog;
 use changes::Changes;
 use query::{Query, Source, Step};
 use sql::ast::{Command, Statement};
-use storage::disk::{Disk, RealDisk};
+#[cfg(test)]
+use storage::disk::Disk;
 use storage::pager::Pager;
 
 /// How long to wait for other transactions, unless a program changes it.
@@ -90,6 +119,7 @@ pub struct Database {
     transaction: Transaction,
     /// Whether a query has begun and not ended.
     reading: bool,
+    read_only: bool,
     /// Whether the transaction belongs to a closure, which can't end it.
     in_closure: bool,
     /// Whether statements are part of something that an interruption stops as a
@@ -98,14 +128,27 @@ pub struct Database {
     /// Whether a conflict has undone the last transaction.
     conflicted: bool,
     wait_limit: Option<Duration>,
-    /// How many rows each commit adds to an index that is being built.
+    /// The most rows that a commit adds to an index that is being built.
     build_rows: usize,
+    /// The most rows in a table to which an index is added without sorting them all.
+    unsorted_rows: usize,
+}
+
+impl fmt::Debug for Database {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut debug = f.debug_struct("Database");
+        debug.field("in_transaction", &self.in_transaction());
+        debug
+            .field("read_only", &self.read_only)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A table, as [`Database::tables`] lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct TableInfo {
+    /// As statements find it, without quotes.
     pub name: String,
     /// A statement that creates the same table, with its keys but without the
     /// indexes below. It doesn't have to be the one that was used.
@@ -118,8 +161,20 @@ pub struct TableInfo {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct IndexInfo {
+    /// As statements find it, without quotes.
     pub name: String,
     /// A statement that creates the same index.
+    pub sql: String,
+}
+
+/// A view, as [`Database::views`] lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ViewInfo {
+    /// As statements find it, without quotes.
+    pub name: String,
+    /// A statement that creates the same view. It can differ from the one that was used
+    /// if something has been renamed since.
     pub sql: String,
 }
 
@@ -184,11 +239,18 @@ impl Database {
     /// Opens a database file, creating it if it doesn't exist. If the last
     /// program to use it crashed, this recovers all that was committed.
     pub fn open(path: impl AsRef<Path>) -> Result<Database> {
-        Database::open_on(Box::new(RealDisk::open(path.as_ref())?))
+        Options::new().open(path)
     }
 
+    #[cfg(test)]
     fn open_on(disk: Box<dyn Disk>) -> Result<Database> {
-        let mut pager = Pager::open(disk)?;
+        Options::new().open_on(disk)
+    }
+
+    fn on(mut pager: Pager, read_only: bool) -> Result<Database> {
+        if read_only && pager.catalog_root() == 0 {
+            return Err(Error::corrupt("there is no database in this file"));
+        }
         pager.begin()?;
         let catalog = Catalog::load(&mut pager)?;
         pager.end();
@@ -198,13 +260,17 @@ impl Database {
             changes: Changes::default(),
             transaction: Transaction::None,
             reading: false,
+            read_only,
             in_closure: false,
             in_sequence: false,
             conflicted: false,
             wait_limit: Some(WAIT_LIMIT),
-            build_rows: build::ROWS,
+            build_rows: usize::MAX,
+            unsorted_rows: build::ROWS,
         };
-        db.remove_abandoned_indexes();
+        if !read_only {
+            db.remove_abandoned_indexes();
+        }
         Ok(db)
     }
 
@@ -350,6 +416,10 @@ impl Database {
         if self.transaction == Transaction::None {
             self.begin()?;
         }
+        let select = prepared::insert_views(Statement::Select(select), &self.catalog)?;
+        let Statement::Select(select) = select else {
+            unreachable!("it stays what it is");
+        };
         let mut source = Source {
             pager: &mut self.pager,
             changes: &self.changes,
@@ -408,9 +478,12 @@ impl Database {
         let sequence = Sequence::new(self);
         commands.into_iter().try_for_each(|(command, part)| {
             let first = std::cell::Cell::new(Some(command));
-            let result = sequence.db.execute_command(&|| match first.take() {
-                Some(command) => Ok(command),
-                None => sql::parse(&sql[part.clone()]).map(|(command, _)| command),
+            let result = sequence.db.execute_command(&|| {
+                let command = match first.take() {
+                    Some(command) => command,
+                    None => sql::parse(&sql[part.clone()])?.0,
+                };
+                prepared::insert_time(command, &[])
             });
             result.map(|_| ())
         })
@@ -521,16 +594,7 @@ impl Database {
     /// The tables and their indexes as the next statement would see them, in the
     /// order of their names. Indexes that are still being built aren't included.
     pub fn tables(&mut self) -> Result<Vec<TableInfo>> {
-        self.prepare_to_run()?;
-        match self.transaction {
-            Transaction::None => {
-                let result = self.begin();
-                self.pager.end();
-                result?;
-            }
-            Transaction::Open => {}
-            Transaction::Aborted => return Err(Error::Aborted),
-        }
+        self.refresh_catalog()?;
         let tables = self.catalog.tables().map(|table| {
             let indexes = table.indexes.iter().filter(|index| index.is_usable());
             let indexes = indexes.filter_map(|index| {
@@ -543,13 +607,38 @@ impl Database {
             indexes.sort_by(|a, b| a.name.cmp(&b.name));
             TableInfo {
                 name: table.name.clone(),
-                sql: table.sql(),
+                sql: table.sql(&self.catalog),
                 indexes,
             }
         });
         let mut tables: Vec<_> = tables.collect();
         tables.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(tables)
+    }
+
+    /// The views as the next statement would see them. Each one comes after those that
+    /// it uses itself.
+    pub fn views(&mut self) -> Result<Vec<ViewInfo>> {
+        self.refresh_catalog()?;
+        let views = self.catalog.views().into_iter().map(|view| ViewInfo {
+            name: view.name.clone(),
+            sql: view.sql(&self.catalog),
+        });
+        Ok(views.collect())
+    }
+
+    /// Makes the catalog what the next statement would see.
+    fn refresh_catalog(&mut self) -> Result<()> {
+        self.prepare_to_run()?;
+        match self.transaction {
+            Transaction::None => {
+                let result = self.begin();
+                self.pager.end();
+                result
+            }
+            Transaction::Open => Ok(()),
+            Transaction::Aborted => Err(Error::Aborted),
+        }
     }
 
     /// Whether a transaction has been started and not ended. One that was
@@ -571,6 +660,9 @@ impl Database {
             Command::Commit | Command::Rollback if self.in_closure => Err(Error::Semantic(
                 "this transaction ends when the closure returns".into(),
             )),
+            Command::Statement(statement) if self.read_only && !statement.is_query() => {
+                Err(Error::ReadOnly)
+            }
             Command::Begin if open => Err(Error::Semantic("a transaction is already open".into())),
             Command::Begin => {
                 self.begin()?;
@@ -595,8 +687,15 @@ impl Database {
             Command::Statement(Statement::CreateIndex { .. }) if open => Err(Error::Semantic(
                 "CREATE INDEX can't be part of a transaction".into(),
             )),
+            Command::Statement(Statement::Reindex { .. }) if open => Err(Error::Semantic(
+                "REINDEX can't be part of a transaction".into(),
+            )),
+            Command::Statement(Statement::Reindex { name, is_table }) => {
+                self.rebuild_indexes(&name, is_table)
+            }
             Command::Statement(statement) if open => self.run_statement(statement),
             Command::Statement(statement) => self.run_alone(statement, again),
+            Command::Timed(_) => unreachable!("the time has been inserted"),
         }
     }
 
@@ -658,11 +757,136 @@ impl Database {
         }
     }
 
+    /// Builds an index again, or all those of a table, one after the other.
+    fn rebuild_indexes(&mut self, name: &str, is_table: bool) -> Result<QueryResult> {
+        self.begin()?;
+        let numbers: Vec<_> = if is_table {
+            let indexes = self.catalog.table(name)?.indexes.iter();
+            let usable = indexes.filter(|index| index.is_usable());
+            usable.map(|index| index.number).collect()
+        } else {
+            let index = self.catalog.index(name).map(|(_, index)| index);
+            let index = index
+                .filter(|index| index.is_usable())
+                .ok_or_else(|| Error::Semantic(format!("there is no index '{name}'")))?;
+            vec![index.number]
+        };
+        self.pager.end();
+        let mut failed = None;
+        for number in numbers {
+            self.pager.set_wait(self.wait_limit);
+            let result = self.run_alone(Statement::Rebuild(number), &|| {
+                Ok(Command::Statement(Statement::Rebuild(number)))
+            });
+            match result {
+                Ok(_) => {}
+                // The others can still be repaired.
+                Err(e @ (Error::Constraint(_) | Error::Limit(_) | Error::Corrupt(_))) => {
+                    self.rollback();
+                    failed.get_or_insert(e);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        if let Some(e) = failed {
+            return Err(e);
+        }
+        Ok(QueryResult::Reindexed)
+    }
+
+    /// Goes through the whole database as it is at the moment, and returns what is
+    /// damaged. Others can go on using it. This reads every page, and compares
+    /// indexes with their tables, so it takes a while in a large database. It
+    /// describes at most 100 problems.
+    ///
+    /// `REINDEX` builds a damaged index again. What else is damaged can't be repaired,
+    /// but the rest can still be read.
+    pub fn check(&mut self) -> Result<Vec<Problem>> {
+        self.prepare_outside("a database can't be checked in a transaction")?;
+        let result = self.begin();
+        let result = result.and_then(|()| check::check(&mut self.pager, &self.catalog));
+        self.pager.end();
+        result
+    }
+
+    /// Copies the database as it is at the moment to a new file, which must not exist.
+    /// Others can go on using it. The copy is a database like any other. On Unix, it gets
+    /// the same owner, group and permissions, if possible, but no access control list.
+    ///
+    /// If this fails, it removes the file again. If the program is killed before this
+    /// returns, a part of the file can be left, which can't be opened.
+    pub fn back_up(&mut self, path: impl AsRef<Path>) -> Result<()> {
+        self.prepare_outside("a database can't be copied in a transaction")?;
+        let path = path.as_ref();
+        let file = create_copy(path)?;
+        self.pager.share(&file);
+        let result = self.begin().and_then(|()| {
+            let mut writer = BufWriter::with_capacity(1 << 20, &file);
+            self.pager.back_up(&mut writer)?;
+            writer.flush()?;
+            file.sync_all()?;
+            Ok(sync_directory_of(path)?)
+        });
+        self.pager.end();
+        // Closed first, because Windows can't always remove an open file.
+        drop(file);
+        if result.is_err() {
+            let _ = std::fs::remove_file(path);
+        }
+        result
+    }
+
+    /// Writes the database as it is at the moment as SQL statements, which make the same
+    /// one in an empty database. Others can go on using it.
+    ///
+    /// If it is damaged, this writes as much as can be read, and returns what is wrong with
+    /// the rest. That is added to the end of the statements as comments, too.
+    pub fn dump(&mut self, mut output: impl Write) -> Result<Vec<Problem>> {
+        self.prepare_outside("a database can't be dumped in a transaction")?;
+        let result = self.begin();
+        let result = result
+            .and_then(|()| dump::dump(&mut self.pager, &self.catalog, &mut output))
+            .and_then(|problems| Ok(output.flush().map(|()| problems)?));
+        self.pager.end();
+        result
+    }
+
+    /// Writes the database again without the space that isn't used any more, and with
+    /// its trees in order. This takes as much free space as the database needs then.
+    /// Nothing else can have the database open, or this fails with [`Error::InUse`].
+    /// Until it is done, nothing else can open it. If the file has an access control list,
+    /// that is lost.
+    ///
+    /// If this fails or is interrupted, the database stays as it was. That is also so if
+    /// it is damaged.
+    pub fn compact(&mut self) -> Result<()> {
+        self.prepare_outside("a database can't be compacted in a transaction")?;
+        if self.read_only {
+            return Err(Error::ReadOnly);
+        }
+        self.pager.compact(|pager| {
+            let catalog = Catalog::load(pager)?;
+            catalog::copy(pager, &catalog)
+        })
+    }
+
+    /// Comes before what isn't a statement, and can't be part of a transaction. Fails with
+    /// `message` if there is one.
+    fn prepare_outside(&mut self, message: &str) -> Result<()> {
+        self.prepare_to_run()?;
+        match self.transaction {
+            Transaction::None => Ok(()),
+            Transaction::Open => Err(Error::Semantic(message.into())),
+            Transaction::Aborted => Err(Error::Aborted),
+        }
+    }
+
     /// Adds all rows of its table to an index that has just been created, and
     /// whose name is still claimed.
     fn build(&mut self, name: &str) -> Result<()> {
+        let mut progress = None;
         loop {
-            match self.build_step(name) {
+            match self.build_part(name, &mut progress) {
                 Ok(true) => return Ok(()),
                 Ok(false) => self.pager.pause(build::PAUSE),
                 Err(e) => {
@@ -676,22 +900,34 @@ impl Database {
         }
     }
 
-    /// Makes one commit of a build. Returns whether it was the last.
-    fn build_step(&mut self, name: &str) -> Result<bool> {
+    /// Begins a build, or makes one commit of it. Returns whether it was the last.
+    fn build_part(&mut self, name: &str, progress: &mut Option<Progress>) -> Result<bool> {
         // The table may have got its first large values since the last step.
         self.begin()?;
         let Some((table, index)) = self.catalog.index(name) else {
             return Err(Error::corrupt("an index has gone missing"));
         };
+        let Some(progress) = progress else {
+            let progress = progress.insert(Progress::new(self.build_rows));
+            progress.sort(&mut self.pager, table, index, self.unsorted_rows)?;
+            self.pager.end_snapshot();
+            return Ok(false);
+        };
         self.pager.start_writing()?;
-        let step = build::step(&mut self.pager, table, index, self.build_rows)?;
+        let step = progress.step(&mut self.pager, table, index)?;
         self.pager
             .commit_part(matches!(step, build::Step::Partial))?;
+        progress.adapt(self.pager.commit_time());
         match step {
             build::Step::Partial => Ok(false),
             build::Step::Finished => Ok(true),
             build::Step::Removed(e) => Err(e),
         }
+    }
+
+    #[cfg(test)]
+    fn build_step(&mut self, name: &str) -> Result<bool> {
+        self.build_part(name, &mut Some(Progress::new(self.build_rows)))
     }
 
     /// Takes a snapshot of the database as it is now.
@@ -722,13 +958,27 @@ impl Database {
             return Ok(());
         }
         self.pager.start_writing()?;
-        let is_current = self.catalog.is_current(&self.pager);
-        self.catalog.apply(&mut self.pager)?;
-        // This also has what was just applied.
-        let newest = match is_current {
+        let mut newest = match self.catalog.is_current(&self.pager) {
             true => None,
             false => Some(Catalog::load(&mut self.pager)?),
         };
+        if let Some(newest) = &newest
+            && let mut tables = self.changes.tables()
+            && !tables.all(|table| self.catalog.is_unaltered(table, newest))
+        {
+            return Err(catalog::table_has_changed());
+        }
+        if self.pager.is_outdated() {
+            let (pager, changes) = (&mut self.pager, &mut self.changes);
+            rules::check_new(pager, changes, &self.catalog, newest.as_ref())?;
+        }
+        if self.catalog.has_changes() {
+            self.catalog.apply(&mut self.pager, newest.as_ref())?;
+            if newest.is_some() {
+                // This also has what was just applied.
+                newest = Some(Catalog::load(&mut self.pager)?);
+            }
+        }
         let version = self.pager.schema_version();
         // If this makes an index fail, the version changes once more, and the
         // next transaction reads the catalog again.
@@ -760,4 +1010,52 @@ impl Database {
     pub fn close(mut self) -> Result<()> {
         self.pager.close()
     }
+}
+
+/// Creates the file for a backup. On Unix, only its owner can use it at first.
+fn create_copy(path: &Path) -> io::Result<File> {
+    for ending in ["-log", "-log2"] {
+        let mut log = OsString::from(path);
+        log.push(ending);
+        if Path::new(&log).try_exists()? {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "{} is there already, and would be taken for a log of the copy",
+                    Path::new(&log).display()
+                ),
+            ));
+        }
+    }
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)
+}
+
+/// Makes sure that a new file in the directory survives a power failure.
+fn sync_directory_of(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        let directory = match path.parent() {
+            Some(parent) if parent != Path::new("") => parent,
+            _ => Path::new("."),
+        };
+        match File::open(directory)?.sync_all() {
+            // Some file systems have no such operation.
+            Err(e)
+                if !matches!(
+                    e.kind(),
+                    io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
+                ) =>
+            {
+                return Err(e);
+            }
+            _ => {}
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
 }

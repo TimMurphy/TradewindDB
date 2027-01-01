@@ -186,6 +186,11 @@ fn program() {
                 // One session of each program.
                 "index" if session % SESSIONS == 0 => create_and_drop(database, session, end),
                 "index" => change_ships(database, session, end),
+                "large" => change_documents(database, session, end),
+                "define" if session % SESSIONS == 0 => alter_cargo(database, session, end),
+                "define" => load_cargo(database, session, end),
+                "rules" if session % SESSIONS == 0 => change_rules(database, session, end),
+                "rules" => move_guests(database, session, end),
                 _ => panic!("{job}"),
             });
         }
@@ -423,8 +428,8 @@ fn killed_programs_lose_no_transfers() {
 }
 
 /// Opens one of a few databases, which may not exist yet, adds a row and closes
-/// it again. Often nobody else has it open then, or somebody is just about to
-/// open or close it.
+/// it again, and sometimes compacts or copies it in between. Often nobody else
+/// has it open then, or somebody is just about to open or close it.
 fn open_and_close(path: &Path, session: i64, end: Instant) {
     let mut random = Random::new(session);
     for number in 0.. {
@@ -449,6 +454,26 @@ fn open_and_close(path: &Path, session: i64, end: Instant) {
         let sql = format!("SELECT number FROM t WHERE session = {session}");
         let found = numbers(&mut db, &sql).unwrap();
         assert!(found.contains(&vec![number]), "{number} is missing");
+        match random.below(3) {
+            // Works only if nobody else has it open, and nobody can open it
+            // before it is done.
+            0 => match db.compact() {
+                Ok(()) | Err(Error::InUse) => {}
+                Err(e) => panic!("{e}"),
+            },
+            1 => {
+                let copy = path.with_extension(format!("{session}.copy"));
+                db.back_up(&copy).unwrap();
+                let mut copied = open(&copy);
+                let found = numbers(&mut copied, &sql).unwrap();
+                assert!(found.contains(&vec![number]), "{number} isn't in the copy");
+                copied.close().unwrap();
+                std::fs::remove_file(&copy).unwrap();
+            }
+            _ => {}
+        }
+        let found = numbers(&mut db, &sql).unwrap();
+        assert!(found.contains(&vec![number]), "{number} is gone");
         db.close().unwrap();
     }
 }
@@ -497,8 +522,9 @@ fn create_and_drop(path: &Path, session: i64, end: Instant) {
     let mut db = open(path);
     while Instant::now() < end {
         let (name, definition) = INDEXES[random.below(3) as usize];
-        let sql = match random.below(3) {
+        let sql = match random.below(4) {
             0 => format!("DROP INDEX {name}"),
+            1 => format!("REINDEX INDEX {name}"),
             _ => format!("CREATE {definition}"),
         };
         match db.execute(&sql) {
@@ -622,6 +648,7 @@ fn check_ships(path: &Path) {
         "{ports_indexed:?}"
     );
     check(&mut db);
+    assert_eq!(db.check().unwrap(), []);
     match db.execute("CREATE UNIQUE INDEX names ON ships (name)") {
         // It is there now, or was already.
         Ok(_) | Err(Error::Semantic(_)) => assert!(unique, "two ships have the same name"),
@@ -684,6 +711,577 @@ fn killed_programs_leave_indexes_right() {
             programs.finish(end);
         }
         check_ships(&path);
+        assert_eq!(leftovers(&path), [] as [PathBuf; 0]);
+    }
+}
+
+const DOCUMENTS: i64 = 40;
+const MOST_BYTES: i64 = 60_000;
+
+/// What a document with this seed has to have. Every other one can be compressed.
+fn document(seed: i64, length: i64) -> String {
+    let mut random = Random(seed as u64);
+    let mut text = String::with_capacity(length as usize + 20);
+    while text.len() < length as usize {
+        let number = match seed % 2 {
+            0 => random.below(i64::MAX),
+            _ => random.below(20),
+        };
+        write!(text, "{number} ").unwrap();
+    }
+    text.truncate(length as usize);
+    text
+}
+
+/// A seed and a length, of which many are near the limits for how to store it.
+fn random_document(random: &mut Random) -> (i64, i64) {
+    let length = match random.below(3) {
+        0 => random.below(MOST_BYTES),
+        1 => 900 + random.below(200),
+        _ => random.below(3000),
+    };
+    (random.below(1 << 40), length)
+}
+
+/// Each row says what its large values have to be, so a mix of two versions, or of
+/// two rows, would be noticed.
+fn check_documents(db: &mut Database, condition: &str) -> usize {
+    let sql = format!("SELECT seed, length, data, note FROM documents {condition}");
+    let mut count = 0;
+    for row in db.query(&sql, &[]).unwrap() {
+        let row = row.unwrap();
+        let (seed, length) = (row.get(0).unwrap(), row.get(1).unwrap());
+        let expected = document(seed, length);
+        assert!(row.get::<&[u8]>(2).unwrap() == expected.as_bytes());
+        let note = document(seed + 1, length / 3);
+        assert!(row.get::<&str>(3).unwrap() == note);
+        count += 1;
+    }
+    count
+}
+
+/// Changes, replaces and reads documents.
+fn change_documents(path: &Path, session: i64, end: Instant) {
+    let mut random = Random::new(session);
+    let mut db = open(path);
+    while Instant::now() < end {
+        let id = random.below(DOCUMENTS);
+        let (seed, length) = random_document(&mut random);
+        let (data, note) = (document(seed, length), document(seed + 1, length / 3));
+        let values = [
+            id.into(),
+            seed.into(),
+            length.into(),
+            data.as_bytes().into(),
+            note.into(),
+        ];
+        let update = "UPDATE documents SET seed = ?2, length = ?3, data = ?4, note = ?5
+            WHERE id = ?1";
+        let result = match random.below(8) {
+            0 => {
+                let count = check_documents(&mut db, "");
+                assert_eq!(count as i64, DOCUMENTS);
+                Ok(())
+            }
+            1 | 2 => {
+                assert_eq!(check_documents(&mut db, &format!("WHERE id = {id}")), 1);
+                Ok(())
+            }
+            // The large values stay where they are.
+            3 => db
+                .execute("UPDATE documents SET changes = changes + 1 WHERE id % 8 = 3")
+                .map(|_| ()),
+            4 => db.execute("BEGIN").and_then(|_| {
+                db.execute_with("DELETE FROM documents WHERE id = ?", &values[..1])?;
+                let insert = "INSERT INTO documents VALUES (?, ?, ?, ?, ?, 0)";
+                db.execute_with(insert, &values)?;
+                db.execute("COMMIT").map(|_| ())
+            }),
+            5 => db.execute("BEGIN").and_then(|_| {
+                db.execute_with(update, &values)?;
+                db.execute("ROLLBACK").map(|_| ())
+            }),
+            _ => db.execute_with(update, &values).map(|_| ()),
+        };
+        match result {
+            Ok(()) => {}
+            Err(Error::Conflict(_)) => assert!(db.in_transaction()),
+            Err(e) => panic!("{e}"),
+        }
+        if db.in_transaction() {
+            db.execute("ROLLBACK").unwrap();
+        }
+        if random.below(50) == 0 {
+            db.close().unwrap();
+            db = open(path);
+        }
+    }
+    db.close().unwrap();
+}
+
+#[test]
+fn killed_programs_leave_large_values_whole() {
+    let folder = TempFolder::new("large");
+    let path = folder.0.join("documents.tradewind");
+    let mut db = open(&path);
+    db.execute(
+        "CREATE TABLE documents (id INTEGER PRIMARY KEY, seed INTEGER, length INTEGER, \
+         data BLOB, note TEXT, changes INTEGER)",
+    )
+    .unwrap();
+    for id in 0..DOCUMENTS {
+        db.execute_with(
+            "INSERT INTO documents VALUES (?, 0, 0, X'', '', 0)",
+            &[id.into()],
+        )
+        .unwrap();
+    }
+    db.close().unwrap();
+
+    let mut random = Random::new(-3);
+    let mut programs = Programs::new();
+    const ROUNDS: u32 = 2;
+    for round in 1..=ROUNDS {
+        let end = Instant::now() + duration() / ROUNDS;
+        let left = || end.saturating_duration_since(Instant::now());
+        for _ in 0..3 {
+            programs.start("large", &path, left());
+        }
+        while !left().is_zero() {
+            let pause = Duration::from_millis(random.below(300) as u64);
+            std::thread::sleep(pause.min(left()));
+            programs.check();
+            if !left().is_zero() {
+                programs.kill(random.below(3) as usize);
+                programs.start("large", &path, left());
+            }
+        }
+        if round % 2 == 1 {
+            while !programs.running.is_empty() {
+                programs.kill(0);
+            }
+        } else {
+            programs.finish(end);
+        }
+        let mut db = open(&path);
+        assert_eq!(check_documents(&mut db, "") as i64, DOCUMENTS);
+        db.close().unwrap();
+        assert_eq!(leftovers(&path), [] as [PathBuf; 0]);
+        // The pages of values that are gone are used again.
+        let size = std::fs::metadata(&path).unwrap().len();
+        let most = 2 * DOCUMENTS * MOST_BYTES;
+        assert!(size < most as u64, "the file has {size} bytes");
+    }
+}
+
+const CARGO: &str = "CREATE TABLE cargo (id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, \
+                     session INTEGER, number INTEGER)";
+
+/// Reads `cargo` in one snapshot, whatever columns it has by then. The numbers of
+/// each session have to be there from 0 on, each once. Returns how many there are.
+fn check_cargo(db: &mut Database) -> Result<HashMap<i64, i64>, Error> {
+    let QueryResult::Rows { columns, rows } = db.execute("SELECT * FROM cargo ORDER BY id")? else {
+        panic!();
+    };
+    let mut counts = HashMap::new();
+    for row in &rows {
+        let mut numbers = HashMap::new();
+        for (column, value) in columns.iter().zip(row) {
+            match (column.as_str(), value) {
+                ("five", Value::Integer(5)) => {}
+                ("text", Value::Text(text)) => assert_eq!(text, &"text".repeat(100)),
+                (name, Value::Integer(number)) => _ = numbers.insert(name, *number),
+                _ => panic!("{column}: {value:?}"),
+            }
+        }
+        // A session gets larger and larger numbers for its rows.
+        let count: &mut i64 = counts.entry(numbers["session"]).or_default();
+        assert_eq!(numbers["number"], *count, "{numbers:?}");
+        *count += 1;
+    }
+    Ok(counts)
+}
+
+/// Adds rows to a table whose definition changes all the time, and writes each
+/// down in the session's report.
+fn load_cargo(path: &Path, session: i64, end: Instant) {
+    let mut random = Random::new(session);
+    let mut report_file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(report(path, session))
+        .unwrap();
+    let mut db = open(path);
+    let mut number = 0;
+    while Instant::now() < end {
+        let insert = |number| {
+            format!("INSERT INTO cargo (session, number) VALUES ({session}, {number}) RETURNING id")
+        };
+        if random.below(2) == 0 {
+            numbers(&mut db, &insert(number)).unwrap();
+            number += 1;
+            confirm(&mut report_file, number - 1);
+        } else {
+            let count = 1 + random.below(4);
+            let statements = (number..number + count).map(insert);
+            let result = db.execute("BEGIN").and_then(|_| {
+                for sql in statements {
+                    db.execute(&sql)?;
+                }
+                db.execute("COMMIT")
+            });
+            match result {
+                Ok(_) => {
+                    (number..number + count).for_each(|n| confirm(&mut report_file, n));
+                    number += count;
+                }
+                // Somebody has altered the table meanwhile.
+                Err(Error::Conflict(_)) => _ = db.execute("ROLLBACK").unwrap(),
+                Err(e) => panic!("{e}"),
+            }
+        }
+        if random.below(20) == 0 {
+            check_cargo(&mut db).unwrap();
+        }
+    }
+    db.close().unwrap();
+}
+
+/// Alters the table, and creates and drops others.
+fn alter_cargo(path: &Path, session: i64, end: Instant) {
+    let mut random = Random::new(session);
+    let mut db = open(path);
+    let add_text = format!(
+        "ALTER TABLE cargo ADD text TEXT DEFAULT '{}'",
+        "text".repeat(100)
+    );
+    let fill = format!(
+        "INSERT INTO crates SELECT id, '{}' FROM cargo",
+        "x".repeat(5000)
+    );
+    while Instant::now() < end {
+        let statements: &[&str] = match random.below(8) {
+            0 => &["ALTER TABLE cargo ADD five INTEGER DEFAULT 5 NOT NULL"],
+            1 => &["ALTER TABLE cargo DROP five"],
+            2 => &[&add_text],
+            3 => &["ALTER TABLE cargo DROP text"],
+            // Nobody else sees it without its name.
+            4 => &[
+                "BEGIN",
+                "ALTER TABLE cargo RENAME TO freight",
+                "ALTER TABLE freight RENAME number TO n",
+                "ALTER TABLE freight RENAME n TO number",
+                "ALTER TABLE freight RENAME TO cargo",
+                "COMMIT",
+            ],
+            5 => &["CREATE TABLE IF NOT EXISTS crates (id INTEGER UNIQUE, text TEXT)"],
+            6 => &["BEGIN", "DELETE FROM crates", &fill, "COMMIT"],
+            _ => &["DROP TABLE IF EXISTS crates"],
+        };
+        let result = statements
+            .iter()
+            .try_for_each(|sql| db.execute(sql).map(|_| ()));
+        match result {
+            // A column or table is there already, or isn't there.
+            Ok(()) | Err(Error::Semantic(_)) => {}
+            // Dropped columns count too, and there have been 1,600.
+            Err(Error::Limit(_)) => assert!(statements[0].contains(" ADD ")),
+            Err(Error::Conflict(_)) => assert!(statements.len() > 1),
+            Err(e) => panic!("{statements:?}: {e}"),
+        }
+        if db.in_transaction() {
+            db.execute("ROLLBACK").unwrap();
+        }
+        // Lets the others finish a transaction now and then.
+        std::thread::sleep(Duration::from_millis(random.below(20) as u64));
+    }
+    db.close().unwrap();
+}
+
+#[test]
+fn killed_programs_leave_altered_tables_right() {
+    let folder = TempFolder::new("definitions");
+    let path = folder.0.join("cargo.tradewind");
+    let mut db = open(&path);
+    db.execute(CARGO).unwrap();
+    db.close().unwrap();
+
+    let mut random = Random::new(-4);
+    let mut programs = Programs::new();
+    const ROUNDS: u32 = 2;
+    for round in 1..=ROUNDS {
+        let end = Instant::now() + duration() / ROUNDS;
+        let left = || end.saturating_duration_since(Instant::now());
+        for _ in 0..3 {
+            programs.start("define", &path, left());
+        }
+        while !left().is_zero() {
+            let pause = Duration::from_millis(random.below(400) as u64);
+            std::thread::sleep(pause.min(left()));
+            programs.check();
+            if !left().is_zero() {
+                programs.kill(random.below(3) as usize);
+                programs.start("define", &path, left());
+            }
+        }
+        if round % 2 == 1 {
+            while !programs.running.is_empty() {
+                programs.kill(0);
+            }
+        } else {
+            programs.finish(end);
+        }
+        let mut db = open(&path);
+        let counts = check_cargo(&mut db).unwrap();
+        let mut total = 0;
+        for session in 0..programs.started * SESSIONS {
+            let count = counts.get(&session).copied().unwrap_or(0);
+            let confirmed = confirmed(&path, session);
+            // The last transaction may not have been written down any more.
+            assert!(
+                (confirmed..=confirmed + 4).contains(&count),
+                "session {session}"
+            );
+            total += count;
+        }
+        assert!(total > 20, "{total}");
+        // Every row is found by its key too.
+        let found = numbers(
+            &mut db,
+            "SELECT COUNT(*) FROM cargo a JOIN cargo b ON a.id = b.id",
+        );
+        assert_eq!(found.unwrap(), [[total]]);
+        db.close().unwrap();
+        assert_eq!(leftovers(&path), [] as [PathBuf; 0]);
+    }
+}
+
+const HOTELS: i64 = 8;
+
+/// Each stay is counted in `counts` by the transaction that changes it.
+const GUESTS: &str = "
+    CREATE TABLE hotels (id INTEGER PRIMARY KEY);
+    CREATE TABLE stays (
+        id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+        hotel INTEGER NOT NULL REFERENCES hotels ON DELETE CASCADE ON UPDATE CASCADE,
+        nights INTEGER CHECK (nights > 0)
+    );
+    CREATE INDEX by_hotel ON stays (hotel);
+    CREATE TABLE counts (
+        hotel INTEGER PRIMARY KEY REFERENCES hotels ON DELETE CASCADE ON UPDATE CASCADE,
+        nights INTEGER NOT NULL
+    );
+    CREATE VIEW sums AS SELECT hotel, SUM(nights) AS nights FROM stays GROUP BY hotel;
+";
+
+/// What is wrong in one snapshot: stays without a hotel, and hotels whose nights aren't
+/// counted right. Somebody may just have dropped the view.
+const WRONG: &str = "
+    SELECT id FROM stays WHERE hotel NOT IN (SELECT id FROM hotels)
+    UNION ALL
+    SELECT c.hotel FROM counts c LEFT JOIN sums s USING (hotel)
+    WHERE c.nights <> COALESCE(s.nights, 0)
+    UNION ALL
+    SELECT hotel FROM sums WHERE hotel NOT IN (SELECT hotel FROM counts)
+";
+
+/// Adds, changes and removes stays, together with their counts.
+fn move_guests(path: &Path, session: i64, end: Instant) {
+    let mut random = Random::new(session);
+    let mut db = open(path);
+    while Instant::now() < end {
+        let (hotel, nights) = (random.below(HOTELS), 1 + random.below(9));
+        let count = |hotel, nights| {
+            format!(
+                "INSERT INTO counts VALUES ({hotel}, {nights}) ON CONFLICT (hotel) \
+                 DO UPDATE SET nights = counts.nights + excluded.nights"
+            )
+        };
+        let result = match random.below(6) {
+            0 => db.execute(&format!("DELETE FROM hotels WHERE id = {hotel}")),
+            1 => db.execute(&format!(
+                "INSERT INTO hotels VALUES ({hotel}) ON CONFLICT DO NOTHING"
+            )),
+            2 => db.execute(&format!(
+                "UPDATE hotels SET id = {hotel} WHERE id = {}",
+                random.below(HOTELS)
+            )),
+            3 => db.transaction(|db| {
+                let sql = format!(
+                    "DELETE FROM stays WHERE id IN (SELECT id FROM stays WHERE hotel = {hotel} \
+                     ORDER BY id LIMIT 3) RETURNING nights"
+                );
+                let gone: i64 = numbers(db, &sql)?.iter().map(|row| row[0]).sum();
+                db.execute(&format!(
+                    "UPDATE counts SET nights = nights - {gone} WHERE hotel = {hotel}"
+                ))
+            }),
+            _ => db.transaction(|db| {
+                db.execute(&format!(
+                    "INSERT INTO stays (hotel, nights) VALUES ({hotel}, {nights}), ({hotel}, 1)"
+                ))?;
+                db.execute(&count(hotel, nights + 1))
+            }),
+        };
+        match result {
+            // There is no such hotel, or one with that number already.
+            Ok(_) | Err(Error::Constraint(_)) => {}
+            Err(e) => panic!("{e}"),
+        }
+        if random.below(10) == 0 {
+            check_guests(&mut db);
+        }
+    }
+    db.close().unwrap();
+}
+
+fn check_guests(db: &mut Database) {
+    match numbers(db, WRONG) {
+        Ok(wrong) => assert!(wrong.is_empty(), "{wrong:?}"),
+        Err(Error::Semantic(e)) => assert_eq!(e, "there is no table 'sums'"),
+        Err(e) => panic!("{e}"),
+    }
+}
+
+/// Takes rules and the view away, and puts them back. Writes each change down.
+fn change_rules(path: &Path, session: i64, end: Instant) {
+    let mut random = Random::new(session);
+    let mut report_file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(report(path, session))
+        .unwrap();
+    let mut db = open(path);
+    let mut count = 0;
+    while Instant::now() < end {
+        let statements: &[&str] = match random.below(5) {
+            0 => &[
+                "ALTER TABLE stays DROP CONSTRAINT stays_hotel_fkey",
+                "ALTER TABLE stays ADD FOREIGN KEY (hotel) REFERENCES hotels \
+                 ON DELETE CASCADE ON UPDATE CASCADE",
+            ],
+            1 => &[
+                "ALTER TABLE stays DROP CONSTRAINT stays_nights_check",
+                "ALTER TABLE stays ADD CHECK (nights > 0)",
+            ],
+            2 => &["DROP VIEW sums"],
+            3 => &[
+                "CREATE VIEW sums AS SELECT hotel, SUM(nights) AS nights FROM stays GROUP BY hotel",
+            ],
+            _ => &[
+                "ALTER TABLE stays RENAME nights TO days",
+                "ALTER TABLE stays RENAME TO visits",
+                "ALTER TABLE visits RENAME days TO nights",
+                "ALTER TABLE visits RENAME TO stays",
+            ],
+        };
+        if random.below(5) == 0 {
+            let table = ["hotels", "stays"][random.below(2) as usize];
+            db.execute(&format!("REINDEX TABLE {table}")).unwrap();
+        }
+        // Others change the tables all the time, so this may not get through.
+        db.execute("BEGIN").unwrap();
+        let result = statements
+            .iter()
+            .chain(&["COMMIT"])
+            .try_for_each(|sql| db.execute(sql).map(|_| ()));
+        match result {
+            Ok(()) => {
+                confirm(&mut report_file, count);
+                count += 1;
+            }
+            Err(Error::Conflict(_)) => {}
+            // The view is there already, or isn't there.
+            Err(Error::Semantic(_)) if statements[0].contains(" VIEW ") => {}
+            Err(e) => panic!("{statements:?}: {e}"),
+        }
+        if db.in_transaction() {
+            db.execute("ROLLBACK").unwrap();
+        }
+        check_guests(&mut db);
+        std::thread::sleep(Duration::from_millis(random.below(20) as u64));
+    }
+    db.close().unwrap();
+}
+
+#[test]
+fn killed_programs_break_no_rules() {
+    let folder = TempFolder::new("rules");
+    let path = folder.0.join("guests.tradewind");
+    let mut db = open(&path);
+    db.execute_script(GUESTS).unwrap();
+    db.close().unwrap();
+
+    let mut random = Random::new(-5);
+    let mut programs = Programs::new();
+    const ROUNDS: u32 = 2;
+    for round in 1..=ROUNDS {
+        let end = Instant::now() + duration() / ROUNDS;
+        let left = || end.saturating_duration_since(Instant::now());
+        for _ in 0..3 {
+            programs.start("rules", &path, left());
+        }
+        while !left().is_zero() {
+            let pause = Duration::from_millis(random.below(400) as u64);
+            std::thread::sleep(pause.min(left()));
+            programs.check();
+            if !left().is_zero() {
+                programs.kill(random.below(3) as usize);
+                programs.start("rules", &path, left());
+            }
+        }
+        if round % 2 == 1 {
+            while !programs.running.is_empty() {
+                programs.kill(0);
+            }
+        } else {
+            programs.finish(end);
+        }
+        let mut db = open(&path);
+        db.execute("CREATE VIEW IF NOT EXISTS sums AS SELECT hotel, SUM(nights) AS nights FROM stays GROUP BY hotel")
+            .unwrap();
+        check_guests(&mut db);
+        // The index finds the same rows as reading the whole table.
+        let stays = numbers(&mut db, "SELECT hotel, id FROM stays ORDER BY hotel, id").unwrap();
+        for hotel in 0..HOTELS {
+            let sql = format!("SELECT hotel, id FROM stays WHERE hotel = {hotel} ORDER BY id");
+            let found = numbers(&mut db, &sql).unwrap();
+            let expected = stays.iter().filter(|row| row[0] == hotel);
+            assert!(found.iter().eq(expected), "{hotel}: {found:?} of {stays:?}");
+        }
+        // All rules are still there, and work.
+        let statements = [
+            ("DELETE FROM hotels", true),
+            ("INSERT INTO hotels VALUES (1), (2)", true),
+            ("INSERT INTO hotels VALUES (2)", false),
+            ("INSERT INTO counts VALUES (1, 3)", true),
+            ("INSERT INTO counts VALUES (3, 3)", false),
+            ("INSERT INTO stays (hotel, nights) VALUES (1, 3)", true),
+            ("INSERT INTO stays (hotel, nights) VALUES (3, 3)", false),
+            ("INSERT INTO stays (hotel, nights) VALUES (1, 0)", false),
+            ("UPDATE hotels SET id = 5 WHERE id = 1", true),
+        ];
+        for (sql, is_right) in statements {
+            match db.execute(sql) {
+                Ok(_) => assert!(is_right, "{sql}"),
+                Err(Error::Constraint(_)) => assert!(!is_right, "{sql}"),
+                Err(e) => panic!("{sql}: {e}"),
+            }
+        }
+        let left = numbers(
+            &mut db,
+            "SELECT (SELECT SUM(hotel * nights) FROM stays), (SELECT SUM(hotel * nights) FROM counts)",
+        );
+        assert_eq!(left.unwrap(), [[15, 15]]);
+        check_guests(&mut db);
+        // None of the numbers before was given twice, so this is how many there were.
+        let last = numbers(&mut db, "SELECT MAX(id) FROM stays").unwrap()[0][0];
+        assert!(last > 20, "{last}");
+        let changes: i64 = (0..programs.started * SESSIONS)
+            .map(|session| confirmed(&path, session))
+            .sum();
+        assert!(changes > 0);
+        db.close().unwrap();
         assert_eq!(leftovers(&path), [] as [PathBuf; 0]);
     }
 }

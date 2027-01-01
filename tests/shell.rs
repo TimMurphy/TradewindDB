@@ -86,6 +86,28 @@ it's; -- fine
 }
 
 #[test]
+fn a_name_can_have_a_semicolon() {
+    let file = TempFile::new("quoted");
+    let script = "CREATE TABLE \"a;'--\" (b INTEGER); INSERT INTO \"a;'--\" VALUES (1);\n.schema\n";
+    let (output, errors, ok) = shell(&file.0, script);
+    assert!(ok, "{errors}");
+    assert!(output.contains("Inserted 1 row."), "{output}");
+    let schema = "CREATE TABLE \"a;'--\" (\n  b INTEGER\n);";
+    assert!(output.contains(schema), "{output}");
+
+    // It can also have spaces, and what a terminal would act on.
+    let script = "CREATE TABLE \"a \"\"\u{1b}[31m\" (b INTEGER UNIQUE);\n.tables\n\
+                  .schema \"a \"\"\u{1b}[31m\"\n.schema a \"\u{1b}[31m\n";
+    let (output, errors, ok) = shell(&file.0, script);
+    assert!(ok, "{errors}");
+    assert!(output.contains("a \"\\u{1b}[31m\na;'--\n"), "{output}");
+    assert_eq!(output.matches("  b INTEGER UNIQUE").count(), 2, "{output}");
+    let script = "INSERT INTO \"a \"\"\u{1b}[31m\" VALUES (1), (1);\n";
+    let (_, errors, _) = shell(&file.0, script);
+    assert!(errors.contains("\\u{1b}[31m'"), "{errors}");
+}
+
+#[test]
 fn indexes_are_reported() {
     let file = TempFile::new("indexes");
     let script = "CREATE TABLE t (a INTEGER);\nCREATE INDEX i ON t (a);\nDROP INDEX i;\n";
@@ -198,6 +220,62 @@ fn limited_shell(path: &Path, limit: u64, script: &str) -> (String, String) {
         String::from_utf8(output.stdout).unwrap(),
         String::from_utf8(output.stderr).unwrap(),
     )
+}
+
+#[test]
+fn databases_are_copied_and_compacted() {
+    let (file, copy) = (TempFile::new("backup"), TempFile::new("its copy"));
+    let path = copy.0.display();
+    let script = format!("{CREATE}{}.backup \"{path}\"\n.compact\n", insert(100));
+    let (output, errors, success) = shell(&file.0, &script);
+    assert!(
+        output.ends_with("Database copied.\nDatabase compacted.\n"),
+        "{output}"
+    );
+    assert!(success, "{errors}");
+    let (output, ..) = shell(&copy.0, "SELECT * FROM t;");
+    assert!(output.ends_with("(100 rows)\n"), "{output}");
+    let (_, errors, success) = shell(&file.0, &format!(".backup {path}\n"));
+    assert!(errors.starts_with("I/O error") && !success, "{errors}");
+}
+
+#[test]
+fn a_dump_is_a_script() {
+    let (file, copy) = (TempFile::new("dump"), TempFile::new("from a dump"));
+    let (output, errors, success) = shell(
+        &file.0,
+        "CREATE TABLE t (id INTEGER GENERATED ALWAYS AS IDENTITY, text TEXT);
+         INSERT INTO t (text) VALUES ('a;
+.quit
+''b\u{1b}');",
+    );
+    assert!(success, "{output}{errors}");
+    let (sql, errors, success) = shell(&file.0, ".dump\n");
+    assert!(success, "{errors}");
+    assert!(sql.contains("\n.quit\n''b\u{1b}');"), "{sql}");
+    let (_, errors, success) = shell(&copy.0, &sql);
+    assert!(success, "{errors}");
+    assert_eq!(shell(&copy.0, ".dump\n").0, sql);
+    let (_, errors, success) = shell(&file.0, "BEGIN;\n.dump\n");
+    assert!(errors.contains("transaction") && !success, "{errors}");
+}
+
+#[test]
+fn damage_is_shown() {
+    let file = TempFile::new("check");
+    let script = format!("{CREATE}{}.check\n", insert(100));
+    let (output, errors, success) = shell(&file.0, &script);
+    assert!(output.ends_with("No damage found.\n"), "{output}");
+    assert!(success, "{errors}");
+
+    let mut content = std::fs::read(&file.0).unwrap();
+    let at = content.len() - 1000;
+    content[at] ^= 1;
+    std::fs::write(&file.0, &content).unwrap();
+    let (output, errors, success) = shell(&file.0, ".check\n");
+    assert!(output.contains(" is damaged\n"), "{output}");
+    assert_eq!(errors, "the database is damaged\n");
+    assert!(!success);
 }
 
 #[cfg(unix)]
@@ -385,15 +463,21 @@ CREATE INDEX by_name ON ports (a, name);
     for (script, message) in [
         (".table\n", "'.table' is not a command; .help lists them"),
         (".mode\n", "'.mode' is not a command; .help lists them"),
-        (".schema c\n", "there is no table 'c'"),
+        (".schema c\n", "there is no table or view 'c'"),
         ("BEGIN;\n.quit\n", "the transaction was rolled back"),
     ] {
         let (output, errors, success) = shell(&file.0, &format!("{script}.tables\n"));
         assert!(errors.contains(message), "{errors}");
         assert!(!output.contains("ports") && !success, "{output}");
     }
+    let script = "CREATE VIEW few AS SELECT 1 AS \"One\" FROM b LIMIT 2;\n.tables\n.schema FEW\nDROP VIEW few;\n";
+    let (output, errors, success) = shell(&file.0, script);
+    assert!(success, "{errors}");
+    let sql = "CREATE VIEW few AS SELECT 1 AS \"One\" FROM b LIMIT 2;";
+    let expected = format!("View created.\nb\nfew\nports\n{sql}\nView dropped.\n");
+    assert_eq!(output, expected);
     let (output, errors, success) = shell(&file.0, ".help\n.quit\nnonsense;\n");
-    assert!(output.contains(".schema [table]") && success, "{errors}");
+    assert!(output.contains(".schema [name]") && success, "{errors}");
 }
 
 #[test]

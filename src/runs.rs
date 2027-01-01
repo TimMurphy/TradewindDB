@@ -13,13 +13,14 @@ use crate::storage::row;
 use crate::storage::temporary::Block;
 use crate::value::Value;
 
+/// How many bytes of a value are elsewhere in memory, about.
+pub fn content_size(value: &Value) -> usize {
+    row::content(value).map_or(0, |(_, content)| content.len())
+}
+
 /// How much memory a row takes up, about.
 pub fn size(row: &[Value]) -> usize {
-    let texts = row.iter().map(|value| match value {
-        Value::Text(text) => text.len(),
-        _ => 0,
-    });
-    size_of::<Row>() + size_of_val(row) + texts.sum::<usize>()
+    size_of::<Row>() + size_of_val(row) + row.iter().map(content_size).sum::<usize>()
 }
 
 /// Rows in a file, in the order in which they were added.

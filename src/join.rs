@@ -22,11 +22,12 @@ use crate::error::Result;
 use crate::expr::{self, ExprType};
 use crate::lookup;
 use crate::nested;
+use crate::number;
 use crate::order::{all, can_fail};
 use crate::query::{Plan, Read, Row, Source, Step};
 use crate::runs::{self, Run};
 use crate::sql::ast::{CompareOp, Expr};
-use crate::value::{DataType, Value};
+use crate::value::{DataType, Exact, Value};
 
 /// Where the rows of a part of `FROM` come from.
 pub enum Input {
@@ -174,7 +175,7 @@ impl Rules {
             if *key == Value::Null {
                 return Ok(None);
             }
-            key.hash(&mut hasher);
+            number::normalize(&key).hash(&mut hasher);
         }
         Ok(Some(hasher.finish()))
     }
@@ -189,7 +190,7 @@ impl Rules {
 /// Replaces the columns of the left side by their values.
 fn replace(expr: Expr<Side>, row: &[Value]) -> Result<Expr<usize>> {
     if let Expr::Column(Side::Left(column)) = expr {
-        return Ok(Expr::Literal(row[column].clone()));
+        return Ok(Expr::Literal(Exact(row[column].clone())));
     }
     expr.map_children(
         &mut |column| match column {
@@ -495,7 +496,7 @@ impl Lookup {
             }
             let size = match self.size {
                 Some(size) => size,
-                None => *self.size.insert(changes::estimate_rows(source, table.id)?),
+                None => *self.size.insert(changes::estimate_rows(source, table)?),
             };
             if self.is_slow(size, rules) {
                 return Ok(None);

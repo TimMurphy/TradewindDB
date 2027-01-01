@@ -13,7 +13,7 @@ use std::sync::Arc;
 use crate::catalog::{Catalog, Index};
 use crate::changes;
 use crate::combine;
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::expr::{self, ExprType};
 use crate::join::{Input, Join, Right, Spread};
 use crate::nested::{self, has_subquery};
@@ -21,6 +21,7 @@ use crate::query::{self, Filter, Read, Source, Step};
 use crate::scope::{Scope, columns_of};
 use crate::sql::ast::{CompareOp, Expr, From, Function, Item, JoinCondition, Joined, Select};
 use crate::value::DataType;
+use crate::views;
 
 /// A table of a query, and how it is joined with the ones before it.
 pub struct Part {
@@ -201,14 +202,13 @@ fn rename(
     names: &[String],
     table: &str,
 ) -> Result<Vec<(String, ExprType)>> {
-    if names.len() > columns.len() {
-        return Err(Error::Semantic(format!(
-            "there are {} names for the columns of '{table}', which has only {}",
-            names.len(),
-            columns.len()
-        )));
+    // Dropped ones have none.
+    let has_name = |column: &&mut (String, ExprType)| !column.0.is_empty();
+    let count = columns.iter_mut().filter(has_name).count();
+    if names.len() > count {
+        return Err(views::too_many_names(names.len(), table, count));
     }
-    for (column, name) in columns.iter_mut().zip(names) {
+    for (column, name) in columns.iter_mut().filter(has_name).zip(names) {
         column.0.clone_from(name);
     }
     Ok(columns)
@@ -220,6 +220,7 @@ pub fn scope(catalog: &Catalog, tables: &[Joined]) -> Result<Scope> {
     for joined in tables {
         let columns = match &joined.table {
             From::Table(table) => columns_of(catalog.table(table)?),
+            From::Listed(listed) => listed.columns_of(catalog.listed(listed)?),
             From::Query(query) => names_of(catalog, query)?,
             From::Combined(_, queries) => names_of(catalog, &queries[0])?,
         };
@@ -333,10 +334,17 @@ fn add_query(
 
 /// Adds anything else in `FROM`.
 fn add_part(source: &mut Source, bound: &mut Bound, joined: Joined) -> Result<()> {
+    let mut watched = None;
     let (input, columns) = match joined.table {
         From::Table(table) => {
             let table = source.catalog.table(&table)?;
             (Input::Table(table.clone()), columns_of(table))
+        }
+        From::Listed(listed) => {
+            let table = source.catalog.listed(&listed)?;
+            let columns = listed.columns_of(table);
+            watched = Some(listed);
+            (Input::Table(table.clone()), columns)
         }
         From::Query(query) => {
             let rows = nested::estimate_rows(source, &query)?;
@@ -354,6 +362,9 @@ fn add_part(source: &mut Source, bound: &mut Bound, joined: Joined) -> Result<()
         .extend(columns.iter().map(|(_, data_type)| *data_type));
     let places = start..bound.types.len();
     bound.scope.add(columns, &joined.name)?;
+    if let Some(listed) = watched {
+        bound.scope.watch(listed);
+    }
     bound.columns.extend(places.clone().map(Expr::Column));
     bound.parts.push(Part {
         input,
@@ -381,9 +392,12 @@ fn bind_condition(
         JoinCondition::Using(names) => {
             let mut terms = Vec::with_capacity(names.len());
             for (left, right) in scope.join_using(&names)? {
-                expr::check_comparable(scope.data_type(left), scope.data_type(right))?;
+                let types = [left, right].map(|place| scope.data_type(place));
+                expr::check_comparable(types[0], types[1])?;
                 let [left, right] = [left, right].map(|place| Box::new(Expr::Column(place)));
-                terms.push(Expr::Compare(CompareOp::Eq, left, right));
+                let mut term = Expr::Compare(CompareOp::Eq, left, right);
+                expr::convert_operands(&mut term, &types);
+                terms.push(term);
             }
             Some(Expr::And(terms))
         }
@@ -600,11 +614,19 @@ fn tables_of(expr: &Expr<usize>, parts: &[Part]) -> Tables {
     tables
 }
 
-/// Whether there can be an error when an expression is evaluated.
+/// Whether there can be an error when an expression is evaluated. As long as the
+/// names aren't resolved, this misses integers that turn out to be too large for
+/// a `REAL` in `CASE` or `COALESCE`. No error comes up for rows that aren't needed
+/// then.
 pub fn can_fail<C>(expr: &Expr<C>) -> bool {
     let mut can_fail = match expr {
-        Expr::Calculate(..) | Expr::Negate(_) | Expr::Subquery(_) => true,
-        Expr::Call(function, _) => matches!(function, Function::Abs | Function::Substr),
+        Expr::Calculate(..) | Expr::Negate(_) | Expr::Cast(_) | Expr::Subquery(_) => true,
+        Expr::Call(function, _) => {
+            matches!(
+                function,
+                Function::Abs | Function::Round | Function::Substr | Function::ToTimestamp
+            )
+        }
         Expr::Like { escape, .. } => escape.is_some(),
         _ => false,
     };
@@ -640,7 +662,7 @@ fn find_order(
     let mut tables = Vec::with_capacity(parts.len());
     for (place, part) in parts.iter().enumerate() {
         let all = match &part.input {
-            Input::Table(table) => changes::estimate_rows(source, table.id)? as f64,
+            Input::Table(table) => changes::estimate_rows(source, table)? as f64,
             Input::Query { rows, .. } => *rows,
         };
         let all = all.max(1.0);
@@ -870,9 +892,13 @@ mod tests {
             let mut random = Random::new(seed);
             let disk = SimDisk::new();
             let mut db = Database::open_on(Box::new(disk.clone())).unwrap();
+            let mut types = Vec::new();
             for table in 0..3 {
                 let key = ["", " PRIMARY KEY"][random.below(2) as usize];
-                let sql = format!("CREATE TABLE t{table} (id INTEGER{key}, a INTEGER, b INTEGER)");
+                let [a, b] = [(); 2]
+                    .map(|()| ["INTEGER", "REAL", "DECIMAL(5, 1)"][random.below(3) as usize]);
+                let sql = format!("CREATE TABLE t{table} (id INTEGER{key}, a {a}, b {b})");
+                types.push([a, b]);
                 db.execute(&sql).unwrap();
                 for (number, columns) in ["a", "a, b", "b"].iter().enumerate() {
                     if random.below(3) == 0 {
@@ -886,7 +912,7 @@ mod tests {
                 if is_own {
                     db.execute("BEGIN").unwrap();
                 }
-                for table in 0..3 {
+                for (table, types) in types.iter().enumerate() {
                     let most = [6, 30][random.below(2) as usize];
                     for id in 0..=random.below(most) {
                         let id = id + if is_own { 100 } else { 0 };
@@ -895,6 +921,15 @@ mod tests {
                             value => value.to_string(),
                         };
                         let (a, b) = (value(), value());
+                        // Half of a column of type REAL is between whole numbers.
+                        let [a, b] =
+                            [(a, types[0]), (b, types[1])].map(
+                                |(value, data_type)| match data_type {
+                                    "REAL" => format!("{value} + {id} % 2 / 2e0"),
+                                    "DECIMAL(5, 1)" => format!("{value} + {id} % 2 / 2.0"),
+                                    _ => value,
+                                },
+                            );
                         db.execute(&format!("INSERT INTO t{table} VALUES ({id}, {a}, {b})"))
                             .unwrap();
                     }

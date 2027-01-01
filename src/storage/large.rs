@@ -22,7 +22,7 @@ pub use super::node::Piece;
 use super::node::{MAX_PIECE, MAX_VALUE};
 use super::pager::{PageNo, Pager};
 use super::row::{
-    self, COMPRESSED_HEADER, Field, MAX_LENGTH, NUMBER_AT, Reference, Size, TEXT_HEADER,
+    self, COMPRESSED_HEADER, Field, Kind, MAX_LENGTH, NUMBER_AT, Reference, Size, WHOLE_HEADER,
 };
 use crate::error::{Error, Result};
 use crate::value::Value;
@@ -35,7 +35,7 @@ pub const MAX_ROW: usize = 8160;
 pub const PENDING: u64 = 1 << 63;
 
 /// Has the number for the next value.
-const NEXT: Piece = Piece {
+pub const NEXT: Piece = Piece {
     number: 0,
     place: 0,
 };
@@ -54,11 +54,11 @@ pub enum NewField<'v> {
 enum Part<'v> {
     /// One that can't be large, or is moved out already, as it is encoded.
     Small(Cow<'v, [u8]>),
-    Text(&'v [u8]),
-    /// With the length of the text.
-    Compressed(Cow<'v, [u8]>, u32),
+    Whole(Kind, &'v [u8]),
+    /// With the length of the value.
+    Compressed(Kind, Cow<'v, [u8]>, u32),
     /// To be moved out, as it will be stored.
-    Moved(Cow<'v, [u8]>, Size),
+    Moved(Kind, Cow<'v, [u8]>, Size),
 }
 
 impl Part<'_> {
@@ -66,16 +66,16 @@ impl Part<'_> {
     fn size(&self) -> usize {
         match self {
             Part::Small(bytes) => bytes.len(),
-            Part::Text(text) => TEXT_HEADER + text.len(),
-            Part::Compressed(text, _) => COMPRESSED_HEADER + text.len(),
-            Part::Moved(_, size) => size.reference(),
+            Part::Whole(_, content) => WHOLE_HEADER + content.len(),
+            Part::Compressed(_, content, _) => COMPRESSED_HEADER + content.len(),
+            Part::Moved(_, _, size) => size.reference(),
         }
     }
 
     /// How much smaller the row gets if this is moved out.
     fn gain(&self) -> usize {
         let (length, compressed) = match self {
-            Part::Text(_) => (0, None),
+            Part::Whole(..) => (0, None),
             Part::Compressed(..) => (0, Some(0)),
             Part::Small(_) | Part::Moved(..) => return 0,
         };
@@ -84,23 +84,25 @@ impl Part<'_> {
     }
 
     fn compress(&mut self) {
-        if let Part::Text(text) = self
-            && let Some(compressed) = lz::compress(text)
+        if let Part::Whole(kind, content) = self
+            && let Some(compressed) = lz::compress(content)
         {
-            *self = Part::Compressed(compressed.into(), text.len() as u32);
+            *self = Part::Compressed(*kind, compressed.into(), content.len() as u32);
         }
     }
 
     fn move_out(&mut self) {
-        let (bytes, length, compressed) = match self {
-            Part::Text(text) => (Cow::Borrowed(*text), text.len() as u32, None),
-            Part::Compressed(text, length) => {
-                let compressed = Some(text.len() as u32);
-                (std::mem::take(text), *length, compressed)
+        let (kind, bytes, length, compressed) = match self {
+            Part::Whole(kind, content) => {
+                (*kind, Cow::Borrowed(*content), content.len() as u32, None)
+            }
+            Part::Compressed(kind, content, length) => {
+                let compressed = Some(content.len() as u32);
+                (*kind, std::mem::take(content), *length, compressed)
             }
             Part::Small(_) | Part::Moved(..) => return,
         };
-        *self = Part::Moved(bytes, Size { length, compressed });
+        *self = Part::Moved(kind, bytes, Size { length, compressed });
     }
 }
 
@@ -113,43 +115,41 @@ pub struct NewRow {
 }
 
 impl NewRow {
-    /// Compresses the largest texts of a row, and then moves the largest out of it,
+    /// Compresses the largest values of a row, and then moves the largest out of it,
     /// until it fits in the table's tree or until this doesn't help any more. What
     /// wouldn't fit even by itself is moved out as soon as it is compressed.
     pub fn new<'v>(fields: impl Iterator<Item = NewField<'v>>) -> Result<NewRow> {
         let mut parts = Vec::new();
         for field in fields {
-            let text = match field {
-                NewField::Value(Value::Text(text)) => text.as_bytes(),
-                NewField::Value(value) => {
-                    let mut bytes = Vec::new();
-                    row::encode_small(value, &mut bytes);
-                    parts.push(Part::Small(bytes.into()));
-                    continue;
-                }
-                NewField::Encoded(bytes) => match row::take_field(&mut { bytes })? {
-                    Field::Text(text) => text,
-                    field => {
-                        parts.push(match field {
-                            Field::Compressed(text, length) => {
-                                Part::Compressed(text.into(), length)
-                            }
-                            _ => Part::Small(bytes.into()),
-                        });
-                        continue;
+            let part = match field {
+                NewField::Value(value) => match row::content(value) {
+                    Some((kind, content)) => Part::Whole(kind, content),
+                    None => {
+                        let mut bytes = Vec::new();
+                        row::encode_small(value, &mut bytes);
+                        Part::Small(bytes.into())
                     }
                 },
+                NewField::Encoded(bytes) => match row::take_field(&mut { bytes })? {
+                    Field::Whole(kind, content) => Part::Whole(kind, content),
+                    Field::Compressed(kind, content, length) => {
+                        Part::Compressed(kind, content.into(), length)
+                    }
+                    _ => Part::Small(bytes.into()),
+                },
             };
-            let length = text.len();
-            if length > MAX_LENGTH {
+            if let Part::Whole(_, content) = part
+                && content.len() > MAX_LENGTH
+            {
                 return Err(Error::Limit(format!(
-                    "a text has {length} bytes, but the most allowed is {MAX_LENGTH}"
+                    "a value has {} bytes, but the most allowed is {MAX_LENGTH}",
+                    content.len()
                 )));
             }
-            parts.push(Part::Text(text));
+            parts.push(part);
         }
         let mut size = parts.iter().map(Part::size).sum();
-        // The short texts stay where they are if the row is allowed to have them.
+        // The short values stay where they are if the row is allowed to have them.
         // Reading them one by one would take longer than reading the whole row.
         for (moves, least, most) in [
             (false, 16, MAX_VALUE),
@@ -190,14 +190,19 @@ impl NewRow {
         for part in parts {
             match part {
                 Part::Small(bytes) => new.bytes.extend(&bytes[..]),
-                Part::Text(text) => row::encode_text(text, &mut new.bytes)?,
-                Part::Compressed(text, length) => {
-                    row::encode_compressed(&text, length, &mut new.bytes);
+                Part::Whole(kind, content) => row::encode_whole(kind, content, &mut new.bytes)?,
+                Part::Compressed(kind, content, length) => {
+                    row::encode_compressed(kind, &content, length, &mut new.bytes);
                 }
-                Part::Moved(text, size) => {
+                Part::Moved(kind, content, size) => {
                     let place = new.bytes.len() + NUMBER_AT;
-                    new.moved.push((place, text.into_owned()));
-                    row::encode_reference(Reference { number: 0, size }, &mut new.bytes);
+                    new.moved.push((place, content.into_owned()));
+                    let reference = Reference {
+                        number: 0,
+                        kind,
+                        size,
+                    };
+                    row::encode_reference(reference, &mut new.bytes);
                 }
             }
         }
@@ -229,7 +234,7 @@ pub struct Values<'c> {
 impl Values<'_> {
     /// The content of a value or row.
     pub fn read(&self, pager: &mut Pager, reference: Reference) -> Result<Vec<u8>> {
-        let Reference { number, size } = reference;
+        let Reference { number, size, .. } = reference;
         size.unpack(self.read_stored(pager, number, size.stored())?)
     }
 
@@ -284,7 +289,7 @@ impl Values<'_> {
         moved: impl IntoIterator<Item = (usize, Reference)>,
     ) -> Result<()> {
         for (place, reference) in moved {
-            values[place] = row::text(self.read(pager, reference)?)?;
+            values[place] = reference.kind.value(self.read(pager, reference)?)?;
         }
         Ok(())
     }
@@ -397,7 +402,7 @@ impl<'c> Writer<'c> {
             gone.retain(|reference| !kept.contains(reference));
         }
         gone.extend(row::moved_row(cell)?);
-        for Reference { number, size } in gone {
+        for Reference { number, size, .. } in gone {
             for place in 0..size.stored().div_ceil(MAX_PIECE as u32) {
                 btree::remove(pager, self.root, &Piece { number, place })?;
             }
@@ -414,52 +419,9 @@ impl<'c> Writer<'c> {
     }
 }
 
-fn next_number(pager: &mut Pager, root: PageNo) -> Result<u64> {
+/// The number that the next value of a table gets.
+pub fn next_number(pager: &mut Pager, root: PageNo) -> Result<u64> {
     let next = btree::get(pager, root, &NEXT)?.ok_or_else(missing)?;
     let next = next.try_into().map_err(|_| missing())?;
     Ok(u64::from_le_bytes(next))
-}
-
-#[cfg(test)]
-pub mod tests {
-    use super::*;
-
-    /// Makes sure that the tree for the large values of a table has all that its
-    /// rows refer to, each once, and nothing else.
-    pub fn check_values(pager: &mut Pager, table: PageNo, root: PageNo) -> Result<()> {
-        let mut expected = BTreeMap::new();
-        let mut cells = Vec::new();
-        let mut cursor = Cursor::<u64>::new(pager, table)?;
-        while let Some((_, cell)) = cursor.next(pager)? {
-            assert!(cell.len() <= MAX_VALUE);
-            cells.push(cell.to_vec());
-        }
-        let values = Values {
-            root,
-            pending: None,
-        };
-        for cell in cells {
-            let row = values.row(pager, Cow::Borrowed(&cell))?;
-            let moved = row::moved_row(&cell)?;
-            for reference in row::references(&row)?.into_iter().chain(moved) {
-                let old = expected.insert(reference.number, reference.size.stored() as usize);
-                assert!(old.is_none(), "a large value belongs to two rows");
-            }
-        }
-        if root == 0 {
-            assert!(expected.is_empty());
-            return Ok(());
-        }
-        let next = next_number(pager, root)?;
-        assert!(expected.keys().all(|&number| number < next));
-        let mut found = BTreeMap::new();
-        let mut cursor = Cursor::<Piece>::new(pager, root)?;
-        while let Some((key, piece)) = cursor.next(pager)? {
-            if key != NEXT {
-                *found.entry(key.number).or_default() += piece.len();
-            }
-        }
-        assert!(found == expected, "{found:?} rather than {expected:?}");
-        Ok(())
-    }
 }

@@ -16,6 +16,7 @@ use crate::group::{Distinct, Groups};
 use crate::join::Input;
 use crate::lookup::{self, Lookup, Ordered};
 use crate::nested;
+use crate::number;
 use crate::order::{self, Part};
 use crate::runs::{Queue, SortKey, Sorted, Sorter};
 use crate::scope::Scope;
@@ -23,7 +24,7 @@ use crate::sql::ast::{Aggregate, Expr, Item, Name, OrderBy, Select, Summary};
 use crate::storage::btree;
 use crate::storage::large::Piece;
 use crate::storage::pager::Pager;
-use crate::value::{DataType, Value};
+use crate::value::{DataType, Exact, Value};
 
 /// What a query reads from.
 pub struct Source<'a> {
@@ -206,7 +207,7 @@ pub fn plan(source: &mut Source, mut select: Select) -> Result<Query> {
             let descending = match aggregate.function {
                 Summary::Min => false,
                 Summary::Max => true,
-                Summary::Count | Summary::Sum => return None,
+                Summary::Avg | Summary::Count | Summary::Sum => return None,
             };
             Some(vec![(column_of(aggregate.operand.as_ref()?)?, descending)])
         });
@@ -307,7 +308,8 @@ fn place_of_name(
     exprs: &[Expr<usize>],
     clause: &str,
 ) -> Result<Option<usize>> {
-    let mut places = (0..columns.len()).filter(|&place| columns[place] == name);
+    let has_name = |place: &usize| columns[*place].eq_ignore_ascii_case(name);
+    let mut places = (0..columns.len()).filter(has_name);
     let place = places.next();
     if place.is_some_and(|first| places.any(|other| exprs[other] != exprs[first])) {
         return Err(Error::Semantic(format!(
@@ -328,7 +330,7 @@ fn plan_keys(
     let mut keys = Vec::with_capacity(group.len());
     for expr in group {
         let place = match &expr {
-            Expr::Literal(Value::Integer(number)) => {
+            Expr::Literal(Exact(Value::Integer(number))) => {
                 Some(place_of_number(*number, columns.len(), "GROUP BY")?)
             }
             Expr::Column(Name {
@@ -445,7 +447,7 @@ fn plan_order(
     for OrderBy { expr, descending } in order {
         // A number or a name by itself means a column of the result first.
         let place = match &expr {
-            Expr::Literal(Value::Integer(number)) => {
+            Expr::Literal(Exact(Value::Integer(number))) => {
                 Some(place_of_number(*number, columns.len(), "ORDER BY")?)
             }
             Expr::Column(Name {
@@ -618,13 +620,15 @@ impl Read {
     /// Going to a row through an index takes less time than reading a page of the
     /// table and its rows.
     fn most_entries(&self, source: &mut Source) -> Result<u64> {
-        let TableId::Stored(root) = self.table.id else {
+        let TableId::Stored(_) = self.table.id else {
             return Ok(0);
         };
-        let mut pages = btree::estimate_leaves::<u64>(source.pager, root)?;
+        let mut pages = btree::estimate_leaves::<u64>(source.pager, self.table.root)?;
         let mut columns = self.table.columns.iter().zip(&*self.used);
         if self.table.values != 0
-            && columns.any(|(column, used)| *used && column.data_type == DataType::Text)
+            && columns.any(|(column, used)| {
+                *used && matches!(column.data_type, DataType::Text | DataType::Blob)
+            })
         {
             // All of these may have to be read for the whole table.
             pages += btree::estimate_leaves::<Piece>(source.pager, self.table.values)?;
@@ -766,9 +770,9 @@ impl Read {
     fn check(&self, row: &[Value], first: &[bool]) -> Result<()> {
         let mut columns = self.table.columns.iter().zip(row).zip(first);
         let fits = row.len() == self.table.columns.len()
-            && columns.all(|((column, value), is_there)| match value.data_type() {
-                Some(data_type) => data_type == column.data_type,
-                None => !is_there || !column.not_null,
+            && columns.all(|((column, value), is_there)| match value {
+                Value::Null => !is_there || !column.not_null,
+                value => number::fits(value, column.data_type),
             });
         if fits {
             Ok(())
@@ -865,6 +869,25 @@ fn meets<E: Borrow<Expr<usize>>>(
     Ok(match filter {
         Some(filter) => expr::is_true(filter.borrow(), row, source)?,
         None => true,
+    })
+}
+
+/// Converts the values of a query to types that they can be used for.
+pub fn widen(step: Box<dyn Step>, types: &[ExprType], wanted: &[ExprType]) -> Box<dyn Step> {
+    let is_same = |(actual, wanted): (&ExprType, &ExprType)| actual.is_none() || actual == wanted;
+    if types.iter().zip(wanted).all(is_same) {
+        return step;
+    }
+    let columns = types.iter().zip(wanted).enumerate();
+    let exprs = columns.map(|(place, (actual, wanted))| match wanted {
+        Some(wanted) if !is_same((actual, &Some(*wanted))) => {
+            expr::widen(Expr::Column(place), *wanted)
+        }
+        _ => Expr::Column(place),
+    });
+    Box::new(Calculate {
+        exprs: exprs.collect(),
+        input: step,
     })
 }
 

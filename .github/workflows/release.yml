@@ -1,0 +1,125 @@
+name: Release
+
+# A tag such as v1.0.0 builds the shell for each platform, and puts it into a draft of a
+# release, which somebody then publishes. Pull requests that change how this works only
+# build it.
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths: [.github/workflows/release.yml, Cargo.toml, Cargo.lock]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build for ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # With musl, the program needs nothing of the system that it runs on.
+          - name: linux-x86_64
+            os: ubuntu-latest
+            targets: x86_64-unknown-linux-musl
+          - name: linux-aarch64
+            os: ubuntu-24.04-arm
+            targets: aarch64-unknown-linux-musl
+          - name: macos
+            os: macos-latest
+            targets: aarch64-apple-darwin x86_64-apple-darwin
+          - name: windows-x86_64
+            os: windows-latest
+            targets: x86_64-pc-windows-msvc
+    defaults:
+      run:
+        shell: bash
+    env:
+      NAME: ${{ matrix.name }}
+      TARGETS: ${{ matrix.targets }}
+      # So that the program doesn't need a library that Windows may not have.
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -Ctarget-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal
+      - run: rustup +stable target add $TARGETS
+      - name: Build
+        run: |
+          mkdir -p out/tradewind
+          programs=()
+          for target in $TARGETS; do
+            cargo +stable build --locked --release --bin tradewind --target "$target"
+            programs+=("target/$target/release/tradewind")
+          done
+          case $NAME in
+            macos) lipo -create -output out/tradewind/tradewind "${programs[@]}" ;;
+            windows*) cp "${programs[0]}.exe" out/tradewind/ ;;
+            *) cp "${programs[0]}" out/tradewind/ ;;
+          esac
+          cp LICENSE out/tradewind/
+      - name: Try it
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)".*/\1/p' Cargo.toml | head -n 1)
+          test "$(out/tradewind/tradewind --version | tr -d '\r')" = "tradewind $version"
+          result=$(echo 'CREATE TABLE t (a INTEGER); INSERT INTO t VALUES (42); SELECT a FROM t;' |
+            out/tradewind/tradewind --csv try.tradewind | tr -d '\r')
+          test "$result" = $'a\n42'
+      - name: Pack
+        run: |
+          mkdir packed
+          case $NAME in
+            windows*) (cd out && 7z a "../packed/tradewind-$NAME.zip" tradewind) ;;
+            *) tar -C out -czf "packed/tradewind-$NAME.tar.gz" tradewind ;;
+          esac
+      - uses: actions/upload-artifact@v7
+        with:
+          name: tradewind-${{ matrix.name }}
+          path: packed/*
+          if-no-files-found: error
+
+  draft:
+    name: Draft the release
+    needs: build
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Compare the tag with the version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)".*/\1/p' Cargo.toml | head -n 1)
+          test "$TAG" = "v$version"
+      - uses: actions/download-artifact@v8
+        with:
+          path: packed
+          merge-multiple: true
+      - name: Create the draft
+        run: |
+          # The part of the changelog about this version, without its heading.
+          awk -v heading="## ${TAG#v}" '
+            /^## / { found = $0 == heading || index($0, heading " ") == 1; next }
+            found
+          ' CHANGELOG.md > notes.md
+          grep -q '[^[:space:]]' notes.md
+          (cd packed && sha256sum tradewind-* > SHA256SUMS)
+          gh release create "$TAG" --draft --verify-tag --title "TradewindDB ${TAG#v}" \
+            --notes-file notes.md packed/*

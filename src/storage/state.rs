@@ -6,9 +6,10 @@
 //! a session that holds [`Lock::Commit`](super::disk::Lock::Commit) changes
 //! it, but any can read it at any time.
 //!
-//! The file has two slots, which are written in turn. A session that is killed
-//! while writing one, or that reads one while it is being written, therefore
-//! still has the other. Nothing here has to survive a crash of the system: the
+//! The file has two slots, which are written in turn. If a session is killed while
+//! writing one, there is still the other. But whoever reads the file without that lock
+//! can't rely on the other one: there can have been two changes since it was read, and
+//! then it is outdated. Nothing here has to survive a crash of the system: the
 //! first session to open a database writes it from what is in the logs.
 //!
 //! Before the slots, the file has magic bytes, so that another program's file
@@ -35,8 +36,11 @@ pub const MAGIC: &[u8; 8] = b"TRADEWST";
 /// Has to change with anything that sessions have to agree on: the files in the
 /// lock folder, when which lock is taken, the formats of the logs and of the
 /// main file, and what a commit has to keep up to date. The first version
-/// had its slots right after the magic bytes, and no number.
-const VERSION: u32 = 6;
+/// had its slots right after the magic bytes, and no number. From version 9 on,
+/// indexes can get other root pages. From version 10 on, another file can take the
+/// place of the main one while somebody waits to open the database, and from version 11
+/// on, the list of free pages can have whole trees.
+const VERSION: u32 = 11;
 
 /// The magic bytes, the version, and a checksum of both.
 const START: usize = MAGIC.len() + 8;
@@ -235,14 +239,41 @@ impl State {
         Ok(found == start())
     }
 
-    /// Reads the newest state. Returns `None` if there is none, or, unless
-    /// the caller holds the lock for commits, if it was being changed.
+    /// Reads the newest state. Returns `None` if there is none. The caller has to hold the
+    /// lock for commits.
     pub fn read(disk: &mut dyn Disk) -> io::Result<Option<State>> {
+        let slots = State::read_slots(disk)?;
+        let states = slots.chunks(SLOT).filter_map(State::decode);
+        Ok(states.max_by_key(|state| state.sequence))
+    }
+
+    /// Reads a state that was the newest at some moment during this, without the lock for
+    /// commits. Returns `None` if that isn't certain, because one of the slots isn't
+    /// complete.
+    pub fn read_unlocked(disk: &mut dyn Disk) -> io::Result<Option<State>> {
+        let slots = State::read_slots(disk)?;
+        let mut newest: Option<State> = None;
+        for slot in slots.chunks(SLOT) {
+            match State::decode(slot) {
+                Some(state) if newest.is_none_or(|other| other.sequence < state.sequence) => {
+                    newest = Some(state);
+                }
+                Some(_) => {}
+                // There has only been one state so far.
+                None if slot.iter().all(|&byte| byte == 0) => {}
+                None => return Ok(None),
+            }
+        }
+        Ok(newest)
+    }
+
+    fn read_slots(disk: &mut dyn Disk) -> io::Result<[u8; 2 * SLOT]> {
         let mut file = [0; START + 2 * SLOT];
         let length = disk.length(FileId::State)?.min(file.len() as u64) as usize;
         disk.read(FileId::State, 0, &mut file[..length])?;
-        let states = file[START..].chunks(SLOT).filter_map(State::decode);
-        Ok(states.max_by_key(|state| state.sequence))
+        let mut slots = [0; 2 * SLOT];
+        slots.copy_from_slice(&file[START..]);
+        Ok(slots)
     }
 
     /// Writes the state over the older of the two slots.
@@ -310,14 +341,71 @@ mod tests {
         let mut disk = SimDisk::new();
         disk.open_folder().unwrap();
         assert_eq!(State::read(&mut disk).unwrap(), None);
-        state(0).write_first(&mut disk).unwrap();
-        for sequence in 1..5 {
+        state(1).write_first(&mut disk).unwrap();
+        let first = State::read_unlocked(&mut disk).unwrap();
+        assert_eq!(first, Some(state(1)));
+        for sequence in 2..6 {
             state(sequence).write(&mut disk).unwrap();
             assert_eq!(State::read(&mut disk).unwrap(), Some(state(sequence)));
+            let unlocked = State::read_unlocked(&mut disk).unwrap();
+            assert_eq!(unlocked, Some(state(sequence)));
             // Half of it is written all the same.
             disk.set_fault(disk.operations(), Fault::Error);
             assert!(state(sequence + 1).write(&mut disk).is_err());
             assert_eq!(State::read(&mut disk).unwrap(), Some(state(sequence)));
+            // Without the lock, this could have been outdated.
+            assert_eq!(State::read_unlocked(&mut disk).unwrap(), None);
         }
+    }
+
+    /// Nobody may see a state from before one that was there already, or a session could
+    /// miss its own commits.
+    #[test]
+    fn a_state_is_never_outdated() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+        use std::time::{Duration, Instant};
+
+        let name = format!("tradewind-state-{}.tradewind", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        let open = || {
+            let mut disk = crate::storage::disk::RealDisk::open(&path).unwrap();
+            disk.open_folder().unwrap();
+            disk
+        };
+        let state = |sequence| State {
+            sequence,
+            ..State::default()
+        };
+        let mut writer = open();
+        state(1).write_first(&mut writer).unwrap();
+        let (written, done) = (AtomicU64::new(1), AtomicBool::new(false));
+        std::thread::scope(|scope| {
+            let readers: Vec<_> = (0..12)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut disk = open();
+                        let (mut outdated, mut reads) = (0, 0);
+                        while !done.load(SeqCst) {
+                            let before = written.load(SeqCst);
+                            if let Some(found) = State::read_unlocked(&mut disk).unwrap() {
+                                reads += 1;
+                                outdated += u64::from(found.sequence < before);
+                            }
+                        }
+                        (outdated, reads)
+                    })
+                })
+                .collect();
+            let end = Instant::now() + Duration::from_secs(1);
+            while Instant::now() < end {
+                let next = written.load(SeqCst) + 1;
+                state(next).write(&mut writer).unwrap();
+                written.store(next, SeqCst);
+            }
+            done.store(true, SeqCst);
+            let counts: Vec<(u64, u64)> = readers.into_iter().map(|r| r.join().unwrap()).collect();
+            let outdated: u64 = counts.iter().map(|(outdated, _)| outdated).sum();
+            assert_eq!(outdated, 0, "{counts:?}");
+        });
     }
 }

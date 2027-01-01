@@ -1,10 +1,16 @@
 [package]
 name = "tradewinddb"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
+rust-version = "1.101"
 description = "An embeddable SQL database engine written from scratch"
 license = "MIT"
-publish = false
+repository = "https://github.com/TimMurphy/TradewindDB"
+readme = "README.md"
+keywords = ["sql", "database", "embedded", "storage", "transactions"]
+categories = ["database-implementations"]
+# What is published on crates.io. The tests need more of the repository than that.
+include = ["/src", "/benches", "/docs", "/CHANGELOG.md", "/LICENSE", "/README.md"]
 
 [dependencies]
 
@@ -12,3 +18,16 @@ publish = false
 # such as `debug_assert!` stay on.
 [profile.test]
 opt-level = 2
+
+# So that `cargo bench` only runs the measurements.
+[lib]
+bench = false
+
+[[bin]]
+name = "tradewind"
+path = "src/bin/tradewind.rs"
+bench = false
+
+[[bench]]
+name = "speed"
+harness = false

@@ -4,11 +4,13 @@
 //! commit. That way, they don't depend on which page a row is in.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::{Bound, ControlFlow};
 
 use crate::catalog::{self, Build, Catalog, Index, Table};
 use crate::error::{Error, Result};
+use crate::foreign::References;
+use crate::identity::Numbers;
 use crate::lookup::{Lookup, Ordered};
 use crate::query::Source;
 use crate::storage::btree::{self, Cursor, Key};
@@ -18,17 +20,17 @@ use crate::storage::{entry, row};
 use crate::value::Value;
 
 /// Identifies a table during a transaction.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum TableId {
-    /// A table in the file, by its root page.
-    Stored(PageNo),
+    /// A table in the file, by its number.
+    Stored(u32),
     /// A table that the transaction created, counting from 0. It gets its
-    /// root page at commit.
+    /// number at commit.
     New(usize),
 }
 
 /// Identifies a row of a table during a transaction.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RowId {
     /// A row in the file, by its key.
     Stored(u64),
@@ -48,15 +50,17 @@ struct TableChanges {
     /// many there ever were.
     large: Pending,
     next_large: u64,
+    /// For the column that gets its numbers automatically.
+    numbers: Numbers,
     /// For each index of the table, the unique keys of all the rows above.
     keys: Vec<HashSet<Vec<u8>>>,
 }
 
 /// What a statement does to the unique keys of a table.
-#[derive(Default)]
-pub struct KeyChanges {
+pub struct KeyChanges<'c> {
     /// For each of the table's indexes.
     indexes: Vec<IndexKeys>,
+    pub references: References<'c>,
 }
 
 #[derive(Default)]
@@ -68,12 +72,21 @@ struct IndexKeys {
     added: Vec<Vec<u8>>,
 }
 
-impl KeyChanges {
+impl KeyChanges<'_> {
+    pub fn new<'c>(catalog: &'c Catalog, table: &'c Table) -> KeyChanges<'c> {
+        KeyChanges {
+            indexes: Vec::new(),
+            references: References::new(catalog, table),
+        }
+    }
+
     /// Adds a row that is inserted, changed or deleted. `old` is what it was
     /// before, and `new` is what it will be. Fails if that has too large a key.
+    /// An inserted row has no id yet.
     pub fn add(
         &mut self,
         table: &Table,
+        id: Option<RowId>,
         old: Option<&[Value]>,
         new: Option<&[Value]>,
     ) -> Result<()> {
@@ -95,7 +108,7 @@ impl KeyChanges {
                 keys.added.extend(new);
             }
         }
-        Ok(())
+        self.references.add(id, old, new)
     }
 }
 
@@ -106,12 +119,14 @@ pub struct Changes {
 }
 
 impl Changes {
-    /// Adds a row.
-    pub fn insert(&mut self, table: TableId, row: NewRow) {
+    /// Adds a row, and returns its id.
+    pub fn insert(&mut self, table: TableId, row: NewRow) -> RowId {
         let changes = self.tables.entry(table).or_default();
         let row = row.add_to(&mut changes.large, &mut changes.next_large);
-        changes.new.insert(changes.next, row);
+        let number = changes.next;
+        changes.new.insert(number, row);
         changes.next += 1;
+        RowId::New(number)
     }
 
     /// Changes the content of a row that a [`Scan`] found.
@@ -139,6 +154,12 @@ impl Changes {
         changes.forget_large(old, &[])
     }
 
+    /// Whether the transaction has changed or deleted a row in the file.
+    pub fn has_changed(&self, table: TableId, row: u64) -> bool {
+        let changes = self.tables.get(&table);
+        changes.is_some_and(|changes| changes.stored.contains_key(&row))
+    }
+
     /// The large values of a table that aren't in the file yet.
     fn large(&self, table: TableId) -> Option<&Pending> {
         self.tables.get(&table).map(|changes| &changes.large)
@@ -146,6 +167,38 @@ impl Changes {
 
     pub fn is_empty(&self) -> bool {
         self.tables.is_empty()
+    }
+
+    /// The numbers that the transaction has for a table. They have to be put back.
+    pub fn take_numbers(&mut self, table: &Table) -> Numbers {
+        let changes = self.tables.get_mut(&table.id);
+        changes.map_or_else(Numbers::default, |c| std::mem::take(&mut c.numbers))
+    }
+
+    pub fn put_numbers(&mut self, table: &Table, numbers: Numbers) {
+        // A statement that did nothing mustn't look like a change.
+        if numbers != Numbers::default() {
+            self.tables.entry(table.id).or_default().numbers = numbers;
+        }
+    }
+
+    /// The tables that have changes.
+    pub fn tables(&self) -> impl Iterator<Item = TableId> {
+        self.tables.keys().copied()
+    }
+
+    /// Whether a table has any rows, also counting those that the transaction has
+    /// deleted from the file.
+    pub fn has_rows(&self, pager: &mut Pager, table: &Table) -> Result<bool> {
+        let changes = self.tables.get(&table.id);
+        Ok(changes.is_some_and(|changes| !changes.new.is_empty())
+            || matches!(table.id, TableId::Stored(_))
+                && btree::last_key::<u64>(pager, table.root)?.is_some())
+    }
+
+    /// Forgets the changes of a table that the transaction has dropped.
+    pub fn forget(&mut self, table: TableId) {
+        self.tables.remove(&table);
     }
 
     /// Forgets everything.
@@ -169,7 +222,8 @@ impl Changes {
                 TableId::Stored(_) => newest.unwrap_or(catalog),
                 TableId::New(_) => catalog,
             };
-            changes.apply(pager, catalog.table_with_id(id)?)?;
+            let table = catalog.table_with_id(id);
+            changes.apply(pager, table.ok_or_else(catalog::table_has_changed)?)?;
         }
         Ok(())
     }
@@ -192,9 +246,7 @@ impl TableChanges {
     }
 
     fn apply(&self, pager: &mut Pager, table: &Table) -> Result<()> {
-        let TableId::Stored(root) = table.id else {
-            return Err(Error::corrupt("a table has no root page"));
-        };
+        let root = table.root;
         // The transaction that drops an index has freed its pages by now.
         let indexes = table.indexes.iter().filter(|index| !index.is_dropped());
         let mut indexes: Vec<_> = indexes
@@ -219,10 +271,15 @@ impl TableChanges {
                 let cell = cell.ok_or_else(|| Error::corrupt("a row is missing"))?;
                 let cell = cell.to_vec();
                 let old_row = values.row(pager, Cow::Borrowed(&cell))?;
-                let old = values.decode(pager, &old_row, &columns)?;
+                let mut old = values.decode(pager, &old_row, &columns)?;
+                table.complete(&mut old, &columns)?;
                 writer.remove(pager, &cell, &old_row, row.as_deref())?;
                 let new = match row {
-                    Some(row) => Some(values.decode(pager, row, &columns)?),
+                    Some(row) => {
+                        let mut new = values.decode(pager, row, &columns)?;
+                        table.complete(&mut new, &columns)?;
+                        Some(new)
+                    }
                     None => None,
                 };
                 for (number, target) in indexes.iter_mut().enumerate() {
@@ -263,9 +320,13 @@ impl TableChanges {
             catalog::set_values(pager, table, writer.root)?;
         }
         writer.finish(pager)?;
+        if table.identity().is_some() && self.numbers.last > 0 {
+            catalog::raise_last_number(pager, table, self.numbers.last)?;
+        }
         if !indexes.is_empty() {
             for (id, row) in (first..).zip(self.new.values()) {
-                let row = values.decode(pager, row, &columns)?;
+                let mut row = values.decode(pager, row, &columns)?;
+                table.complete(&mut row, &columns)?;
                 for target in &mut indexes {
                     if target.index.has_row(id)
                         && let Some(entry) = target.entry(&row, id)?
@@ -347,9 +408,11 @@ pub fn check_unique(
         }
         // Nobody else can see tables that the transaction created.
         let is_stored = matches!(table.id, TableId::Stored(_));
-        if is_stored {
+        if is_stored && index.number != 0 {
             claim_keys(pager, catalog, index, keys)?;
         }
+        // So is an index that came with a new column.
+        let is_stored = is_stored && index.number != 0;
         let changes = changes.tables.entry(table.id).or_default();
         if changes.keys.len() <= number {
             changes.keys.resize_with(number + 1, HashSet::new);
@@ -379,6 +442,92 @@ pub fn check_unique(
     Ok(())
 }
 
+/// Finds the rows that have keys of one of a table's unique indexes, as the
+/// transaction sees them. It mustn't change any rows while this is used.
+pub struct KeyFinder<'t> {
+    table: &'t Table,
+    /// The place of the index among those of the table.
+    number: usize,
+    /// The rows that the transaction has changed, by their keys. They are only read
+    /// once one of them is needed.
+    own: Option<HashMap<Vec<u8>, RowId>>,
+}
+
+impl KeyFinder<'_> {
+    pub fn new(table: &Table, number: usize) -> KeyFinder<'_> {
+        KeyFinder {
+            table,
+            number,
+            own: None,
+        }
+    }
+
+    pub fn index(&self) -> &Index {
+        &self.table.indexes[self.number]
+    }
+
+    /// Whether others know the index.
+    fn is_stored(&self) -> bool {
+        matches!(self.table.id, TableId::Stored(_)) && self.index().number != 0
+    }
+
+    /// Whether the transaction itself has added or changed the row with this key.
+    pub fn is_own(&self, source: &Source, key: &Vec<u8>) -> bool {
+        let changes = source.changes.tables.get(&self.table.id);
+        let own = changes.and_then(|changes| changes.keys.get(self.number));
+        own.is_some_and(|own| own.contains(key))
+    }
+
+    /// Whether there is a row with this key.
+    pub fn is_there(&self, source: &mut Source, key: &Vec<u8>) -> Result<bool> {
+        Ok(self.is_own(source, key) || self.find_stored(source, key)?.is_some())
+    }
+
+    pub fn find(&mut self, source: &mut Source, key: &Vec<u8>) -> Result<Option<RowId>> {
+        if self.is_own(source, key) {
+            let own = match &self.own {
+                Some(own) => own,
+                None => self.own.insert(self.read_own(source)?),
+            };
+            return own.get(key).copied().map(Some).ok_or_else(disagrees);
+        }
+        self.find_stored(source, key)
+    }
+
+    /// The same for those that the transaction hasn't changed.
+    pub fn find_stored(&self, source: &mut Source, key: &Vec<u8>) -> Result<Option<RowId>> {
+        if !self.is_stored() {
+            return Ok(None);
+        }
+        let Some(value) = btree::get(source.pager, self.index().root, key)? else {
+            return Ok(None);
+        };
+        let row = entry::row_id(key, value)?;
+        // If the transaction has changed the row, that has another key now.
+        let is_changed = source.changes.has_changed(self.table.id, row);
+        Ok((!is_changed).then_some(RowId::Stored(row)))
+    }
+
+    fn read_own(&self, source: &mut Source) -> Result<HashMap<Vec<u8>, RowId>> {
+        let columns = self
+            .table
+            .columns_in([&self.index().columns[..]].into_iter());
+        let columns = Columns {
+            first: columns.clone(),
+            all: columns,
+        };
+        let mut scan = Scan::new(self.table, columns, None);
+        scan.only_changed();
+        let mut own = HashMap::new();
+        while let Some((id, row)) = scan.next(source.pager, source.changes)? {
+            if let Some(key) = self.index().unique_key(&row)? {
+                own.insert(key, id);
+            }
+        }
+        Ok(own)
+    }
+}
+
 /// Claims keys of a unique index before the transaction changes who has them.
 fn claim_keys(pager: &mut Pager, catalog: &Catalog, index: &Index, keys: &IndexKeys) -> Result<()> {
     let claimed = keys.removed.iter().chain(&keys.added);
@@ -388,7 +537,7 @@ fn claim_keys(pager: &mut Pager, catalog: &Catalog, index: &Index, keys: &IndexK
     }
     hashes.sort_unstable();
     hashes.dedup();
-    pager.claim(index.root, &hashes)?;
+    pager.claim(index.number, &hashes)?;
     // Two keys can have the same hash. A key may therefore be claimed already,
     // but not compared yet, so this doesn't rely on which of them are new. The
     // removed ones belong to rows that have been compared.
@@ -396,10 +545,11 @@ fn claim_keys(pager: &mut Pager, catalog: &Catalog, index: &Index, keys: &IndexK
         return Ok(());
     }
     // If somebody has dropped the index, its pages are used for other things.
-    if !catalog.still_has(pager, index)? {
+    // If it has been built again, it has others.
+    let Some(root) = catalog.newest_root(pager, index)? else {
         return Ok(());
-    }
-    let result = check_unchanged(pager, index.root, &keys.added, same_key);
+    };
+    let result = check_unchanged(pager, (index.root, root), &keys.added, same_key);
     finish_check(pager, result)
 }
 
@@ -415,38 +565,43 @@ pub fn hash(bytes: &[u8]) -> u64 {
 /// Claims rows that a [`scan`] found, before the transaction changes them.
 /// Waits if another transaction has changed one, and fails if it was committed
 /// since the snapshot.
-pub fn claim(pager: &mut Pager, table: TableId, ids: &[RowId]) -> Result<()> {
+pub fn claim(pager: &mut Pager, catalog: &Catalog, table: &Table, ids: &[RowId]) -> Result<()> {
     // Nobody else can see the rows and tables that the transaction created.
-    let TableId::Stored(root) = table else {
+    let TableId::Stored(number) = table.id else {
         return Ok(());
     };
     let stored = ids.iter().filter_map(|id| match id {
         RowId::Stored(key) => Some(*key),
         RowId::New(_) => None,
     });
-    let new = pager.claim(root, &stored.collect::<Vec<_>>())?;
+    let new = pager.claim(number, &stored.collect::<Vec<_>>())?;
     if new.is_empty() || !pager.look_for_changes()? {
         return Ok(());
     }
+    // Its pages are used for other things then.
+    if !catalog.still_has_table(pager, table)? {
+        return finish_check(pager, Err(catalog::table_has_changed()));
+    }
     // From now on nobody else can change them, so one look is enough.
     let conflict = || Error::Conflict("another transaction has changed the same row".into());
-    let result = check_unchanged(pager, root, &new, conflict);
+    let result = check_unchanged(pager, (table.root, table.root), &new, conflict);
     finish_check(pager, result)
 }
 
 /// Fails with `conflict` if one of the keys has another value now than in the
-/// snapshot, or is only in one of them. [`finish_check`] has to follow.
+/// snapshot, or is only in one of them. `roots` are those of the tree in the snapshot
+/// and now. [`finish_check`] has to follow.
 fn check_unchanged<K: Key>(
     pager: &mut Pager,
-    root: PageNo,
+    roots: (PageNo, PageNo),
     keys: &[K],
     conflict: impl Fn() -> Error,
 ) -> Result<()> {
     for key in keys {
         pager.show_snapshot();
-        let before = btree::get(pager, root, key)?.map(<[u8]>::to_vec);
+        let before = btree::get(pager, roots.0, key)?.map(<[u8]>::to_vec);
         pager.show_written();
-        if btree::get(pager, root, key)? != before.as_deref() {
+        if btree::get(pager, roots.1, key)? != before.as_deref() {
             return Err(conflict());
         }
     }
@@ -455,7 +610,7 @@ fn check_unchanged<K: Key>(
 
 /// Goes back to reading the snapshot. After a conflict, makes sure that the
 /// next one has what the transaction conflicts with.
-fn finish_check(pager: &mut Pager, result: Result<()>) -> Result<()> {
+pub fn finish_check(pager: &mut Pager, result: Result<()>) -> Result<()> {
     pager.show_snapshot();
     if let Err(Error::Conflict(_)) = result {
         pager.settle()?;
@@ -510,6 +665,9 @@ impl Columns {
 /// Gets the values out of encoded rows.
 struct Reader {
     columns: Columns,
+    /// What columns have that were added after the row, for each place. Empty if
+    /// there are none.
+    added: Vec<Option<Value>>,
     /// The root of the tree for large values.
     root: PageNo,
     /// The large values of the last row that haven't been read.
@@ -527,8 +685,11 @@ enum Taken {
 
 impl Reader {
     fn new(table: &Table, columns: Columns) -> Reader {
+        let has_added = table.columns.iter().any(|column| column.added.is_some());
+        let added = table.columns.iter().filter(|_| has_added);
         Reader {
             columns,
+            added: added.map(|column| column.added.clone()).collect(),
             root: table.values,
             rest: Vec::new(),
             encoded: None,
@@ -543,7 +704,13 @@ impl Reader {
             encoded.clear();
             encoded.extend(cell);
         }
-        let (row, rest) = row::decode_some(cell, &self.columns.all)?;
+        let (mut row, rest) = row::decode_some(cell, &self.columns.all)?;
+        while let Some(Some(value)) = self.added.get(row.len()) {
+            row.push(match self.columns.all[row.len()] {
+                true => value.clone(),
+                false => Value::Null,
+            });
+        }
         self.rest = rest;
         Ok(Taken::Row(row))
     }
@@ -603,6 +770,8 @@ impl Reader {
 /// This borrows nothing, so the transaction mustn't change between rows.
 pub struct Scan {
     table: TableId,
+    /// The root page of the table, if it is in the file.
+    root: PageNo,
     reader: Reader,
     part: Part,
     /// How many rows this has looked at, also deleted ones.
@@ -624,6 +793,8 @@ enum Part {
     Changed(Bound<u64>),
     /// The inserted rows after the one with this number.
     New(Bound<u64>),
+    /// Only these rows, which have to be there.
+    Rows(std::vec::IntoIter<RowId>),
 }
 
 impl Scan {
@@ -640,9 +811,18 @@ impl Scan {
         };
         Scan {
             table: table.id,
+            root: table.root,
             reader: Reader::new(table, columns),
             part,
             count: 0,
+        }
+    }
+
+    /// Only reads these rows, in this order.
+    pub fn of_rows(table: &Table, columns: Columns, ids: Vec<RowId>) -> Scan {
+        Scan {
+            part: Part::Rows(ids.into_iter()),
+            ..Scan::new(table, columns, None)
         }
     }
 
@@ -711,10 +891,7 @@ impl Scan {
         let changes = changes.tables.get(&self.table);
         let large = changes.map(|changes| &changes.large);
         let changed = |id: u64| changes.and_then(|changes| changes.stored.get(&id));
-        let root = match self.table {
-            TableId::Stored(root) => root,
-            TableId::New(_) => 0,
-        };
+        let root = self.root;
         loop {
             self.count += 1;
             match &mut self.part {
@@ -733,6 +910,23 @@ impl Scan {
                     Some(_) => {}
                     None => self.part = Part::Changed(Bound::Unbounded),
                 },
+                Part::Rows(ids) => {
+                    let Some(id) = ids.next() else {
+                        return Ok(None);
+                    };
+                    let row = match id {
+                        RowId::Stored(id) => match changed(id) {
+                            Some(row) => row.as_deref(),
+                            None => btree::get(pager, root, &id)?,
+                        },
+                        RowId::New(number) => {
+                            let row = changes.and_then(|changes| changes.new.get(&number));
+                            row.map(|row| &row[..])
+                        }
+                    };
+                    let row = reader.take(row.ok_or_else(disagrees)?)?;
+                    return Ok(Some((id, reader.finish(pager, row, large)?)));
+                }
                 Part::Table => self.part = Part::Tree(Cursor::new(pager, root)?),
                 Part::Tree(cursor) => match cursor.next(pager)? {
                     Some((id, row)) => {
@@ -780,11 +974,11 @@ impl Scan {
 }
 
 /// About how many rows a table has for the transaction.
-pub fn estimate_rows(source: &mut Source, table: TableId) -> Result<u64> {
-    let new = source.changes.tables.get(&table);
+pub fn estimate_rows(source: &mut Source, table: &Table) -> Result<u64> {
+    let new = source.changes.tables.get(&table.id);
     let new = new.map_or(0, |changes| changes.new.len() as u64);
-    Ok(match table {
-        TableId::Stored(root) => new + btree::estimate_entries::<u64>(source.pager, root)?,
+    Ok(match table.id {
+        TableId::Stored(_) => new + btree::estimate_entries::<u64>(source.pager, table.root)?,
         TableId::New(_) => new,
     })
 }
@@ -953,14 +1147,14 @@ pub fn read_in_order(
     mut most: u64,
     found: &mut dyn Found,
 ) -> Result<bool> {
-    let TableId::Stored(root) = table.id else {
+    let TableId::Stored(_) = table.id else {
         return Ok(true);
     };
     let changed = changes.tables.get(&table.id);
     let (index, range) = (&part.index, &part.range);
     columns.add(index);
     let mut reader = Reader::new(table, columns);
-    let mut rows = Rows::new(root);
+    let mut rows = Rows::new(table.root);
     let mut cursor = match part.descending {
         false => Cursor::at(pager, index.root, &range.start)?,
         true => Cursor::before(pager, index.root, range.end.as_ref())?,
@@ -1002,7 +1196,6 @@ pub mod tests {
     use std::collections::BTreeSet;
 
     use super::*;
-    use crate::storage::{large, large::Piece};
     use crate::testing::Random;
     use crate::testing::sim_disk::SimDisk;
     use crate::{Database, QueryResult};
@@ -1020,64 +1213,28 @@ pub mod tests {
         }
     }
 
-    /// Makes sure that the indexes of all tables have an entry for each row,
-    /// and no others, and that no page is lost or used twice. Returns how many
-    /// entries there are.
+    /// Makes sure that nothing is damaged. Returns how many entries the indexes of all
+    /// tables have.
     pub fn check_indexes(db: &mut Database) -> usize {
         try_check_indexes(db).unwrap()
     }
 
     /// Only fails if the disk does.
     pub fn try_check_indexes(db: &mut Database) -> Result<usize> {
+        let problems = db.check()?;
+        if problems.iter().any(|p| p.message.contains("I/O error")) {
+            return Err(Error::Io(std::io::Error::other("the disk fails")));
+        }
+        assert!(problems.is_empty(), "{problems:#?}");
         db.pager.begin()?;
         let catalog = Catalog::load(&mut db.pager)?;
         let mut count = 0;
-        let mut pages = BTreeSet::new();
-        let root = db.pager.catalog_root();
-        btree::tests::add_pages::<u64>(&mut db.pager, root, &mut pages)?;
-        for table in catalog.tables() {
-            let TableId::Stored(root) = table.id else {
-                unreachable!()
-            };
-            btree::tests::add_pages::<u64>(&mut db.pager, root, &mut pages)?;
-            let mut rows = Vec::new();
-            let none = Changes::default();
-            if table.values != 0 {
-                btree::tests::add_pages::<Piece>(&mut db.pager, table.values, &mut pages)?;
-            }
-            large::tests::check_values(&mut db.pager, root, table.values)?;
-            let all = vec![true; table.columns.len()];
-            let columns = Columns {
-                first: all.clone(),
-                all,
-            };
-            let mut scan = Scan::new(table, columns, None);
-            while let Some((id, row)) = scan.next(&mut db.pager, &none)? {
-                let RowId::Stored(id) = id else {
-                    unreachable!()
-                };
-                rows.push((id, row));
-            }
-            for index in &table.indexes {
-                btree::tests::add_pages::<Vec<u8>>(&mut db.pager, index.root, &mut pages)?;
-                if index.build == Build::Failed {
-                    continue;
-                }
-                let rows = rows.iter().filter(|(id, _)| index.has_row(*id));
-                let entries = rows.map(|(id, row)| index.entry(row, *id).unwrap());
-                let entries: Vec<_> = entries.collect();
-                let expected: BTreeMap<_, _> = entries.iter().cloned().collect();
-                assert_eq!(expected.len(), entries.len(), "a key is there twice");
-                let mut found = BTreeMap::new();
-                let mut cursor = Cursor::<Vec<u8>>::new(&mut db.pager, index.root)?;
-                while let Some((key, value)) = cursor.next(&mut db.pager)? {
-                    found.insert(key.to_vec(), value.to_vec());
-                }
-                assert!(found == expected, "an index of '{}' is wrong", table.name);
-                count += found.len();
+        for index in catalog.tables().flat_map(|table| &table.indexes) {
+            let mut cursor = Cursor::<Vec<u8>>::new(&mut db.pager, index.root)?;
+            while cursor.next(&mut db.pager)?.is_some() {
+                count += 1;
             }
         }
-        btree::tests::check_free_pages(&mut db.pager, &pages)?;
         db.pager.end();
         Ok(count)
     }
@@ -1554,9 +1711,7 @@ pub mod tests {
                 .unwrap();
             db.execute("INSERT INTO t VALUES (1, 1), (2, 2), (3, 3)")
                 .unwrap();
-            let TableId::Stored(root) = db.catalog.table("t").unwrap().id else {
-                unreachable!()
-            };
+            let root = db.catalog.table("t").unwrap().root;
             db.pager.start_writing().unwrap();
             match row {
                 None => btree::remove(&mut db.pager, root, &2u64).unwrap(),

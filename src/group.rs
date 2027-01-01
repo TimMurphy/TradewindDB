@@ -3,11 +3,13 @@
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
+use crate::decimal::{MAX_DIGITS, Sum};
 use crate::error::{Error, Result};
 use crate::expr;
 use crate::nested;
+use crate::number;
 use crate::query::{Plan, Row, Source};
-use crate::runs::{Parts, Run, size};
+use crate::runs::{self, Parts, Run, size};
 use crate::sql::ast::{Aggregate, Expr, Summary};
 use crate::storage::pager::Pager;
 use crate::value::Value;
@@ -226,7 +228,11 @@ impl Groups {
 /// Whether `DISTINCT` makes a difference, which it doesn't for the smallest and
 /// largest value.
 fn is_distinct(aggregate: &Aggregate<usize>) -> bool {
-    aggregate.distinct && matches!(aggregate.function, Summary::Count | Summary::Sum)
+    aggregate.distinct
+        && matches!(
+            aggregate.function,
+            Summary::Avg | Summary::Count | Summary::Sum
+        )
 }
 
 /// What an aggregate has found in a group so far.
@@ -236,6 +242,11 @@ struct Total {
     /// Is wider than the result, so that the order of the values doesn't decide
     /// whether they fit.
     sum: i128,
+    /// The sum of values of type `REAL`, if they are of that type. It fails if it
+    /// is ever too large, for which the order of the values can matter.
+    real: Option<f64>,
+    /// The same for `DECIMAL`, but the order makes no difference.
+    decimal: Option<Box<Sum>>,
     /// The smallest or largest value, if that is wanted.
     extreme: Option<(Ordering, Value)>,
 }
@@ -245,10 +256,12 @@ impl Total {
         Total {
             count: 0,
             sum: 0,
+            real: None,
+            decimal: None,
             extreme: match aggregate.function {
                 Summary::Min => Some((Ordering::Less, Value::Null)),
                 Summary::Max => Some((Ordering::Greater, Value::Null)),
-                Summary::Count | Summary::Sum => None,
+                Summary::Avg | Summary::Count | Summary::Sum => None,
             },
         }
     }
@@ -259,17 +272,20 @@ impl Total {
             return 0;
         }
         self.count += 1;
-        if let Value::Integer(number) = value {
-            self.sum += i128::from(number);
+        match value {
+            Value::Integer(number) => self.sum += i128::from(number),
+            Value::Real(number) => *self.real.get_or_insert(0.0) += number,
+            Value::Decimal(ref number) => match &mut self.decimal {
+                Some(sum) => sum.add(number),
+                None => self.decimal = Some(Box::new(Sum::new(number.clone()))),
+            },
+            _ => {}
         }
         if let Some((wanted, extreme)) = &mut self.extreme
             && (*extreme == Value::Null || value.sort_cmp(extreme) == *wanted)
         {
-            let length = |value: &Value| match value {
-                Value::Text(text) => text.len(),
-                _ => 0,
-            };
-            let more = length(&value).saturating_sub(length(extreme));
+            let size = runs::content_size;
+            let more = size(&value).saturating_sub(size(extreme));
             *extreme = value;
             return more;
         }
@@ -277,10 +293,23 @@ impl Total {
     }
 
     fn finish(self, function: Summary) -> Result<Value> {
+        let finish = |sum: Box<Sum>| {
+            let error = || Error::Arithmetic(format!("a sum has more than {MAX_DIGITS} digits"));
+            sum.finish().ok_or_else(error)
+        };
         Ok(match (function, self.extreme) {
             (Summary::Count, _) => Value::Integer(self.count),
             (_, Some((_, extreme))) => extreme,
             _ if self.count == 0 => Value::Null,
+            (Summary::Avg, _) => match (self.decimal, self.real) {
+                (Some(sum), _) => number::mean(&Value::Decimal(finish(sum)?), self.count)?,
+                (_, real) => {
+                    let sum = real.unwrap_or(self.sum as f64);
+                    number::mean(&Value::Real(sum), self.count)?
+                }
+            },
+            _ if let Some(sum) = self.decimal => Value::Decimal(finish(sum)?),
+            _ if let Some(sum) = self.real => number::real(sum, || "a SUM".into())?,
             _ => Value::Integer(i64::try_from(self.sum).map_err(|_| {
                 Error::Arithmetic(format!("a SUM of {} is out of range", self.sum))
             })?),

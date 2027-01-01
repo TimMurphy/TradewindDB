@@ -3,7 +3,9 @@ use std::sync::Arc;
 
 use crate::error::Result;
 use crate::nested::Nested;
-use crate::value::{DataType, Value};
+use crate::time::{Field, Timestamp};
+use crate::value::{DataType, Exact, Value};
+use crate::views::Listed;
 
 /// Anything that can be executed.
 #[derive(Debug, Clone, PartialEq)]
@@ -12,6 +14,8 @@ pub enum Command {
     Commit,
     Rollback,
     Statement(Statement),
+    /// One with [`Expr::Now`].
+    Timed(Statement),
 }
 
 /// A command that reads or changes tables. `returning` is what it gives back of
@@ -21,29 +25,60 @@ pub enum Statement {
     CreateTable {
         name: String,
         columns: Vec<Column>,
-        keys: Vec<UniqueKey>,
+        rules: Rules,
+        /// Whether to do nothing if there is one.
+        if_missing: bool,
+    },
+    DropTable {
+        name: String,
+        /// Whether to do nothing if there is none.
+        if_exists: bool,
+    },
+    AlterTable {
+        name: String,
+        change: Alteration,
+    },
+    /// Renames an index.
+    AlterIndex {
+        name: String,
+        new_name: String,
     },
     CreateIndex {
         name: String,
         table: String,
         columns: Vec<String>,
         unique: bool,
+        if_missing: bool,
     },
     DropIndex {
         name: String,
+        if_exists: bool,
     },
-    Insert {
-        table: String,
-        /// `None` if the statement has no column list.
-        columns: Option<Vec<String>>,
-        rows: NewRows,
-        returning: Vec<Item>,
+    /// Builds an index again, or all those of a table.
+    Reindex {
+        name: String,
+        /// Whether that is a table.
+        is_table: bool,
     },
+    /// Builds the index with this number again, which is a part of the above.
+    Rebuild(u32),
+    CreateView {
+        name: String,
+        /// Its query.
+        sql: String,
+        if_missing: bool,
+    },
+    DropView {
+        name: String,
+        if_exists: bool,
+    },
+    Insert(Insert),
     Select(Box<Select>),
     Update {
         table: String,
         /// Columns and their new values.
         changes: Vec<(String, Expr)>,
+        now: Option<Timestamp>,
         filter: Option<Expr>,
         returning: Vec<Item>,
     },
@@ -54,6 +89,46 @@ pub enum Statement {
     },
     /// Is only a query or a change of rows.
     Explain(Box<Statement>),
+}
+
+impl Statement {
+    /// Whether it changes nothing.
+    pub fn is_query(&self) -> bool {
+        matches!(self, Statement::Select(_) | Statement::Explain(_))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Insert {
+    pub table: String,
+    /// `None` if the statement has no column list.
+    pub columns: Option<Vec<String>>,
+    pub rows: NewRows,
+    /// Whether they can have numbers that are otherwise always assigned
+    /// automatically.
+    pub overriding: bool,
+    pub conflict: Option<Box<OnConflict>>,
+    /// The time of the statement, if it is known already, for defaults.
+    pub now: Option<Timestamp>,
+    pub returning: Vec<Item>,
+}
+
+/// What an `INSERT` does with a row whose key is there already.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OnConflict {
+    /// The columns of the key. Without them, it is any.
+    pub columns: Option<Vec<String>>,
+    /// Nothing if this is `None`.
+    pub update: Option<Assignments>,
+}
+
+/// How to change the row that is there already.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Assignments {
+    /// Columns and their new values.
+    pub changes: Vec<(String, Expr)>,
+    /// Without it, every such row is changed.
+    pub filter: Option<Expr>,
 }
 
 /// Where an `INSERT` gets its rows from.
@@ -93,6 +168,29 @@ impl Select {
         Select::around(From::Combined(operator, vec![first, second]))
     }
 
+    /// Whether this only picks columns of one table. That is how the SQL of a view says
+    /// what the table was like, so it doesn't count towards any limit in `FROM`.
+    pub fn is_projection(&self) -> bool {
+        let is_plain = |item: &Item| match item {
+            Item::All(_) => true,
+            Item::Expr(expr, _) => matches!(expr, Expr::Column(_) | Expr::Literal(_)),
+        };
+        matches!(
+            self.tables[..],
+            [Joined {
+                table: From::Table(_) | From::Listed(_),
+                ..
+            }]
+        ) && self.items.iter().all(is_plain)
+            && !self.distinct
+            && self.filter.is_none()
+            && self.group.is_empty()
+            && self.group_filter.is_none()
+            && self.order.is_empty()
+            && self.limit.is_none()
+            && self.offset.is_none()
+    }
+
     /// Takes all rows of something.
     pub fn around(table: From) -> Select {
         Select {
@@ -103,6 +201,7 @@ impl Select {
                 name: String::new(),
                 columns: Vec::new(),
                 is_named: false,
+                now: None,
                 keep: false,
                 condition: JoinCondition::None,
             }],
@@ -137,7 +236,7 @@ impl Select {
     pub fn for_each_query<'s>(&'s self, visit: &mut dyn FnMut(&'s Select)) {
         for joined in &self.tables {
             match &joined.table {
-                From::Table(_) => {}
+                From::Table(_) | From::Listed(_) => {}
                 From::Query(query) => visit(query),
                 From::Combined(_, queries) => queries.iter().for_each(&mut *visit),
             }
@@ -203,10 +302,12 @@ pub struct Joined {
     pub name: String,
     /// Other names for its first columns.
     pub columns: Vec<String>,
-    /// Whether this is a query that `WITH` has given a name to. It can't use
+    /// Whether this is a query that `WITH` has given a name to, or a view. It can't use
     /// columns of the queries around it, because these can be different ones in
     /// each place where it is used.
     pub is_named: bool,
+    /// The time of the statement, if it is known already, for a view.
+    pub now: Option<Timestamp>,
     /// Whether rows stay that have no partner in this table.
     pub keep: bool,
     /// The first table has none.
@@ -216,10 +317,28 @@ pub struct Joined {
 /// What a query reads from.
 #[derive(Debug, Clone, PartialEq)]
 pub enum From {
+    /// A table, or a view that hasn't been replaced by its query yet.
     Table(String),
+    /// A table in a view.
+    Listed(Arc<Listed>),
     Query(Box<Select>),
     /// Several queries whose rows are combined. They have no name.
     Combined(SetOperator, Vec<Select>),
+}
+
+impl From {
+    /// Whether this is a query that reads a single table, which takes its place. There
+    /// is nothing to join in it.
+    pub fn is_single(&self) -> bool {
+        let From::Query(query) = self else {
+            return false;
+        };
+        let tables = query.tables.iter().map(|joined| &joined.table);
+        matches!(
+            tables.collect::<Vec<_>>()[..],
+            [From::Table(_) | From::Listed(_)]
+        )
+    }
 }
 
 /// What to do with the rows of queries, from left to right.
@@ -259,11 +378,118 @@ pub enum Item {
 }
 
 /// A column definition.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Column {
     pub name: String,
     pub data_type: DataType,
     pub not_null: bool,
+    pub default: Option<ColumnDefault>,
+    pub identity: Option<Identity>,
+    /// What it has in rows that are shorter, because they are from before it was
+    /// added. `None` if there can't be any.
+    pub added: Option<Value>,
+}
+
+impl Column {
+    /// Whether it has been dropped. Its place stays, because rows aren't
+    /// rewritten, but it has no name any more.
+    pub fn is_dropped(&self) -> bool {
+        self.name.is_empty()
+    }
+}
+
+/// What `ALTER TABLE` changes.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Alteration {
+    Rename(String),
+    RenameColumn(String, String),
+    /// With the key that it is, if any.
+    AddColumn(Column, Rules),
+    DropColumn(String),
+    /// With a single one.
+    AddRule(Rules),
+    /// A `CHECK` or foreign key, by its name.
+    DropRule(String),
+}
+
+/// Whether a column whose numbers are assigned automatically can also be given one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Identity {
+    Always,
+    ByDefault,
+}
+
+/// What a column has in rows that are inserted without it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ColumnDefault {
+    pub expr: Expr,
+    /// The same as it was written.
+    pub sql: String,
+}
+
+/// What the definition of a table or a column asks of the rows.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Rules {
+    pub keys: Vec<UniqueKey>,
+    pub checks: Vec<NewCheck>,
+    pub foreign_keys: Vec<NewForeignKey>,
+    /// The one before the first number that is assigned automatically, if the statement says
+    /// which that is.
+    pub last_number: Option<i64>,
+}
+
+/// A foreign key in a statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewForeignKey {
+    pub name: Option<String>,
+    pub columns: Vec<String>,
+    /// The table that it refers to.
+    pub table: String,
+    /// The columns of that, or `None` for its primary key.
+    pub others: Option<Vec<String>>,
+    pub on_delete: Action,
+    pub on_update: Action,
+}
+
+/// What happens to rows that refer to one that is deleted, or whose key is changed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Action {
+    /// The statement fails, unless nothing refers to the key at its end, or another
+    /// row has it.
+    #[default]
+    None,
+    /// The same, but it doesn't matter whether another row has the key.
+    Restrict,
+    /// They are deleted too, or refer to the new key.
+    Cascade,
+    SetNull,
+    SetDefault,
+}
+
+impl Action {
+    /// In the order of their numbers in the file.
+    pub const ALL: [(Action, &str); 5] = [
+        (Action::None, "NO ACTION"),
+        (Action::Restrict, "RESTRICT"),
+        (Action::Cascade, "CASCADE"),
+        (Action::SetNull, "SET NULL"),
+        (Action::SetDefault, "SET DEFAULT"),
+    ];
+}
+
+/// A `CHECK` in a statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewCheck {
+    pub name: Option<String>,
+    pub condition: Condition,
+}
+
+/// The condition of a `CHECK`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Condition {
+    pub expr: Expr,
+    /// The same as it was written.
+    pub sql: String,
 }
 
 /// A `PRIMARY KEY` or `UNIQUE`, of a column or of the whole table.
@@ -298,11 +524,17 @@ impl fmt::Display for Name {
 /// row once the names have been resolved.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expr<C = Name> {
-    Literal(Value),
+    Literal(Exact),
     /// The place, from 0, of a value that the program gives along with the SQL.
     /// It is a literal by the time the names are resolved.
     Parameter(usize),
     Column(C),
+    /// The time at which the statement runs, as a `DATE` or `TIMESTAMP`. It is a
+    /// literal by then.
+    Now(DataType),
+    /// `DEFAULT` in place of a value for a column, which is a literal by then
+    /// too.
+    Default,
     Negate(Box<Expr<C>>),
     Not(Box<Expr<C>>),
     IsNull {
@@ -315,6 +547,7 @@ pub enum Expr<C = Name> {
     /// A first operand, and what is done with it, from left to right.
     Calculate(Box<Expr<C>>, Vec<(Operator, Expr<C>)>),
     Call(Function, Vec<Expr<C>>),
+    Cast(Box<Cast<C>>),
     Aggregate(Box<Aggregate<C>>),
     In {
         operand: Box<Expr<C>>,
@@ -343,6 +576,16 @@ pub enum Expr<C = Name> {
     Subquery(Box<Subquery<C>>),
 }
 
+/// A value that is converted to another type.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Cast<C = Name> {
+    pub operand: Expr<C>,
+    pub data_type: DataType,
+    /// Whether the statement asks for this. Otherwise, the value has to fit the
+    /// type as it is.
+    pub is_explicit: bool,
+}
+
 /// A query in an expression.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Subquery<C = Name> {
@@ -352,6 +595,8 @@ pub struct Subquery<C = Name> {
     pub query: Arc<Nested>,
     /// What the query uses of the one around it: the values of its parameters.
     pub outer: Vec<Expr<C>>,
+    /// Whether the values that `IN` compares with are converted to `REAL` first.
+    pub as_real: bool,
 }
 
 /// What an expression uses of a subquery.
@@ -373,11 +618,32 @@ pub struct Aggregate<C = Name> {
     pub operand: Option<Expr<C>>,
 }
 
+impl Expr {
+    /// Calls `found` with each column, except in subqueries.
+    pub fn for_each_column(&self, found: &mut dyn FnMut(&Name)) {
+        if let Expr::Column(name) = self {
+            found(name);
+        }
+        self.for_each_child(&mut |child| child.for_each_column(found));
+    }
+}
+
 impl<C> Expr<C> {
+    /// Whether it depends on the current time, outside of queries in it.
+    pub fn uses_time(&self) -> bool {
+        let mut found = matches!(self, Expr::Now(_));
+        self.for_each_child(&mut |child| found = found || child.uses_time());
+        found
+    }
+
     /// Calls `visit` with each direct operand, in the order of the statement.
     pub fn for_each_child<'e>(&'e self, visit: &mut dyn FnMut(&'e Expr<C>)) {
         match self {
-            Expr::Literal(_) | Expr::Parameter(_) | Expr::Column(_) => {}
+            Expr::Literal(_)
+            | Expr::Parameter(_)
+            | Expr::Column(_)
+            | Expr::Now(_)
+            | Expr::Default => {}
             Expr::Negate(operand) | Expr::Not(operand) | Expr::IsNull { operand, .. } => {
                 visit(operand);
             }
@@ -389,6 +655,7 @@ impl<C> Expr<C> {
                 terms.iter().for_each(visit);
             }
             Expr::Aggregate(aggregate) => aggregate.operand.iter().for_each(visit),
+            Expr::Cast(cast) => visit(&cast.operand),
             Expr::Calculate(first, rest) => {
                 visit(first);
                 rest.iter().for_each(|(_, operand)| visit(operand));
@@ -445,8 +712,10 @@ impl<C> Expr<C> {
         map: &mut dyn FnMut(Expr<C>) -> Result<Expr<D>>,
     ) -> Result<Expr<D>> {
         match self {
-            Expr::Literal(value) => Ok(Expr::Literal(value)),
+            Expr::Literal(Exact(value)) => Ok(Expr::Literal(Exact(value))),
             Expr::Parameter(index) => Ok(Expr::Parameter(index)),
+            Expr::Now(data_type) => Ok(Expr::Now(data_type)),
+            Expr::Default => Ok(Expr::Default),
             Expr::Column(name) => column(name).map(Expr::Column),
             Expr::Negate(operand) => map_box(operand, map).map(Expr::Negate),
             Expr::Not(operand) => map_box(operand, map).map(Expr::Not),
@@ -521,12 +790,14 @@ fn map_subquery<C, D>(subquery: Subquery<C>, map: Map<C, D>) -> Result<Expr<D>> 
         operand: subquery.operand.map(&mut *map).transpose()?,
         query: subquery.query,
         outer: map_list(subquery.outer, map)?,
+        as_real: subquery.as_real,
     })))
 }
 
 fn map_others<C, D>(expr: Expr<C>, map: Map<C, D>) -> Result<Expr<D>> {
     Ok(match expr {
         Expr::Aggregate(aggregate) => map_aggregate(*aggregate, map)?,
+        Expr::Cast(cast) => map_cast(*cast, map)?,
         Expr::Subquery(subquery) => map_subquery(*subquery, map)?,
         Expr::In {
             operand,
@@ -580,6 +851,14 @@ fn map_aggregate<C, D>(aggregate: Aggregate<C>, map: Map<C, D>) -> Result<Expr<D
     })))
 }
 
+fn map_cast<C, D>(cast: Cast<C>, map: Map<C, D>) -> Result<Expr<D>> {
+    Ok(Expr::Cast(Box::new(Cast {
+        operand: map(cast.operand)?,
+        data_type: cast.data_type,
+        is_explicit: cast.is_explicit,
+    })))
+}
+
 type Branches<C> = Vec<(Expr<C>, Expr<C>)>;
 
 fn map_branches<C, D>(branches: Branches<C>, map: Map<C, D>) -> Result<Branches<D>> {
@@ -605,19 +884,26 @@ pub enum Operator {
 pub enum Function {
     Abs,
     Coalesce,
+    /// `EXTRACT(field FROM time)`
+    Extract(Field),
     Length,
     Lower,
+    Round,
     Substr,
+    ToTimestamp,
     Upper,
 }
 
 impl Function {
-    const ALL: [Function; 6] = [
+    /// Those that are called in the usual way.
+    const ALL: [Function; 8] = [
         Function::Abs,
         Function::Coalesce,
         Function::Length,
         Function::Lower,
+        Function::Round,
         Function::Substr,
+        Function::ToTimestamp,
         Function::Upper,
     ];
 
@@ -625,9 +911,12 @@ impl Function {
         match self {
             Function::Abs => "ABS",
             Function::Coalesce => "COALESCE",
+            Function::Extract(_) => "EXTRACT",
             Function::Length => "LENGTH",
             Function::Lower => "LOWER",
+            Function::Round => "ROUND",
             Function::Substr => "SUBSTR",
+            Function::ToTimestamp => "TO_TIMESTAMP",
             Function::Upper => "UPPER",
         }
     }
@@ -641,6 +930,7 @@ impl Function {
 /// The function of an aggregate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Summary {
+    Avg,
     Count,
     Max,
     Min,
@@ -648,10 +938,17 @@ pub enum Summary {
 }
 
 impl Summary {
-    const ALL: [Summary; 4] = [Summary::Count, Summary::Max, Summary::Min, Summary::Sum];
+    const ALL: [Summary; 5] = [
+        Summary::Avg,
+        Summary::Count,
+        Summary::Max,
+        Summary::Min,
+        Summary::Sum,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
+            Summary::Avg => "AVG",
             Summary::Count => "COUNT",
             Summary::Max => "MAX",
             Summary::Min => "MIN",

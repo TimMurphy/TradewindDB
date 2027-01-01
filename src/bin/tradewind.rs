@@ -6,34 +6,44 @@ use std::ffi::OsString;
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::process::ExitCode;
 
-use tradewinddb::{Database, Prepared, QueryResult, Value};
+use tradewinddb::{Database, Options, Prepared, QueryResult, TableInfo, Value, ViewInfo};
 
 const USAGE: &str = "\
-usage: tradewind [--csv] [--] <database file>
+usage: tradewind [--csv] [--read-only] [--] <database file>
 
 Runs SQL statements, each ending with a semicolon, from standard input.
 Creates the database file if it doesn't exist.
 With --csv, rows are printed as CSV, and nothing else is.
+With --read-only, the file has to exist, and nothing can be changed.
 Put -- before a file name that starts with a dash.
+With --version, only the version is printed.
 ";
 
 const HELP: &str = "\
 Statements end with a semicolon, and can take up several lines.
 These are on a line of their own, without a semicolon:
-  .tables          lists the tables
+  .tables          lists the tables and views
   .indexes         lists the indexes
-  .schema [table]  shows how the tables and their indexes can be created
+  .schema [name]   shows how the tables with their indexes, and the views, can be created
   .mode csv        prints rows as CSV, and nothing else
   .mode table      prints rows as a table again
+  .backup <file>   copies the database to a new file
+  .compact         writes the database again without unused space
+  .dump            prints the database as SQL statements that make the same one again
+  .check           goes through the whole database to find damage
   .help            shows this
   .quit            leaves the shell
 ";
 
 fn main() -> ExitCode {
-    let (path, mode) = match parse_args(std::env::args_os().skip(1).collect()) {
-        Args::Open(path, mode) => (path, mode),
+    let (path, mode, options) = match parse_args(std::env::args_os().skip(1).collect()) {
+        Args::Open(path, mode, options) => (path, mode, options),
         Args::Help => {
             let _ = io::stdout().write_all(USAGE.as_bytes());
+            return ExitCode::SUCCESS;
+        }
+        Args::Version => {
+            let _ = writeln!(io::stdout(), "tradewind {}", env!("CARGO_PKG_VERSION"));
             return ExitCode::SUCCESS;
         }
         Args::Invalid => {
@@ -42,7 +52,7 @@ fn main() -> ExitCode {
         }
     };
     let mut errors = io::stderr();
-    let mut db = match Database::open(&path) {
+    let mut db = match options.open(&path) {
         Ok(db) => db,
         Err(e) => {
             let _ = writeln!(errors, "can't open {}: {e}", path.display());
@@ -88,8 +98,9 @@ fn main() -> ExitCode {
 
 #[derive(Debug, PartialEq)]
 enum Args {
-    Open(OsString, Mode),
+    Open(OsString, Mode, Options),
     Help,
+    Version,
     Invalid,
 }
 
@@ -102,14 +113,25 @@ enum Mode {
 }
 
 fn parse_args(args: Vec<OsString>) -> Args {
-    let (mode, args) = match args.as_slice() {
-        [flag, rest @ ..] if flag == "--csv" => (Mode::Csv, rest),
-        args => (Mode::Table, args),
-    };
+    let (mut mode, mut options) = (Mode::Table, Options::new());
+    let mut args = args.as_slice();
+    while let [flag, rest @ ..] = args {
+        if flag == "--csv" {
+            mode = Mode::Csv;
+        } else if flag == "--read-only" {
+            options = options.read_only(true);
+        } else {
+            break;
+        }
+        args = rest;
+    }
     match args {
-        [flag, path] if flag == "--" => Args::Open(path.clone(), mode),
+        [flag, path] if flag == "--" => Args::Open(path.clone(), mode, options),
         [flag] if flag == "--help" || flag == "-h" => Args::Help,
-        [path] if !path.as_encoded_bytes().starts_with(b"-") => Args::Open(path.clone(), mode),
+        [flag] if flag == "--version" || flag == "-V" => Args::Version,
+        [path] if !path.as_encoded_bytes().starts_with(b"-") => {
+            Args::Open(path.clone(), mode, options)
+        }
         _ => Args::Invalid,
     }
 }
@@ -192,8 +214,10 @@ fn run(
         };
 
         if is_blank(&splitter.text) && text.trim_start().starts_with('.') {
-            match command(db, text, &mut output, &mut mode) {
-                Ok(Done::Yes) => output.flush()?,
+            let result = command(db, text, &mut output, &mut mode);
+            output.flush()?;
+            match result {
+                Ok(Done::Yes) => {}
                 Ok(Done::Quit) => return Ok(end(db, true, errors) || interactive),
                 Err(Failure::Output(e)) => return Err(e),
                 Err(Failure::Message(message)) => {
@@ -274,7 +298,8 @@ enum Failure {
 
 impl From<tradewinddb::Error> for Failure {
     fn from(e: tradewinddb::Error) -> Failure {
-        Failure::Message(e.to_string())
+        // It can have names and values from the database.
+        Failure::Message(escape_lines(&e.to_string()))
     }
 }
 
@@ -353,24 +378,65 @@ fn command(
         [".mode", "csv"] => *mode = Mode::Csv,
         [".mode", "table"] => *mode = Mode::Table,
         [".tables"] => {
-            for table in db.tables()? {
-                writeln!(output, "{}", table.name)?;
+            let (tables, views) = definitions(db)?;
+            let tables = tables.into_iter().map(|table| table.name);
+            let mut names: Vec<_> = tables.collect();
+            names.extend(views.into_iter().map(|view| view.name));
+            names.sort_unstable();
+            for name in names {
+                writeln!(output, "{}", escape(&name))?;
             }
         }
         [".indexes"] => {
             for index in db.tables()?.iter().flat_map(|table| &table.indexes) {
-                writeln!(output, "{}", index.name)?;
+                writeln!(output, "{}", escape(&index.name))?;
             }
         }
-        [".schema"] => print_schema(output, &db.tables()?)?,
-        [".schema", name] => {
-            let mut tables = db.tables()?;
-            tables.retain(|table| table.name.eq_ignore_ascii_case(name));
-            if tables.is_empty() {
-                let name = escape(name);
-                return Err(Failure::Message(format!("there is no table '{name}'")));
+        [".backup", _, ..] => {
+            db.back_up(argument(line, ".backup"))?;
+            writeln!(output, "Database copied.")?;
+        }
+        [".dump"] => {
+            // Another program gets it as it is.
+            let problems = match io::stdout().is_terminal() {
+                true => db.dump(Escaped(&mut *output))?,
+                false => db.dump(&mut *output)?,
+            };
+            if !problems.is_empty() {
+                let message = "the database is damaged, and the end of the dump says where";
+                return Err(Failure::Message(message.into()));
             }
-            print_schema(output, &tables)?;
+        }
+        [".compact"] => {
+            db.compact()?;
+            writeln!(output, "Database compacted.")?;
+        }
+        [".check"] => {
+            let problems = db.check()?;
+            for problem in &problems {
+                writeln!(output, "{}", escape(&problem.message))?;
+            }
+            if problems.iter().any(|problem| !problem.is_harmless) {
+                return Err(Failure::Message("the database is damaged".into()));
+            }
+            writeln!(output, "No damage found.")?;
+        }
+        [".schema"] => {
+            let (tables, views) = definitions(db)?;
+            print_schema(output, &tables, &views)?;
+        }
+        [".schema", ..] => {
+            let name = argument(line, ".schema");
+            let (mut tables, mut views) = definitions(db)?;
+            tables.retain(|table| table.name.eq_ignore_ascii_case(&name));
+            views.retain(|view| view.name.eq_ignore_ascii_case(&name));
+            if tables.is_empty() && views.is_empty() {
+                let name = escape(&name);
+                return Err(Failure::Message(format!(
+                    "there is no table or view '{name}'"
+                )));
+            }
+            print_schema(output, &tables, &views)?;
         }
         _ => {
             return Err(Failure::Message(format!(
@@ -382,18 +448,44 @@ fn command(
     Ok(Done::Yes)
 }
 
-fn print_schema(output: &mut impl Write, tables: &[tradewinddb::TableInfo]) -> io::Result<()> {
-    for table in tables {
-        writeln!(output, "{};", table.sql)?;
-        for index in &table.indexes {
-            writeln!(output, "{};", index.sql)?;
+/// What follows a command: one name, which can have spaces, and be in quotes as in a
+/// statement.
+fn argument(line: &str, command: &str) -> String {
+    let name = line.trim()[command.len()..].trim();
+    let inner = name.strip_prefix('"').and_then(|n| n.strip_suffix('"'));
+    inner.map_or(name.to_string(), |inner| inner.replace("\"\"", "\""))
+}
+
+/// The tables and views as they are at one time.
+fn definitions(db: &mut Database) -> tradewinddb::Result<(Vec<TableInfo>, Vec<ViewInfo>)> {
+    match db.in_transaction() {
+        true => Ok((db.tables()?, db.views()?)),
+        false => db.transaction(|db| Ok((db.tables()?, db.views()?))),
+    }
+}
+
+fn print_schema(
+    output: &mut impl Write,
+    tables: &[TableInfo],
+    views: &[ViewInfo],
+) -> io::Result<()> {
+    // Another program gets it as it is, so that it creates the same again.
+    let for_terminal = io::stdout().is_terminal();
+    let tables = tables.iter().flat_map(|table| {
+        let indexes = table.indexes.iter().map(|index| &index.sql);
+        std::iter::once(&table.sql).chain(indexes)
+    });
+    for sql in tables.chain(views.iter().map(|view| &view.sql)) {
+        match for_terminal {
+            true => writeln!(output, "{};", escape_lines(sql))?,
+            false => writeln!(output, "{sql};")?,
         }
     }
     Ok(())
 }
 
-/// Divides input into statements at semicolons, ignoring those in strings
-/// and comments.
+/// Divides input into statements at semicolons, ignoring those in strings,
+/// names and comments.
 #[derive(Default)]
 struct Splitter {
     /// The statement so far.
@@ -408,6 +500,8 @@ enum State {
     /// Two quotes in a row leave a string and enter it again, which is as
     /// good as staying in it.
     Text,
+    /// In double quotes, which work in the same way.
+    Name,
     Comment,
 }
 
@@ -421,8 +515,11 @@ impl Splitter {
             match (&self.state, c) {
                 (State::Code, ';') => statements.push(std::mem::take(&mut self.text)),
                 (State::Code, '\'') => self.state = State::Text,
+                (State::Code, '"') => self.state = State::Name,
                 (State::Code, '-') if after_dash => self.state = State::Comment,
-                (State::Text, '\'') | (State::Comment, '\n') => self.state = State::Code,
+                (State::Text, '\'') | (State::Name, '"') | (State::Comment, '\n') => {
+                    self.state = State::Code;
+                }
                 _ => {}
             }
         }
@@ -443,13 +540,20 @@ fn print(output: &mut impl Write, result: &QueryResult) -> io::Result<()> {
         QueryResult::Begun => writeln!(output, "Transaction started."),
         QueryResult::Committed => writeln!(output, "Transaction committed."),
         QueryResult::RolledBack => writeln!(output, "Transaction rolled back."),
-        QueryResult::Created => writeln!(output, "Table created."),
+        QueryResult::TableCreated => writeln!(output, "Table created."),
+        QueryResult::TableAltered => writeln!(output, "Table altered."),
+        QueryResult::IndexAltered => writeln!(output, "Index altered."),
+        QueryResult::TableDropped => writeln!(output, "Table dropped."),
         QueryResult::IndexCreated => writeln!(output, "Index created."),
         QueryResult::IndexDropped => writeln!(output, "Index dropped."),
+        QueryResult::Reindexed => writeln!(output, "Index built again."),
+        QueryResult::ViewCreated => writeln!(output, "View created."),
+        QueryResult::ViewDropped => writeln!(output, "View dropped."),
         QueryResult::Inserted(count) => writeln!(output, "Inserted {}.", plural(*count)),
         QueryResult::Updated(count) => writeln!(output, "Updated {}.", plural(*count)),
         QueryResult::Deleted(count) => writeln!(output, "Deleted {}.", plural(*count)),
         QueryResult::Rows { columns, rows } => print_rows(output, columns, rows),
+        _ => writeln!(output, "Done."),
     }
 }
 
@@ -494,6 +598,28 @@ fn escape(text: &str) -> String {
         }
     }
     escaped
+}
+
+/// Does that with everything that is written to it, except for line breaks.
+struct Escaped<W>(W);
+
+impl<W: Write> Write for Escaped<W> {
+    /// To be called with whole characters.
+    fn write(&mut self, text: &[u8]) -> io::Result<usize> {
+        let escaped = escape_lines(&String::from_utf8_lossy(text));
+        self.0.write_all(escaped.as_bytes())?;
+        Ok(text.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
+/// Does that in each line of a longer text.
+fn escape_lines(text: &str) -> String {
+    let lines: Vec<_> = text.split('\n').map(escape).collect();
+    lines.join("\n")
 }
 
 fn print_row(output: &mut impl Write, cells: &[String], widths: &[usize]) -> io::Result<()> {
@@ -560,22 +686,21 @@ mod tests {
     #[test]
     fn arguments() {
         let parse = |args: &[&str]| parse_args(args.iter().map(OsString::from).collect());
-        assert_eq!(parse(&["a.db"]), Args::Open("a.db".into(), Mode::Table));
-        assert_eq!(
-            parse(&["--csv", "a.db"]),
-            Args::Open("a.db".into(), Mode::Csv)
-        );
-        assert_eq!(
-            parse(&["--csv", "--", "--csv"]),
-            Args::Open("--csv".into(), Mode::Csv)
-        );
-        assert_eq!(
-            parse(&["--", "--help"]),
-            Args::Open("--help".into(), Mode::Table)
-        );
+        let open = |path: &str, mode| Args::Open(path.into(), mode, Options::new());
+        assert_eq!(parse(&["a.db"]), open("a.db", Mode::Table));
+        assert_eq!(parse(&["--csv", "a.db"]), open("a.db", Mode::Csv));
+        assert_eq!(parse(&["--csv", "--", "--csv"]), open("--csv", Mode::Csv));
+        assert_eq!(parse(&["--", "--help"]), open("--help", Mode::Table));
+        let read_only = Options::new().read_only(true);
+        for args in [["--csv", "--read-only", "a"], ["--read-only", "--csv", "a"]] {
+            let expected = Args::Open("a".into(), Mode::Csv, read_only.clone());
+            assert_eq!(parse(&args), expected);
+        }
         assert_eq!(parse(&["--help"]), Args::Help);
         assert_eq!(parse(&["-h"]), Args::Help);
-        for args in [&[][..], &["--version"], &["--"], &["a", "b"]] {
+        assert_eq!(parse(&["--version"]), Args::Version);
+        assert_eq!(parse(&["-V"]), Args::Version);
+        for args in [&[][..], &["--versions"], &["--"], &["a", "b"]] {
             assert_eq!(parse(args), Args::Invalid, "{args:?}");
         }
     }

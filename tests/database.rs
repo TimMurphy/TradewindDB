@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use tradewinddb::{
-    Database, Error, FromValue, Interrupter, Prepared, QueryResult, Row, Rows, Value,
+    Database, Date, Error, FromValue, Interrupter, Prepared, QueryResult, Row, Rows, Timestamp,
+    Value,
 };
 
 /// A path for a test's database, deleted when dropped.
@@ -72,7 +73,7 @@ fn rows(db: &mut Database, sql: &str) -> Vec<Vec<Value>> {
 fn sample(file: &TempFile) -> Database {
     let mut db = file.open();
     let created = db.execute("CREATE TABLE t (id INTEGER NOT NULL, name TEXT, ok BOOLEAN)");
-    assert_eq!(created.unwrap(), QueryResult::Created);
+    assert_eq!(created.unwrap(), QueryResult::TableCreated);
     let inserted = db.execute(
         "INSERT INTO t VALUES (1, 'one', TRUE), (2, 'two', FALSE), (3, NULL, NULL), (-4, '', TRUE)",
     );
@@ -199,7 +200,7 @@ fn expressions_have_the_right_values() {
         );
     }
     for (expr, expected) in [
-        ("1 + 'a'", "'+' needs INTEGER, but was given TEXT"),
+        ("1 + 'a'", "'+' needs a number, but was given TEXT"),
         ("1 || 'a'", "'||' needs TEXT, but was given INTEGER"),
         ("1 IN (1, 'a')", "INTEGER can't be compared with TEXT"),
         (
@@ -755,6 +756,362 @@ fn indexes_can_be_created_and_dropped() {
 }
 
 #[test]
+fn names_can_be_in_quotes() {
+    let file = TempFile::new("quoted-names");
+    let mut db = file.open();
+    let create = r#"CREATE TABLE "My ""table"", é;" ("select" INTEGER PRIMARY KEY, "A b" TEXT, c INTEGER, "1" DATE)"#;
+    db.execute(create).unwrap();
+    db.execute(r#"CREATE INDEX "the index" ON "my ""table"", é;" ("a b", C)"#)
+        .unwrap();
+    // `c` and `C` are the same, and so are "c" and "C".
+    db.execute(r#"INSERT INTO "MY ""table"", é;" ("C", "SELECT", "a B") VALUES (3, 1, 'x')"#)
+        .unwrap();
+    let sql = r#"SELECT t."select", "a b" "from", "c" + 1, "A B"||'"' FROM "my ""table"", é;" AS t WHERE "t".c = 3"#;
+    let QueryResult::Rows {
+        columns,
+        rows: found,
+    } = db.execute(sql).unwrap()
+    else {
+        unreachable!()
+    };
+    assert_eq!(columns, ["select", "from", "\"c\" + 1", "\"A B\"||'\"'"]);
+    assert_eq!(found, [[int(1), text("x"), int(4), text("x\"")]]);
+    let sql = r#"WITH "with" AS (SELECT 1 "order") SELECT "order" FROM "with""#;
+    assert_eq!(rows(&mut db, sql), [[int(1)]]);
+
+    // A column without a name of its own has capital letters as it was written.
+    for sql in [
+        "SELECT \"COUNT(*)\" FROM (SELECT COUNT(*) FROM (SELECT 1) y) x",
+        "SELECT COUNT(*) FROM (SELECT 1) y ORDER BY \"count(*)\"",
+        "SELECT x.\"Count(*)\" FROM (SELECT COUNT(*) FROM (SELECT 1) y) x",
+    ] {
+        assert_eq!(rows(&mut db, sql), [[int(1)]]);
+    }
+
+    // What creates the table again has quotes where they are needed.
+    let tables = db.tables().unwrap();
+    assert_eq!(tables[0].name, "my \"table\", é;");
+    let sql = "CREATE TABLE \"my \"\"table\"\", é;\" (\n  \"select\" INTEGER PRIMARY KEY,\n  \
+               \"a b\" TEXT,\n  c INTEGER,\n  \"1\" DATE\n)";
+    assert_eq!(tables[0].sql, sql);
+    let index = "CREATE INDEX \"the index\" ON \"my \"\"table\"\", é;\" (\"a b\", c)";
+    assert_eq!(tables[0].indexes[0].sql, index);
+    db.execute(r#"DROP TABLE "my ""table"", é;""#).unwrap();
+    db.execute(sql).unwrap();
+    db.execute(index).unwrap();
+    assert_eq!(db.tables().unwrap(), tables);
+
+    for (sql, expected) in [
+        (r#"SELECT "x"#, "name is not closed"),
+        (r#"SELECT 1 AS """#, "a name can't be empty"),
+        (r#"SELECT 1 "x"y"#, "expected FROM"),
+    ] {
+        match db.execute(sql) {
+            Err(Error::Syntax { message, .. }) => assert!(message.contains(expected), "{message}"),
+            other => panic!("{sql}: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn columns_can_have_defaults() {
+    let file = TempFile::new("defaults");
+    let mut db = file.open();
+    db.execute(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER DEFAULT -5 NOT NULL, b TEXT NOT NULL
+         DEFAULT 'it''s', c DECIMAL(5, 2) DEFAULT (1 + 1) UNIQUE, d TIMESTAMP DEFAULT
+         CURRENT_TIMESTAMP, e DATE DEFAULT (CURRENT_DATE + 1), f REAL)",
+    )
+    .unwrap();
+    let sql = "CREATE TABLE t (\n  id INTEGER PRIMARY KEY,\n  a INTEGER DEFAULT -5 NOT NULL,\n  \
+               b TEXT DEFAULT 'it''s' NOT NULL,\n  c DECIMAL(5, 2) DEFAULT (1 + 1) UNIQUE,\n  \
+               d TIMESTAMP DEFAULT CURRENT_TIMESTAMP,\n  e DATE DEFAULT (CURRENT_DATE + 1),\n  \
+               f REAL\n)";
+    for _ in 0..2 {
+        assert_eq!(db.tables().unwrap()[0].sql, sql);
+        db.close().unwrap();
+        db = file.open();
+    }
+
+    db.execute("INSERT INTO t (id) VALUES (1)").unwrap();
+    db.execute("INSERT INTO t (c, id) SELECT 7, 2").unwrap();
+    db.execute("INSERT INTO t VALUES (3, 1, DEFAULT, 3, DEFAULT, DEFAULT, DEFAULT)")
+        .unwrap();
+    let found = rows(&mut db, "SELECT id, a, b, c, f FROM t ORDER BY id");
+    let decimal = |s: &str| Value::Decimal(s.parse().unwrap());
+    let its = || text("it's");
+    assert_eq!(
+        found,
+        [
+            [int(1), int(-5), its(), decimal("2.00"), Value::Null],
+            [int(2), int(-5), its(), decimal("7.00"), Value::Null],
+            [int(3), int(1), its(), decimal("3.00"), Value::Null],
+        ]
+    );
+    let sql = "SELECT COUNT(*) FROM t WHERE e - CURRENT_DATE BETWEEN 0 AND 1
+               AND d <= CURRENT_TIMESTAMP AND EXTRACT(YEAR FROM d) > 2000";
+    assert_eq!(rows(&mut db, sql), [[int(3)]]);
+
+    db.execute("UPDATE t SET b = DEFAULT, a = DEFAULT, f = DEFAULT WHERE id = 3")
+        .unwrap();
+    let found = rows(&mut db, "SELECT a, b, f FROM t WHERE id = 3");
+    assert_eq!(found, [[int(-5), its(), Value::Null]]);
+    // The time is the same in the whole statement.
+    let insert = Prepared::new(
+        "INSERT INTO t (id, c) VALUES (?, 10), (?, 11) RETURNING d, CURRENT_TIMESTAMP",
+    )
+    .unwrap();
+    for ids in [[4, 5], [6, 7]] {
+        let result = db.execute_with(&insert, &ids.map(Value::Integer)).unwrap();
+        let QueryResult::Rows { rows, .. } = result else {
+            unreachable!()
+        };
+        assert!(rows.iter().flatten().all(|time| *time == rows[0][0]));
+        db.execute("DELETE FROM t WHERE id > 3").unwrap();
+    }
+    let sql = "UPDATE t SET d = DEFAULT WHERE id = 1 RETURNING d = CURRENT_TIMESTAMP";
+    assert_eq!(rows(&mut db, sql), [[Value::Boolean(true)]]);
+
+    db.execute("CREATE TABLE u (a INTEGER DEFAULT 4, b TEXT)")
+        .unwrap();
+    let sql = "INSERT INTO u DEFAULT VALUES RETURNING *";
+    assert_eq!(rows(&mut db, sql), [[int(4), Value::Null]]);
+
+    for (sql, expected) in [
+        (
+            "CREATE TABLE v (a INTEGER DEFAULT 'x')",
+            "column 'a' needs INTEGER",
+        ),
+        (
+            "CREATE TABLE v (a INTEGER DEFAULT a)",
+            "can't refer to a column",
+        ),
+        (
+            "CREATE TABLE v (a INTEGER DEFAULT (SELECT 1))",
+            "can't have a query",
+        ),
+        ("CREATE TABLE v (a INTEGER DEFAULT 1 / 0)", "expected"),
+        ("CREATE TABLE v (a INTEGER DEFAULT (1 / 0))", "zero"),
+        ("CREATE TABLE v (a INTEGER DEFAULT COUNT(*))", "COUNT"),
+        (
+            "CREATE TABLE v (a DECIMAL(2, 1) DEFAULT 100)",
+            "DECIMAL(2, 1)",
+        ),
+        (
+            "CREATE TABLE v (a INTEGER DEFAULT ?)",
+            "can't have parameters",
+        ),
+        ("SELECT DEFAULT", "expected"),
+        ("UPDATE t SET a = DEFAULT + 1", "expected the end"),
+        ("INSERT INTO u (a) DEFAULT VALUES", "expected VALUES"),
+    ] {
+        let error = db.execute(sql).unwrap_err().to_string();
+        assert!(error.contains(expected), "{sql}: {error}");
+    }
+}
+
+#[test]
+fn tables_can_be_altered() {
+    let file = TempFile::new("alter-table");
+    let mut db = sample(&file);
+    let altered = db.execute("ALTER TABLE t ADD COLUMN depth DECIMAL(4, 1) DEFAULT 1.5 NOT NULL");
+    assert_eq!(altered.unwrap(), QueryResult::TableAltered);
+    db.execute("ALTER TABLE t ADD note TEXT").unwrap();
+    db.execute("INSERT INTO t (id, note) VALUES (5, 'new')")
+        .unwrap();
+    db.execute("UPDATE t SET note = 'changed' WHERE id = 1")
+        .unwrap();
+    db.execute("ALTER TABLE t DROP COLUMN name").unwrap();
+    db.execute("ALTER TABLE t RENAME COLUMN ok TO fine")
+        .unwrap();
+    db.execute("ALTER TABLE t RENAME id TO number").unwrap();
+    db.execute("ALTER TABLE t RENAME TO ships").unwrap();
+    db.execute("CREATE INDEX i ON ships (depth, number)")
+        .unwrap();
+    let altered = db.execute("ALTER INDEX i RENAME TO depths");
+    assert_eq!(altered.unwrap(), QueryResult::IndexAltered);
+
+    for _ in 0..2 {
+        let decimal = Value::Decimal("1.5".parse().unwrap());
+        let yes = Value::Boolean(true);
+        let QueryResult::Rows {
+            columns,
+            rows: found,
+        } = db
+            .execute("SELECT * FROM ships WHERE number <> 2 ORDER BY number")
+            .unwrap()
+        else {
+            unreachable!()
+        };
+        assert_eq!(columns, ["number", "fine", "depth", "note"]);
+        assert_eq!(
+            found,
+            [
+                [int(-4), yes.clone(), decimal.clone(), Value::Null],
+                [int(1), yes, decimal.clone(), text("changed")],
+                [int(3), Value::Null, decimal.clone(), Value::Null],
+                [int(5), Value::Null, decimal, text("new")],
+            ]
+        );
+        let sql = "SELECT x.c, s.number FROM ships s (a, b, c) JOIN ships x (a, b, c) ON s.a = x.a WHERE s.a = 1";
+        assert!(db.execute(sql).is_err());
+        let sql = "SELECT x.c, COUNT(*) FROM ships s (a, b, c) JOIN ships x (a, b, c) ON s.c = x.c GROUP BY x.c";
+        assert_eq!(rows(&mut db, sql)[0][1], int(25));
+        db.close().unwrap();
+        db = file.open();
+    }
+    let sql = "INSERT INTO ships VALUES (6, TRUE, 2, 'all') RETURNING *";
+    assert_eq!(rows(&mut db, sql)[0].len(), 4);
+    let info = db.tables().unwrap().remove(0);
+    assert_eq!(
+        info.sql,
+        "CREATE TABLE ships (\n  number INTEGER NOT NULL,\n  fine BOOLEAN,\n  \
+         depth DECIMAL(4, 1) DEFAULT 1.5 NOT NULL,\n  note TEXT\n)"
+    );
+    assert_eq!(
+        info.indexes[0].sql,
+        "CREATE INDEX depths ON ships (depth, number)"
+    );
+
+    db.execute("CREATE TABLE u (a INTEGER PRIMARY KEY, b TEXT UNIQUE, c DATE)")
+        .unwrap();
+    db.execute("CREATE INDEX dates ON u (c)").unwrap();
+    for (sql, expected) in [
+        (
+            "ALTER TABLE missing ADD a INTEGER",
+            "there is no table 'missing'",
+        ),
+        ("ALTER TABLE ships RENAME TO u", "table 'u' already exists"),
+        ("ALTER TABLE u RENAME TO u", "table 'u' already exists"),
+        ("ALTER TABLE u RENAME a TO b", "already has a column 'b'"),
+        ("ALTER TABLE u RENAME x TO y", "has no column 'x'"),
+        ("ALTER TABLE u ADD a TEXT", "already has a column 'a'"),
+        (
+            "ALTER TABLE u ADD d INTEGER PRIMARY KEY",
+            "more than one primary key",
+        ),
+        ("ALTER TABLE u ADD d INTEGER DEFAULT 'x'", "needs INTEGER"),
+        (
+            "ALTER TABLE u ADD d TEXT DEFAULT ?",
+            "can't have parameters",
+        ),
+        ("ALTER TABLE u DROP a", "because a key has it"),
+        ("ALTER TABLE u DROP b", "because a key has it"),
+        ("ALTER TABLE u DROP c", "because index 'dates' has it"),
+        ("ALTER TABLE u DROP d", "has no column 'd'"),
+        (
+            "ALTER TABLE ships ADD d TEXT NOT NULL",
+            "it can't be NULL and has no default",
+        ),
+        (
+            "ALTER TABLE ships ADD d TEXT DEFAULT 'x' UNIQUE",
+            "it is a key",
+        ),
+        ("ALTER TABLE ships SET d", "expected RENAME, ADD or DROP"),
+        (
+            "ALTER INDEX dates RENAME TO depths",
+            "index 'depths' already exists",
+        ),
+        (
+            "ALTER INDEX missing RENAME TO x",
+            "there is no index 'missing'",
+        ),
+    ] {
+        let error = db.execute(sql).unwrap_err().to_string();
+        assert!(error.contains(expected), "{sql}: {error}");
+    }
+    db.execute("CREATE TABLE one (a INTEGER)").unwrap();
+    let error = db.execute("ALTER TABLE one DROP a").unwrap_err();
+    assert!(error.to_string().contains("the only one"), "{error}");
+
+    // Tables can trade names.
+    for sql in [
+        "BEGIN",
+        "ALTER TABLE u RENAME TO other",
+        "ALTER TABLE ships RENAME TO u",
+        "ALTER TABLE other RENAME TO ships",
+        "INSERT INTO ships VALUES (1, 'x', NULL)",
+        "ALTER TABLE ships ADD d INTEGER DEFAULT 7",
+        "UPDATE ships SET b = 'y'",
+        "COMMIT",
+    ] {
+        db.execute(sql).unwrap();
+    }
+    assert_eq!(rows(&mut db, "SELECT COUNT(*) FROM u"), [[int(6)]]);
+    let found = rows(&mut db, "SELECT * FROM ships WHERE b = 'y'");
+    assert_eq!(found, [[int(1), text("y"), Value::Null, int(7)]]);
+}
+
+#[test]
+fn tables_can_be_dropped() {
+    let file = TempFile::new("drop-table");
+    let mut db = sample(&file);
+    db.execute("CREATE INDEX names ON t (name)").unwrap();
+    let missing = |db: &mut Database, sql: &str| match db.execute(sql) {
+        Err(Error::Semantic(reason)) => assert!(reason.contains("there is no"), "{reason}"),
+        other => panic!("{sql}: {other:?}"),
+    };
+    assert_eq!(
+        db.execute("DROP TABLE t").unwrap(),
+        QueryResult::TableDropped
+    );
+    missing(&mut db, "SELECT * FROM t");
+    missing(&mut db, "DROP TABLE t");
+    missing(&mut db, "DROP INDEX names");
+
+    let create = "CREATE TABLE IF NOT EXISTS t (a INTEGER PRIMARY KEY)";
+    for _ in 0..2 {
+        assert_eq!(db.execute(create).unwrap(), QueryResult::TableCreated);
+        let sql = "CREATE INDEX IF NOT EXISTS names ON t (a)";
+        assert_eq!(db.execute(sql).unwrap(), QueryResult::IndexCreated);
+    }
+    db.execute("INSERT INTO t VALUES (1), (2)").unwrap();
+    db.close().unwrap();
+
+    let mut db = file.open();
+    for sql in [
+        "BEGIN",
+        "INSERT INTO t VALUES (3)",
+        "DROP TABLE t",
+        "CREATE TABLE t (b TEXT UNIQUE)",
+        "INSERT INTO t VALUES ('x')",
+        "DROP TABLE t",
+        "CREATE TABLE t (b TEXT UNIQUE)",
+        "INSERT INTO t VALUES ('y')",
+        "CREATE TABLE u (a INTEGER)",
+        "INSERT INTO u VALUES (1)",
+        "DROP TABLE u",
+    ] {
+        db.execute(sql).unwrap();
+    }
+    assert_eq!(rows(&mut db, "SELECT * FROM t"), [[text("y")]]);
+    missing(&mut db, "SELECT * FROM u");
+    db.execute("ROLLBACK").unwrap();
+    assert_eq!(rows(&mut db, "SELECT * FROM t"), [[int(1)], [int(2)]]);
+    db.execute("DROP INDEX names").unwrap();
+
+    for sql in [
+        "BEGIN",
+        "DROP TABLE t",
+        "CREATE TABLE t (b TEXT UNIQUE)",
+        "INSERT INTO t VALUES ('y')",
+        "COMMIT",
+    ] {
+        db.execute(sql).unwrap();
+    }
+    db.close().unwrap();
+    let mut db = file.open();
+    assert_eq!(rows(&mut db, "SELECT * FROM t"), [[text("y")]]);
+    for _ in 0..2 {
+        let dropped = db.execute("DROP TABLE IF EXISTS t").unwrap();
+        assert_eq!(dropped, QueryResult::TableDropped);
+        let dropped = db.execute("DROP INDEX IF EXISTS i").unwrap();
+        assert_eq!(dropped, QueryResult::IndexDropped);
+    }
+    assert!(db.tables().unwrap().is_empty());
+}
+
+#[test]
 fn only_drop_index_can_be_part_of_a_transaction() {
     let file = TempFile::new("indexes-transaction");
     let mut db = sample(&file);
@@ -776,6 +1133,160 @@ fn only_drop_index_can_be_part_of_a_transaction() {
 
     db.execute("BEGIN").unwrap();
     let result = db.execute("CREATE INDEX i ON t (id)");
+    assert!(matches!(result, Err(Error::Semantic(_))), "{result:?}");
+    assert!(matches!(db.execute("COMMIT"), Err(Error::Aborted)));
+}
+
+#[test]
+fn databases_can_be_copied_and_compacted() {
+    let file = TempFile::new("original");
+    let copy = TempFile::new("a copy");
+    let mut db = sample(&file);
+    let all = "SELECT * FROM t ORDER BY id";
+    let before = rows(&mut db, all);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let private = std::fs::Permissions::from_mode(0o600);
+        std::fs::set_permissions(&file, private).unwrap();
+    }
+    db.back_up(&copy).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |file: &TempFile| std::fs::metadata(file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&copy), 0o600);
+        // Also what new files usually don't get.
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o666)).unwrap();
+        let open = TempFile::new("an open copy");
+        db.back_up(&open).unwrap();
+        assert_eq!(mode(&open), 0o666);
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    // It isn't written over.
+    let result = db.back_up(&copy);
+    assert!(
+        matches!(&result, Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists),
+        "{result:?}"
+    );
+    db.execute("DELETE FROM t").unwrap();
+    db.execute("BEGIN").unwrap();
+    assert!(matches!(db.back_up("nowhere"), Err(Error::Semantic(_))));
+    assert!(matches!(db.compact(), Err(Error::Semantic(_))));
+    db.execute("ROLLBACK").unwrap();
+
+    let mut other = copy.open();
+    assert_eq!(rows(&mut other, all), before);
+    assert_eq!(other.check().unwrap(), []);
+    let values: Vec<_> = (0..2000)
+        .map(|i| format!("({i}, 'name {i}', NULL)"))
+        .collect();
+    other
+        .execute(&format!("INSERT INTO t VALUES {}", values.join(", ")))
+        .unwrap();
+    other.execute("DELETE FROM t WHERE id > 20").unwrap();
+    let kept = rows(&mut other, all);
+    let size = |file: &TempFile| std::fs::metadata(file).unwrap().len();
+    let second = copy.open();
+    let full = {
+        drop(other);
+        drop(second);
+        size(&copy)
+    };
+    let mut other = copy.open();
+    let mut second = copy.open();
+    assert!(matches!(other.compact(), Err(Error::InUse)));
+    second.close().unwrap();
+    other.compact().unwrap();
+    assert!(size(&copy) < full / 4, "{} of {full}", size(&copy));
+    second = copy.open();
+    assert_eq!(rows(&mut second, all), kept);
+    other
+        .execute("INSERT INTO t VALUES (9999, 'new', TRUE)")
+        .unwrap();
+    assert_eq!(rows(&mut second, all).len(), kept.len() + 1);
+    #[cfg(unix)]
+    for file in [&file, &copy] {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    other.close().unwrap();
+    second.close().unwrap();
+    assert_eq!(copy.open().check().unwrap(), []);
+
+    // A log that is there would be taken for one of the copy.
+    std::fs::remove_file(&copy).unwrap();
+    let mut log = std::ffi::OsString::from(copy.as_ref());
+    log.push("-log");
+    std::fs::write(&log, "something").unwrap();
+    let result = db.back_up(&copy);
+    assert!(result.is_err() && !copy.as_ref().exists(), "{result:?}");
+    std::fs::remove_file(&log).unwrap();
+    db.back_up(&copy).unwrap();
+}
+
+/// Tables and indexes from before they had numbers have their old root pages instead.
+#[test]
+fn old_databases_can_be_compacted() {
+    let file = TempFile::new("compact-version-5");
+    std::fs::write(&file, include_bytes!("data/version-5")).unwrap();
+    let mut db = file.open();
+    let read = |db: &mut Database| {
+        let tables = db.tables().unwrap();
+        let rows = tables.iter().map(|table| {
+            let name = &table.name;
+            rows(db, &format!("SELECT * FROM {name}"))
+        });
+        (rows.collect::<Vec<_>>(), tables.clone())
+    };
+    // Then there are fewer pages than the largest number that something has, which is its
+    // old root page. New numbers have to be larger.
+    db.execute("DROP TABLE ports").unwrap();
+    let before = read(&mut db);
+    for round in 0..3 {
+        db.compact().unwrap();
+        assert_eq!(read(&mut db), before);
+        db.execute(&format!("CREATE TABLE new{round} (a INTEGER PRIMARY KEY)"))
+            .unwrap();
+        assert_eq!(db.check().unwrap(), []);
+        db.close().unwrap();
+        db = file.open();
+        db.execute(&format!("DROP TABLE new{round}")).unwrap();
+    }
+}
+
+#[test]
+fn indexes_can_be_built_again() {
+    let file = TempFile::new("reindex");
+    let mut db = sample(&file);
+    db.execute("CREATE INDEX \"my index\" ON t (name)").unwrap();
+    db.execute("CREATE TABLE reindex (\"index\" INTEGER PRIMARY KEY, \"table\" INTEGER UNIQUE)")
+        .unwrap();
+    for sql in [
+        "REINDEX INDEX \"my index\"",
+        "reindex table T;",
+        "REINDEX TABLE reindex",
+    ] {
+        assert_eq!(db.execute(sql).unwrap(), QueryResult::Reindexed, "{sql}");
+    }
+    assert_eq!(db.check().unwrap(), []);
+    for sql in [
+        "REINDEX INDEX t",
+        "REINDEX TABLE \"my index\"",
+        "REINDEX INDEX \"REINDEX 3\"",
+    ] {
+        let result = db.execute(sql);
+        assert!(matches!(result, Err(Error::Semantic(_))), "{result:?}");
+    }
+    for sql in ["REINDEX t", "REINDEX", "REINDEX TABLE"] {
+        assert!(
+            matches!(db.execute(sql), Err(Error::Syntax { .. })),
+            "{sql}"
+        );
+    }
+    db.execute("BEGIN").unwrap();
+    let result = db.execute("REINDEX TABLE t");
     assert!(matches!(result, Err(Error::Semantic(_))), "{result:?}");
     assert!(matches!(db.execute("COMMIT"), Err(Error::Aborted)));
 }
@@ -1588,6 +2099,25 @@ fn prepared_statements_can_run_many_times() {
     assert_eq!(rows(&mut db, "SELECT COUNT(*) FROM t"), [[int(5)]]);
 }
 
+/// Losing this would break programs, and nothing else would notice.
+#[test]
+fn everything_can_be_moved_to_another_thread() {
+    fn is_send<T: Send + 'static>() {}
+    is_send::<Database>();
+    is_send::<Row>();
+    is_send::<QueryResult>();
+    is_send::<Error>();
+    is_send::<tradewinddb::Options>();
+    fn is_shared<T: Send + Sync + 'static>() {}
+    is_shared::<Prepared>();
+    is_shared::<Interrupter>();
+    is_shared::<Value>();
+    fn rows_are_send(rows: Rows<'static>) -> impl Send {
+        rows
+    }
+    let _ = rows_are_send;
+}
+
 #[test]
 fn threads_can_share_a_prepared_statement() {
     let file = TempFile::new("shared-prepared");
@@ -1744,7 +2274,7 @@ fn values_can_be_converted() {
         ),
         (
             message::<i64>(&row, "t"),
-            "type error: column 't': a value of type TEXT is not a number",
+            "type error: column 't': a value of type TEXT is not a whole number",
         ),
         (
             message::<String>(&row, "e"),
@@ -3168,11 +3698,2294 @@ fn a_file_of_version_5_is_upgraded() {
     db.execute("CREATE TABLE new (id INTEGER PRIMARY KEY)")
         .unwrap();
     drop(db);
-    assert_eq!(std::fs::read(&file).unwrap()[8], 6);
+    assert_eq!(std::fs::read(&file).unwrap()[8], 9);
     let mut db = file.open();
     let sql = "SELECT s.id, s.name FROM ships s JOIN ports p ON p.id = s.port ORDER BY s.id";
     assert_eq!(
         rows(&mut db, sql),
         [[int(1), text("one")], [int(4), text(&long)]]
+    );
+}
+
+fn real(number: f64) -> Value {
+    Value::Real(number)
+}
+
+#[test]
+fn real_numbers() {
+    let file = TempFile::new("real");
+    let mut db = file.open();
+    for (expr, expected) in [
+        ("1.5e0", real(1.5)),
+        ("-25e-1", real(-2.5)),
+        (".5E+1", real(5.0)),
+        ("1e0 + 1", real(2.0)),
+        ("1 / 2 + 1 / 2e0", real(0.5)),
+        ("-(1e0) * 0", real(0.0)),
+        ("7.5e0 % 2", real(1.5)),
+        ("1e-300 * 1e-300", real(0.0)),
+        ("ABS(-1e0)", real(1.0)),
+        (
+            "1 = 1e0 AND 1e0 IN (0, 1) AND 1 BETWEEN 5e-1 AND 15e-1",
+            true.into(),
+        ),
+        ("9007199254740993 = 9007199254740992e0", false.into()),
+        ("9007199254740993 > 9007199254740992e0", true.into()),
+        ("COALESCE(NULL, 1, 2e0)", real(1.0)),
+        ("CASE 1e0 WHEN 1 THEN 2 ELSE 1e-1 END", real(2.0)),
+        ("CASE WHEN FALSE THEN 2e0 END", Value::Null),
+        ("CAST(1 AS REAL)", real(1.0)),
+        (
+            "CAST(9007199254740993 AS REAL)",
+            real(9_007_199_254_740_992.0),
+        ),
+        ("CAST(25e-1 AS INTEGER)", int(3)),
+        ("CAST(-25e-1 AS INTEGER)", int(-3)),
+        ("CAST(' 12\n' AS INTEGER) + 1", int(13)),
+        ("CAST('1e3' AS REAL)", real(1000.0)),
+        ("CAST(1e3 AS TEXT) || CAST(-5 AS TEXT)", text("1000.0-5")),
+        ("CAST(1e100 AS TEXT)", text("1e100")),
+        ("CAST(CAST('True' AS BOOLEAN) AS TEXT)", text("TRUE")),
+        ("CAST(TRUE AS INTEGER) + CAST(5 AS INTEGER)", int(6)),
+        ("CAST(0 AS BOOLEAN)", false.into()),
+        ("CAST(NULL AS INTEGER) IS NULL", true.into()),
+    ] {
+        let found = rows(&mut db, &format!("SELECT {expr}"));
+        assert_eq!(found, [[expected]], "{expr}");
+    }
+    for (expr, expected) in [
+        ("1e0 / 0", "1.0 can't be divided by zero"),
+        ("1e0 % 0e0", "1.0 can't be divided by zero"),
+        ("-1e300 * 1e300", "-1e300 * 1e300 is out of range"),
+        (
+            "9007199254740993 + 1e0",
+            "9007199254740993 can't be a REAL without being rounded",
+        ),
+        (
+            "COALESCE(9007199254740993, 1e0)",
+            "9007199254740993 can't be a REAL",
+        ),
+        ("CAST(1e19 AS INTEGER)", "1e19 is out of range for INTEGER"),
+        (
+            "CAST('1.5' AS INTEGER)",
+            "'1.5' can't be converted to INTEGER",
+        ),
+        (
+            "CAST('yes' AS BOOLEAN)",
+            "'yes' can't be converted to BOOLEAN",
+        ),
+        ("CAST(TRUE AS REAL)", "BOOLEAN can't be converted to REAL"),
+        (
+            "SUBSTR('abc', 1e0)",
+            "SUBSTR needs INTEGER, but was given REAL",
+        ),
+        ("1e0 = '1'", "REAL can't be compared with TEXT"),
+        ("1e0 || '1'", "'||' needs TEXT, but was given REAL"),
+        ("1e999", "number 1e999 is out of range"),
+        ("1e", "invalid number '1e'"),
+        ("1.5e0x", "invalid number '1.5e0x'"),
+    ] {
+        let error = db.execute(&format!("SELECT {expr}")).unwrap_err();
+        assert!(error.to_string().contains(expected), "{expr}: {error}");
+    }
+
+    db.execute_script(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, r REAL);
+         CREATE INDEX i ON t (r);
+         INSERT INTO t VALUES (1, 1), (2, -15e-1), (3, 1e300), (4, NULL), (5, 0e0), (6, 1 / 3e0)",
+    )
+    .unwrap();
+    for bad in ["(7, '1')", "(1e0, 1)", "(7, 9007199254740993)"] {
+        assert!(db.execute(&format!("INSERT INTO t VALUES {bad}")).is_err());
+    }
+    for number in [f64::NAN, f64::INFINITY] {
+        let result = db.execute_with("INSERT INTO t (id, r) VALUES (7, ?)", &[real(number)]);
+        assert!(matches!(result, Err(Error::Type(_))), "{result:?}");
+    }
+    db.execute("UPDATE t SET r = id - 7 WHERE id = 5").unwrap();
+    db.execute_with("INSERT INTO t VALUES (7, ?)", &[real(-0.0)])
+        .unwrap();
+    drop(db);
+    let mut db = file.open();
+    let expected = [
+        None,
+        Some(-2.0),
+        Some(-1.5),
+        Some(0.0),
+        Some(1.0 / 3.0),
+        Some(1.0),
+        Some(1e300),
+    ];
+    let expected = expected.map(|r| [r.map_or(Value::Null, real)]);
+    assert_eq!(rows(&mut db, "SELECT r FROM t ORDER BY r"), expected);
+    for (condition, ids) in [
+        ("r = 1", vec![1]),
+        ("r < 0", vec![5, 2]),
+        ("r >= -2 AND r <= 1", vec![5, 2, 7, 6, 1]),
+        ("r > 9223372036854775807", vec![3]),
+        ("r IN (1, -15e-1)", vec![2, 1]),
+        ("r IN (SELECT id FROM t)", vec![1]),
+        ("id = 2e0", vec![2]),
+        ("id = 25e-1", vec![]),
+        ("id > 55e-1 AND id < 1e300", vec![7, 6]),
+        ("id <= 15e-1 AND id >= -1e300", vec![1]),
+        ("id IN (SELECT r FROM t)", vec![1]),
+        ("id < -1e300 OR id > 1e300", vec![]),
+    ] {
+        let found = rows(
+            &mut db,
+            &format!("SELECT id FROM t WHERE {condition} ORDER BY r"),
+        );
+        let ids: Vec<_> = ids.into_iter().map(|id| vec![int(id)]).collect();
+        assert_eq!(found, ids, "{condition}");
+    }
+    let plan = rows(&mut db, "EXPLAIN SELECT * FROM t WHERE id = 2e0");
+    assert!(plan[0][0].to_string().contains("the key (id)"), "{plan:?}");
+    let found = rows(
+        &mut db,
+        "SELECT SUM(r), MIN(r), COUNT(DISTINCT r), SUM(id) FROM t WHERE r < 1e9 AND r <> 1 / 3e0",
+    );
+    assert_eq!(found, [[real(-2.5), real(-2.0), int(4), int(15)]]);
+    let found = rows(
+        &mut db,
+        "SELECT 1 UNION SELECT 1e0 UNION SELECT NULL ORDER BY 1",
+    );
+    assert_eq!(found, [[Value::Null], [real(1.0)]]);
+    let found = rows(&mut db, "SELECT 2 INTERSECT SELECT 2e0");
+    assert_eq!(found, [[real(2.0)]]);
+    assert!(
+        db.execute("SELECT SUM(r) * 0 + SUM(r * 1e300) FROM t")
+            .is_err()
+    );
+
+    // A NULL from the query around it keeps its type.
+    let sql = "SELECT (SELECT COALESCE(x.r, 1)) / 2 FROM t x WHERE id = 4";
+    assert_eq!(rows(&mut db, sql), [[real(0.5)]]);
+    let result = db.execute_with("SELECT CAST(? AS TEXT)", &[real(-0.0)]);
+    let Ok(QueryResult::Rows { rows, .. }) = result else {
+        panic!("{result:?}");
+    };
+    assert_eq!(rows, [[text("0.0")]]);
+
+    let QueryResult::Rows { rows, .. } = db.execute("SELECT 15e-1, 2").unwrap() else {
+        panic!()
+    };
+    let read = |place: usize| <f64 as tradewinddb::FromValue>::from_value(&rows[0][place]);
+    assert_eq!((read(0).unwrap(), read(1).unwrap()), (1.5, 2.0));
+}
+
+fn decimal(number: &str) -> Value {
+    Value::Decimal(number.parse().unwrap())
+}
+
+#[test]
+fn exact_numbers() {
+    let file = TempFile::new("decimal");
+    let mut db = file.open();
+    // As texts, because 1.5 and 1.50 are equal.
+    for (expr, expected) in [
+        ("12.50", "12.50"),
+        ("-.5", "-0.5"),
+        ("0.1 + 0.2", "0.3"),
+        ("1.50 + 1", "2.50"),
+        ("1 - 0.001", "0.999"),
+        ("-(1.5) * 2.00", "-3.000"),
+        ("10 / 4.0", "2.5"),
+        ("2 / 3.0", "0.6666666666666667"),
+        ("7.5 % 2", "1.5"),
+        ("1 / 2 + 0.5", "0.5"),
+        ("1.5 + 1e0", "2.5"),
+        ("ABS(-1.50)", "1.50"),
+        ("ROUND(2.345, 2)", "2.35"),
+        ("ROUND(-2.5)", "-3"),
+        ("ROUND(1234.5, -2)", "1200"),
+        ("ROUND(2.5, 3)", "2.5"),
+        ("ROUND(1250, -2)", "1300"),
+        ("ROUND(7, 2)", "7"),
+        ("ROUND(2.675e0, 2)", "2.68"),
+        ("ROUND(25e-1)", "3.0"),
+        ("ROUND(1e300, 2)", "1e300"),
+        ("ROUND(155e298, -299)", "1.6e300"),
+        ("ROUND(1e-300, 2)", "0.0"),
+        ("COALESCE(ROUND(1.5, NULL), 1)", "1"),
+        ("COALESCE(NULL, 1, 2.50)", "1"),
+        ("COALESCE(1.5, 2e0)", "1.5"),
+        ("CASE WHEN TRUE THEN 1.10 ELSE 2e0 END", "1.1"),
+        ("CAST(2.5 AS INTEGER)", "3"),
+        ("CAST(-2.45 AS DECIMAL(3, 1))", "-2.5"),
+        ("CAST(1 AS DECIMAL(3, 2))", "1.00"),
+        ("CAST(12.5 AS DECIMAL)", "13"),
+        ("CAST(0.1 AS REAL)", "0.1"),
+        ("CAST(1e-1 AS DECIMAL(20, 19))", "0.1000000000000000000"),
+        ("CAST(' 1.005 ' AS NUMERIC(3, 2))", "1.01"),
+        ("CAST('1e3' AS DECIMAL(4))", "1000"),
+        ("CAST(1e-300 AS DECIMAL(3, 2))", "0.00"),
+        (
+            "CAST('0.4999999999999999999999999999999999999999' AS DECIMAL)",
+            "0",
+        ),
+        (
+            "CAST(49e-39 AS DECIMAL(38, 37))",
+            "0.0000000000000000000000000000000000000",
+        ),
+    ] {
+        let found = rows(&mut db, &format!("SELECT CAST({expr} AS TEXT)"));
+        assert_eq!(found, [[text(expected)]], "{expr}");
+    }
+    for condition in [
+        "1.5 = 1.50",
+        "1 = 1.000 AND 1.1 > 1",
+        "0.1 = 1e-1",
+        "0.1 + 0.2 <> 1e-1 + 2e-1",
+        "3e0 IN (1, 3.0)",
+        "0.5 BETWEEN 1e-1 AND 5e-1",
+        "0.1 IN (SELECT 1e-1)",
+        "1e-1 IN (SELECT 0.1)",
+        "1e-1 NOT IN (SELECT 0.2 UNION SELECT 1)",
+        "CASE 0.1 WHEN 1e-1 THEN TRUE END",
+        "9223372036854775807 < 9223372036854775807.1",
+        "9007199254740993 IN (1e0, 9007199254740993.0)",
+        "0.1 NOT IN (0.10000000000000000001, 5e0)",
+        "0.1 IN (1e-1, 0.2)",
+        "0.1 NOT BETWEEN 0.10000000000000000001 AND 5e0",
+        "CASE 0.1 WHEN 5e0 THEN FALSE WHEN 0.10000000000000000001 THEN FALSE ELSE TRUE END",
+    ] {
+        let found = rows(&mut db, &format!("SELECT {condition}"));
+        assert_eq!(found, [[Value::Boolean(true)]], "{condition}");
+    }
+    for (expr, expected) in [
+        ("1.5 / 0", "1.5 can't be divided by zero"),
+        ("1 % 0.0", "1 can't be divided by zero"),
+        (
+            "99999999999999999999999999999999999999.5",
+            "has more than 38 digits",
+        ),
+        (
+            "1000000000000000000.1 * 1000000000000000000.1",
+            "has more than 38 digits",
+        ),
+        (
+            "CAST(99.95 AS DECIMAL(3, 1))",
+            "99.95 is out of range for DECIMAL(3, 1)",
+        ),
+        (
+            "CAST(1e40 AS DECIMAL(38))",
+            "1e40 is out of range for DECIMAL(38, 0)",
+        ),
+        (
+            "CAST('1,5' AS DECIMAL(3, 1))",
+            "'1,5' can't be converted to DECIMAL(3, 1)",
+        ),
+        (
+            "CAST(TRUE AS DECIMAL)",
+            "BOOLEAN can't be converted to DECIMAL(38, 0)",
+        ),
+        (
+            "CAST(1 AS DECIMAL(39))",
+            "expected the number of digits, from 1 to 38",
+        ),
+        (
+            "CAST(1 AS DECIMAL(3, 4))",
+            "expected the number of digits after the point, from 0 to 3",
+        ),
+        (
+            "SUBSTR('abc', 1.0)",
+            "SUBSTR needs INTEGER, but was given DECIMAL",
+        ),
+        (
+            "ROUND(1, 2, 3)",
+            "ROUND needs one or two numbers, but was given 3",
+        ),
+        (
+            "ROUND(9223372036854775807, -1)",
+            "ROUND(9223372036854775807, -1) is out of range",
+        ),
+    ] {
+        let error = db.execute(&format!("SELECT {expr}")).unwrap_err();
+        assert!(error.to_string().contains(expected), "{expr}: {error}");
+    }
+
+    db.execute_script(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, price DECIMAL(6, 2), r REAL);
+         CREATE INDEX i ON t (price);
+         INSERT INTO t VALUES (1, 1, 1e-1), (2, -15.255, 2), (3, 9999.994, 3), (4, NULL, 4.25),
+             (5, 0.1, 0.1)",
+    )
+    .unwrap();
+    for bad in ["9999.995", "10000", "1e0", "'1'"] {
+        let sql = format!("INSERT INTO t (id, price) VALUES (6, {bad})");
+        assert!(db.execute(&sql).is_err(), "{bad}");
+    }
+    db.execute("UPDATE t SET price = price / 3 WHERE id = 1")
+        .unwrap();
+    drop(db);
+    let mut db = file.open();
+    let sql = "SELECT CAST(price AS TEXT) FROM t WHERE price IS NOT NULL ORDER BY price";
+    let expected = ["-15.26", "0.10", "0.33", "9999.99"].map(|price| [text(price)]);
+    assert_eq!(rows(&mut db, sql), expected);
+    for (condition, ids) in [
+        ("price = 0.330", vec![1]),
+        ("price = 0.331", vec![]),
+        ("price < 0.331 AND price > -15.261", vec![2, 5, 1]),
+        ("price > 1e0", vec![3]),
+        ("price IN (1e-1, 0.33)", vec![5, 1]),
+        ("price IN (1, 2e0)", vec![]),
+        ("price BETWEEN 1e-1 AND 0.33", vec![5, 1]),
+        ("price BETWEEN 0 AND 33e-2", vec![5, 1]),
+        ("r IN (0.1, 2, 7.5)", vec![2, 5, 1]),
+        ("price >= 9999.991 OR price < 0", vec![2]),
+        ("price < 123456789", vec![2, 5, 1, 3]),
+        ("price > -123456789 AND price <= 0.10", vec![2, 5]),
+        ("price = r", vec![5]),
+        ("price IN (SELECT r FROM t)", vec![5]),
+        ("id IN (1.0, 2.5)", vec![1]),
+    ] {
+        let found = rows(
+            &mut db,
+            &format!("SELECT id FROM t WHERE {condition} ORDER BY price"),
+        );
+        let ids: Vec<_> = ids.into_iter().map(|id| vec![int(id)]).collect();
+        assert_eq!(found, ids, "{condition}");
+    }
+    let joined = rows(
+        &mut db,
+        "SELECT a.id, b.id FROM t a JOIN t b ON a.price = b.r",
+    );
+    assert_eq!(joined, [[int(5), int(1)], [int(5), int(5)]]);
+    let sql = "SELECT a.id FROM t a JOIN (SELECT r AS price FROM t) b USING (price)";
+    assert_eq!(rows(&mut db, sql).len(), 2);
+    let sql = "SELECT SUM(price), AVG(price), AVG(id), AVG(r), AVG(DISTINCT id / 2), MAX(price)
+        FROM t WHERE id <> 3 AND id <> 4";
+    let expected = [
+        decimal("-14.83"),
+        decimal("-4.943333333333333"),
+        real(8.0 / 3.0),
+        real(2.2 / 3.0),
+        real(1.0),
+        decimal("0.33"),
+    ];
+    assert_eq!(rows(&mut db, sql), [expected]);
+    assert_eq!(
+        rows(&mut db, "SELECT AVG(id) FROM t WHERE id > 9"),
+        [[Value::Null]]
+    );
+    let found = rows(
+        &mut db,
+        "SELECT 1 UNION SELECT 1.0 UNION SELECT 1.50 ORDER BY 1",
+    );
+    assert_eq!(found, [[decimal("1")], [decimal("1.5")]]);
+    // Numbers that are equal can be written differently.
+    let sql = "SELECT (SELECT CAST(t.x AS TEXT)) FROM (SELECT 1.5 AS x UNION ALL SELECT 1.50) t";
+    assert_eq!(rows(&mut db, sql), [[text("1.5")], [text("1.50")]]);
+    let sql = "SELECT CAST(1.50 AS TEXT) FROM t WHERE id = 1 GROUP BY CAST(1.5 AS TEXT)";
+    assert_eq!(rows(&mut db, sql), [[text("1.50")]]);
+    // What is left out of a sum can be too large for one.
+    db.execute_script(
+        "CREATE TABLE large (id INTEGER, d DECIMAL(38), r REAL);
+         INSERT INTO large VALUES (1, CAST('99999999999999999999999999999999999999' AS DECIMAL), 1e308),
+             (2, 1, 1e308), (3, -1, 0), (4, -5, 0)",
+    )
+    .unwrap();
+    let sql = "SELECT COUNT(d), COUNT(r), CAST(SUM(d) AS TEXT), CAST(AVG(d) AS TEXT) FROM large";
+    let expected = [
+        int(4),
+        int(4),
+        text("99999999999999999999999999999999999994"),
+        text("24999999999999999999999999999999999999"),
+    ];
+    assert_eq!(rows(&mut db, sql), [expected]);
+    for sql in ["SUM(d) FROM large WHERE id < 3", "SUM(r) FROM large"] {
+        let error = db.execute(&format!("SELECT {sql}")).unwrap_err();
+        assert!(matches!(error, Error::Arithmetic(_)), "{error}");
+    }
+
+    let tables: Vec<_> = db.tables().unwrap().into_iter().map(|t| t.sql).collect();
+    assert!(
+        tables.iter().any(|sql| sql.contains("price DECIMAL(6, 2)")),
+        "{tables:?}"
+    );
+
+    let price = tradewinddb::Decimal::new(125, 1).unwrap();
+    db.execute_with("INSERT INTO t (id, price) VALUES (7, ?)", &[price.into()])
+        .unwrap();
+    assert_eq!(
+        rows(&mut db, "SELECT price FROM t WHERE id = 7"),
+        [[decimal("12.50")]]
+    );
+}
+
+#[test]
+fn blobs_dates_and_times() {
+    let file = TempFile::new("times");
+    let mut db = file.open();
+    for (expr, expected) in [
+        ("X'00fF'", "X'00FF'"),
+        ("x''", "X''"),
+        ("X'01' || X'02' || X'0304'", "X'01020304'"),
+        ("LENGTH(X'0102')", "2"),
+        ("SUBSTR(X'010203', 2)", "X'0203'"),
+        ("SUBSTR(X'010203', 0, 2)", "X'01'"),
+        ("CAST('aé' AS BLOB)", "X'61C3A9'"),
+        ("CAST(' ' AS BLOB)", "X'20'"),
+        ("CAST(X'61C3A9' AS TEXT)", "aé"),
+        ("DATE '2027-01-31'", "2027-01-31"),
+        ("timestamp '2027-01-31'", "2027-01-31 00:00:00"),
+        (
+            "TIMESTAMP '2027-01-31T01:02:03.450Z'",
+            "2027-01-31 01:02:03.45",
+        ),
+        ("CAST(' 2027-01-31 ' AS DATE)", "2027-01-31"),
+        (
+            "CAST(DATE '2027-01-31' AS TIMESTAMP)",
+            "2027-01-31 00:00:00",
+        ),
+        ("CAST(TIMESTAMP '1969-12-31 23:59' AS DATE)", "1969-12-31"),
+        (
+            "CAST(TIMESTAMP '1969-12-31 23:59' AS TEXT)",
+            "1969-12-31 23:59:00",
+        ),
+        ("DATE '2027-02-28' + 1", "2027-03-01"),
+        ("1 + DATE '2028-02-28'", "2028-02-29"),
+        ("DATE '2027-01-01' - 1 - 1", "2026-12-30"),
+        ("DATE '2027-01-01' - DATE '2026-01-01' + 1", "366"),
+        ("2 * (DATE '2027-01-01' - DATE '2026-12-31')", "2"),
+        ("DATE '2027-01-01' + NULL", "NULL"),
+        ("NULL - DATE '2027-01-01'", "NULL"),
+        ("COALESCE(NULL - 1, DATE '2027-01-01')", "2027-01-01"),
+        ("COALESCE(DATE '2027-01-01' - NULL, 5)", "5"),
+        ("NULL || NULL || X'00'", "NULL"),
+        ("SUBSTR(NULL, 1, -1)", "NULL"),
+        ("CASE 'a' WHEN 'a' THEN X'00' END", "X'00'"),
+        ("EXTRACT(YEAR FROM DATE '2027-08-31')", "2027"),
+        ("EXTRACT(quarter FROM DATE '2027-08-31')", "3"),
+        ("EXTRACT(MONTH FROM DATE '2027-08-31')", "8"),
+        ("EXTRACT(DAY FROM DATE '2027-08-31')", "31"),
+        ("EXTRACT(DOW FROM DATE '2027-08-31')", "2"),
+        ("EXTRACT(DOY FROM DATE '2027-12-31')", "365"),
+        ("EXTRACT(HOUR FROM TIMESTAMP '1960-08-31 23:58:59.5')", "23"),
+        (
+            "EXTRACT(MINUTE FROM TIMESTAMP '1960-08-31 23:58:59.5')",
+            "58",
+        ),
+        (
+            "EXTRACT(SECOND FROM TIMESTAMP '1960-08-31 23:58:59.5')",
+            "59.500000",
+        ),
+        (
+            "EXTRACT(EPOCH FROM TIMESTAMP '1969-12-31 23:59:59.5')",
+            "-0.500000",
+        ),
+        ("EXTRACT(EPOCH FROM DATE '1970-01-02')", "86400.000000"),
+        ("EXTRACT(EPOCH FROM NULL)", "NULL"),
+        ("TO_TIMESTAMP(86400)", "1970-01-02 00:00:00"),
+        ("TO_TIMESTAMP(-0.5)", "1969-12-31 23:59:59.5"),
+        ("TO_TIMESTAMP(NULL)", "NULL"),
+        ("COALESCE(NULL, DATE '2027-01-01')", "2027-01-01"),
+    ] {
+        let found = value_of(&mut db, expr).unwrap_or_else(|e| panic!("{expr}: {e}"));
+        assert_eq!(found.to_string(), expected, "{expr}");
+    }
+    for condition in [
+        "X'01' < X'0100' AND X'FF' > X'01' AND X'01' = X'01'",
+        "DATE '2027-01-01' < DATE '2027-01-02'",
+        "TIMESTAMP '2027-01-01' = TIMESTAMP '2027-01-01 00:00'",
+        "DATE '2027-01-05' BETWEEN DATE '2027-01-01' AND DATE '2027-01-05'",
+        "CURRENT_TIMESTAMP = current_timestamp",
+        "CURRENT_DATE = CAST(CURRENT_TIMESTAMP AS DATE)",
+        "CURRENT_TIMESTAMP = (SELECT MAX(x.t) FROM (SELECT CURRENT_TIMESTAMP AS t) x)",
+    ] {
+        let found = value_of(&mut db, condition).unwrap();
+        assert_eq!(found, Value::Boolean(true), "{condition}");
+    }
+    for (expr, expected) in [
+        ("X'0'", "two digits for each byte"),
+        ("X'0g'", "two digits for each byte"),
+        ("X'00", "BLOB is not closed"),
+        ("DATE '2027-02-29'", "a DATE is written as"),
+        ("TIMESTAMP '2027-02-28 24:00'", "a TIMESTAMP is written as"),
+        ("CAST(X'FF' AS TEXT)", "isn't UTF-8"),
+        (
+            "CAST('2027-1-1' AS DATE)",
+            "'2027-1-1' can't be converted to DATE",
+        ),
+        ("CAST(1 AS DATE)", "INTEGER can't be converted to DATE"),
+        ("CAST(1 AS BLOB)", "INTEGER can't be converted to BLOB"),
+        ("X'00' || 'a'", "'||' needs BLOB, but was given TEXT"),
+        ("X'00' = 'a'", "BLOB can't be compared with TEXT"),
+        (
+            "DATE '2027-01-01' = '2027-01-01'",
+            "DATE can't be compared with TEXT",
+        ),
+        (
+            "DATE '2027-01-01' = TIMESTAMP '2027-01-01'",
+            "DATE can't be compared with TIMESTAMP",
+        ),
+        (
+            "DATE '2027-01-01' + 1.5",
+            "'+' needs a number, but was given DATE",
+        ),
+        (
+            "DATE '2027-01-01' * 2",
+            "'*' needs a number, but was given DATE",
+        ),
+        (
+            "1 - DATE '2027-01-01'",
+            "'-' needs a number, but was given DATE",
+        ),
+        ("DATE '9999-12-31' + 1", "9999-12-31 + 1 is out of range"),
+        ("DATE '2027-01-01' - 9223372036854775807", "is out of range"),
+        ("TO_TIMESTAMP(1000000000000)", "is out of range"),
+        (
+            "TO_TIMESTAMP(1e0)",
+            "TO_TIMESTAMP needs DECIMAL, but was given REAL",
+        ),
+        ("EXTRACT(HOUR FROM DATE '2027-01-01')", "a DATE has no HOUR"),
+        ("EXTRACT(HOUR FROM 5)", "EXTRACT needs DATE or TIMESTAMP"),
+        ("EXTRACT(WEEK FROM 5)", "expected one of YEAR, QUARTER"),
+        (
+            "LENGTH(5)",
+            "LENGTH needs TEXT or BLOB, but was given INTEGER",
+        ),
+    ] {
+        let error = value_of(&mut db, expr).unwrap_err().to_string();
+        assert!(error.contains(expected), "{expr}: {error}");
+    }
+
+    let QueryResult::Rows { columns, .. } = db
+        .execute("SELECT x'0aFF' , Date  '2027-01-31', CURRENT_date, EXTRACT(year from DATE '2027-01-31')")
+        .unwrap()
+    else {
+        panic!("no rows");
+    };
+    let expected = [
+        "x'0aFF'",
+        "Date '2027-01-31'",
+        "CURRENT_date",
+        "EXTRACT(year from DATE '2027-01-31')",
+    ];
+    assert_eq!(columns, expected);
+
+    // These are still names, unlike CURRENT_DATE.
+    db.execute_script(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, date DATE, timestamp TIMESTAMP, blob BLOB);
+         CREATE INDEX by_date ON t (date);
+         CREATE UNIQUE INDEX by_blob ON t (blob)",
+    )
+    .unwrap();
+    assert!(db.execute("CREATE TABLE u (current_date DATE)").is_err());
+    let insert = Prepared::new("INSERT INTO t VALUES (?, ?, ?, ?)").unwrap();
+    let time: Timestamp = "2027-01-02 03:04:05.678901".parse().unwrap();
+    for id in 0..30 {
+        let date = Date::from_days(20_000 - id).unwrap();
+        let bytes: Vec<u8> = vec![id as u8; 1 + 300 * id as usize % 900];
+        let values = [id.into(), date.into(), time.into(), bytes.into()];
+        db.execute_with(&insert, &values).unwrap();
+    }
+    for bad in ["'2027-01-01'", "1", "TIMESTAMP '2027-01-01'", "X'00'"] {
+        let result = db.execute(&format!("INSERT INTO t (id, date) VALUES (99, {bad})"));
+        assert!(matches!(result, Err(Error::Type(_))), "{bad}: {result:?}");
+    }
+    let result = db.execute("INSERT INTO t (id, blob) VALUES (99, X'00')");
+    assert!(matches!(result, Err(Error::Constraint(_))), "{result:?}");
+    drop(db);
+    let mut db = file.open();
+    let sql =
+        "SELECT id, blob, timestamp, date FROM t WHERE date BETWEEN ? - 1 AND ? ORDER BY date";
+    let date = Date::from_days(19_995).unwrap();
+    for row in db.query(sql, &[date.into(), date.into()]).unwrap() {
+        let row = row.unwrap();
+        let id: i64 = row.get(0).unwrap();
+        let found: Date = row.get("date").unwrap();
+        assert_eq!(i64::from(found.days()), 20_000 - id);
+        assert_eq!(row.get::<Timestamp>("timestamp").unwrap(), time);
+        assert_eq!(row.get::<Vec<u8>>("blob").unwrap()[0], id as u8);
+        assert!(row.get::<String>("blob").is_err() && row.get::<Date>("blob").is_err());
+    }
+    let plan = rows(
+        &mut db,
+        "EXPLAIN SELECT id FROM t WHERE date > DATE '2024-10-01' + 1",
+    );
+    assert!(format!("{plan:?}").contains("by_date"), "{plan:?}");
+    let found = rows(
+        &mut db,
+        "SELECT id FROM t WHERE blob = X'00' OR date = DATE '2024-10-03'",
+    );
+    assert_eq!(found, [[int(0)], [int(1)]]);
+    let sql = "SELECT MIN(date), MAX(blob), COUNT(DISTINCT timestamp) FROM t WHERE id < 3";
+    let expected = [
+        Date::from_days(19_998).unwrap().into(),
+        vec![2u8; 601].into(),
+        int(1),
+    ];
+    assert_eq!(rows(&mut db, sql), [expected]);
+
+    // The time is that of each run, not of when the statement was parsed.
+    let before = Timestamp::now();
+    let now = Prepared::new("SELECT CURRENT_TIMESTAMP, id FROM t WHERE id < ?").unwrap();
+    std::thread::sleep(Duration::from_millis(2));
+    let mut times = Vec::new();
+    for _ in 0..2 {
+        let QueryResult::Rows { rows, .. } = db.execute_with(&now, &[int(2)]).unwrap() else {
+            panic!("no rows");
+        };
+        assert_eq!(rows[0][0], rows[1][0]);
+        times.push(Timestamp::from_value(&rows[0][0]).unwrap());
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(before < times[0] && times[0] < times[1] && times[1] < Timestamp::now());
+    db.execute_script(
+        "INSERT INTO t (id, timestamp) VALUES (40, CURRENT_TIMESTAMP);
+         UPDATE t SET date = CURRENT_DATE WHERE id = 40",
+    )
+    .unwrap();
+    let sql = "SELECT id FROM t WHERE date = CURRENT_DATE AND timestamp <= CURRENT_TIMESTAMP";
+    // Unless midnight was between the two.
+    assert!(rows(&mut db, sql).len() <= 1);
+    let found = db.query("SELECT CURRENT_DATE", &[]).unwrap().next();
+    assert!(found.unwrap().unwrap().get::<Date>(0).unwrap() >= times[0].date());
+}
+
+#[test]
+fn numbers_can_be_assigned_automatically() {
+    let file = TempFile::new("identity");
+    let mut db = file.open();
+    db.execute(
+        "CREATE TABLE t (id INTEGER NOT NULL GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, a TEXT)",
+    )
+    .unwrap();
+    let sql = "CREATE TABLE t (\n  id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,\n  \
+               a TEXT\n)";
+    let ids = |db: &mut Database, sql: &str| -> Vec<i64> {
+        let rows = rows(db, sql).into_iter();
+        let ids = rows.map(|row| match row[0] {
+            Value::Integer(id) => id,
+            _ => panic!("{row:?}"),
+        });
+        ids.collect()
+    };
+    let insert =
+        |db: &mut Database, rest: &str| ids(db, &format!("INSERT INTO t {rest} RETURNING id"));
+    assert_eq!(insert(&mut db, "(a) VALUES ('a')"), [1]);
+    assert_eq!(insert(&mut db, "DEFAULT VALUES"), [2]);
+    assert_eq!(insert(&mut db, "VALUES (DEFAULT, 'b')"), [3]);
+    // Its own numbers are followed by larger ones.
+    assert_eq!(
+        insert(&mut db, "VALUES (10, 'c'), (DEFAULT, 'd')"),
+        [10, 11]
+    );
+    assert_eq!(insert(&mut db, "VALUES (-5, 'e')"), [-5]);
+    assert_eq!(insert(&mut db, "(a) VALUES ('f')"), [12]);
+
+    // None is used again, also if its row is gone.
+    db.execute("DELETE FROM t WHERE id > 3").unwrap();
+    db.close().unwrap();
+    let mut db = file.open();
+    assert_eq!(db.tables().unwrap()[0].sql, sql);
+    assert_eq!(insert(&mut db, "(a) VALUES ('g')"), [13]);
+    db.execute("UPDATE t SET id = 20 WHERE id = 13").unwrap();
+    assert_eq!(insert(&mut db, "(a) VALUES ('h')"), [21]);
+    db.execute("UPDATE t SET id = DEFAULT WHERE id >= 20")
+        .unwrap();
+    let many = insert(&mut db, "(a) SELECT 'i' FROM t");
+    assert!(many.len() == 6 && many[0] > 23, "{many:?}");
+    assert!(many.is_sorted_by(|a, b| a < b), "{many:?}");
+
+    // `NULL` is a value, and isn't allowed.
+    let error = db.execute("INSERT INTO t VALUES (NULL, '')").unwrap_err();
+    assert!(matches!(error, Error::Constraint(_)), "{error}");
+
+    // The same in a transaction, whose numbers can go on after the table changes.
+    db.execute("BEGIN").unwrap();
+    let first = insert(&mut db, "(a) VALUES ('j')")[0];
+    for sql in [
+        "ALTER TABLE t ADD b INTEGER DEFAULT 1",
+        "ALTER TABLE t RENAME TO u",
+    ] {
+        db.execute(sql).unwrap();
+    }
+    db.execute("ALTER TABLE u RENAME TO t").unwrap();
+    db.execute("ALTER TABLE t RENAME id TO number").unwrap();
+    let second = ids(&mut db, "INSERT INTO t (a) VALUES ('k') RETURNING number")[0];
+    assert!(second > first);
+    db.execute("COMMIT").unwrap();
+    db.execute("DELETE FROM t").unwrap();
+    let third = ids(&mut db, "INSERT INTO t (a) VALUES ('l') RETURNING number")[0];
+    assert!(third > second);
+
+    // And in one that creates the table.
+    db.execute("BEGIN").unwrap();
+    db.execute("CREATE TABLE v (a TEXT, id INTEGER GENERATED BY DEFAULT AS IDENTITY)")
+        .unwrap();
+    db.execute("INSERT INTO v VALUES ('a', DEFAULT), ('b', 7), ('c', DEFAULT)")
+        .unwrap();
+    db.execute("COMMIT").unwrap();
+    db.execute("INSERT INTO v (a) VALUES ('d')").unwrap();
+    assert_eq!(ids(&mut db, "SELECT id FROM v ORDER BY a"), [1, 7, 8, 9]);
+
+    // There is nothing after the largest number.
+    db.execute("BEGIN").unwrap();
+    db.execute("INSERT INTO v VALUES ('z', 9223372036854775804)")
+        .unwrap();
+    for _ in 0..3 {
+        db.execute("INSERT INTO v (a) VALUES ('d')").unwrap();
+    }
+    db.execute("COMMIT").unwrap();
+    let error = db.execute("INSERT INTO v (a) VALUES ('d')").unwrap_err();
+    assert!(matches!(error, Error::Limit(_)), "{error}");
+
+    // A new column needs a table without rows.
+    db.execute("CREATE TABLE w (a INTEGER)").unwrap();
+    db.execute("INSERT INTO w VALUES (1)").unwrap();
+    let add = "ALTER TABLE w ADD id INTEGER GENERATED ALWAYS AS IDENTITY";
+    let error = db.execute(add).unwrap_err().to_string();
+    assert!(
+        error.contains("its numbers are assigned automatically"),
+        "{error}"
+    );
+    db.execute("DELETE FROM w").unwrap();
+    db.execute(add).unwrap();
+    db.execute("INSERT INTO w VALUES (1, DEFAULT), (2, DEFAULT)")
+        .unwrap();
+    assert_eq!(ids(&mut db, "SELECT id FROM w ORDER BY a"), [1, 2]);
+    db.execute("DELETE FROM w").unwrap();
+    let error = db.execute(&add.replace("id", "b")).unwrap_err().to_string();
+    assert!(error.contains("only one column"), "{error}");
+    db.execute("ALTER TABLE w DROP id").unwrap();
+    db.execute("INSERT INTO w VALUES (3)").unwrap();
+}
+
+#[test]
+fn numbers_can_start_later() {
+    let file = TempFile::new("start-with");
+    let mut db = file.open();
+    let next = |db: &mut Database, table: &str| {
+        let sql = format!("INSERT INTO {table} (a) VALUES (0) RETURNING id");
+        rows(db, &sql)[0][0].clone()
+    };
+    db.execute_script(
+        "CREATE TABLE t (id INTEGER GENERATED ALWAYS AS IDENTITY (START WITH 10), a INTEGER);
+         CREATE TABLE last (id INTEGER GENERATED BY DEFAULT AS IDENTITY
+                            (START WITH 9223372036854775807) PRIMARY KEY, a INTEGER);
+         CREATE TABLE u (a INTEGER);
+         ALTER TABLE u ADD id INTEGER GENERATED ALWAYS AS IDENTITY (START WITH 5);",
+    )
+    .unwrap();
+    // Another session gets them too.
+    db.close().unwrap();
+    let mut db = file.open();
+    assert_eq!(next(&mut db, "t"), int(10));
+    assert_eq!(next(&mut db, "t"), int(11));
+    assert_eq!(next(&mut db, "u"), int(5));
+    assert_eq!(next(&mut db, "last"), int(i64::MAX));
+    let result = db.execute("INSERT INTO last (a) VALUES (0)");
+    assert!(matches!(result, Err(Error::Limit(_))), "{result:?}");
+
+    // In the transaction that creates it, too.
+    db.execute_script(
+        "BEGIN;
+         CREATE TABLE v (a INTEGER, id INTEGER GENERATED ALWAYS AS IDENTITY (START WITH 7));
+         ALTER TABLE u DROP COLUMN id;
+         ALTER TABLE u ADD id INTEGER GENERATED ALWAYS AS IDENTITY;
+         CREATE TABLE IF NOT EXISTS t (id INTEGER GENERATED ALWAYS AS IDENTITY (START WITH 99));",
+    )
+    .unwrap_err();
+    db.execute("ROLLBACK").unwrap();
+    db.execute_script(
+        "BEGIN;
+         CREATE TABLE v (a INTEGER, id INTEGER GENERATED ALWAYS AS IDENTITY (START WITH 7));
+         CREATE TABLE w (a INTEGER);
+         ALTER TABLE w ADD id INTEGER GENERATED ALWAYS AS IDENTITY (START WITH 3);
+         CREATE TABLE IF NOT EXISTS t (id INTEGER GENERATED ALWAYS AS IDENTITY (START WITH 99));",
+    )
+    .unwrap();
+    assert_eq!(next(&mut db, "v"), int(7));
+    assert_eq!(next(&mut db, "w"), int(3));
+    assert_eq!(next(&mut db, "t"), int(12));
+    db.execute("COMMIT").unwrap();
+    assert_eq!(next(&mut db, "v"), int(8));
+    assert_eq!(next(&mut db, "w"), int(4));
+    for start in ["0", "-1", "1.5", "9223372036854775809", "", "'1'"] {
+        let sql = format!(
+            "CREATE TABLE x (id INTEGER GENERATED ALWAYS AS IDENTITY (START WITH {start}))"
+        );
+        assert!(
+            matches!(db.execute(&sql), Err(Error::Syntax { .. })),
+            "{start}"
+        );
+    }
+    assert_eq!(db.check().unwrap(), []);
+}
+
+#[test]
+fn numbers_can_be_assigned_always() {
+    let file = TempFile::new("always");
+    let mut db = file.open();
+    db.execute("CREATE TABLE t (id INTEGER GENERATED ALWAYS AS IDENTITY UNIQUE, a INTEGER)")
+        .unwrap();
+    assert_eq!(
+        db.tables().unwrap()[0].sql,
+        "CREATE TABLE t (\n  id INTEGER GENERATED ALWAYS AS IDENTITY UNIQUE,\n  a INTEGER\n)"
+    );
+    db.execute("INSERT INTO t VALUES (DEFAULT, 1)").unwrap();
+    db.execute("INSERT INTO t (a) SELECT 2").unwrap();
+    for sql in [
+        "INSERT INTO t VALUES (DEFAULT, 3), (3, 3)",
+        "INSERT INTO t SELECT 3, 3",
+        "INSERT INTO t VALUES (NULL, 3)",
+        "UPDATE t SET id = 3 WHERE a = 1",
+        "UPDATE t SET id = id",
+    ] {
+        let error = db.execute(sql).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "column 'id' is GENERATED ALWAYS, so it can only be set to DEFAULT",
+            "{sql}"
+        );
+    }
+    db.execute("INSERT INTO t (a, id) OVERRIDING SYSTEM VALUE VALUES (3, 50)")
+        .unwrap();
+    db.execute("UPDATE t SET id = DEFAULT WHERE a = 1").unwrap();
+    assert_eq!(
+        rows(&mut db, "SELECT id, a FROM t ORDER BY id"),
+        [[int(2), int(2)], [int(50), int(3)], [int(51), int(1)]]
+    );
+
+    for (sql, expected) in [
+        (
+            "CREATE TABLE u (a TEXT GENERATED ALWAYS AS IDENTITY)",
+            "only an INTEGER",
+        ),
+        (
+            "CREATE TABLE u (a INTEGER GENERATED AS IDENTITY)",
+            "expected ALWAYS or BY DEFAULT",
+        ),
+        (
+            "CREATE TABLE u (a INTEGER DEFAULT 1 GENERATED ALWAYS AS IDENTITY)",
+            "found 'generated'",
+        ),
+        (
+            "CREATE TABLE u (a INTEGER GENERATED ALWAYS AS IDENTITY DEFAULT 1)",
+            "found 'default'",
+        ),
+        (
+            "CREATE TABLE u (a INTEGER GENERATED ALWAYS AS IDENTITY, \
+             b INTEGER GENERATED ALWAYS AS IDENTITY)",
+            "only one column",
+        ),
+    ] {
+        let error = db.execute(sql).unwrap_err().to_string();
+        assert!(error.contains(expected), "{sql}: {error}");
+    }
+}
+
+/// The message of the error that a statement gives.
+fn error_of(db: &mut Database, sql: &str) -> String {
+    match db.execute(sql) {
+        Err(e) => e.to_string(),
+        Ok(result) => panic!("{sql}: {result:?}"),
+    }
+}
+
+#[test]
+fn checks_keep_rows_right() {
+    let file = TempFile::new("checks");
+    let mut db = file.open();
+    db.execute(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY CHECK (id > 0), a INTEGER CHECK (a <> 5)
+         CONSTRAINT small CHECK (a < 100), \"The End\" DATE, start DATE,
+         CHECK (start  <= t.\"The End\"), CONSTRAINT \"x y\" CHECK (a IS NOT NULL OR id < 10))",
+    )
+    .unwrap();
+    let sql = "CREATE TABLE t (\n  id INTEGER PRIMARY KEY,\n  a INTEGER,\n  \"the end\" DATE,\n  \
+               start DATE,\n  CONSTRAINT t_id_check CHECK (id > 0),\n  \
+               CONSTRAINT t_a_check CHECK (a <> 5),\n  CONSTRAINT small CHECK (a < 100),\n  \
+               CONSTRAINT t_check CHECK (start <= t.\"The End\"),\n  \
+               CONSTRAINT \"x y\" CHECK (a IS NOT NULL OR id < 10)\n)";
+    for _ in 0..2 {
+        assert_eq!(db.tables().unwrap()[0].sql, sql);
+        db.close().unwrap();
+        db = file.open();
+    }
+
+    db.execute("INSERT INTO t VALUES (1, 4, '2027-01-02', '2027-01-01'), (2, NULL, NULL, NULL)")
+        .unwrap_err();
+    db.execute(
+        "INSERT INTO t VALUES (1, 4, DATE '2027-01-02', DATE '2027-01-01'), (2, NULL, NULL, NULL)",
+    )
+    .unwrap();
+    let broken = |name: &str, sql: &str| {
+        format!("constraint violated: a row of table 't' breaks the rule '{name}': CHECK ({sql})")
+    };
+    for (sql, name, condition) in [
+        ("INSERT INTO t (id) VALUES (3), (0)", "t_id_check", "id > 0"),
+        ("INSERT INTO t (id, a) SELECT 3, 5", "t_a_check", "a <> 5"),
+        ("UPDATE t SET a = a + 1 WHERE id = 1", "t_a_check", "a <> 5"),
+        ("UPDATE t SET a = 100", "small", "a < 100"),
+        (
+            "UPDATE t SET start = start + 2",
+            "t_check",
+            "start <= t.\"The End\"",
+        ),
+        (
+            "UPDATE t SET id = id + 10",
+            "x y",
+            "a IS NOT NULL OR id < 10",
+        ),
+    ] {
+        assert_eq!(error_of(&mut db, sql), broken(name, condition), "{sql}");
+    }
+    assert_eq!(
+        rows(&mut db, "SELECT id, a FROM t ORDER BY id"),
+        [[int(1), int(4)], [int(2), Value::Null]]
+    );
+
+    // New names are put in the conditions.
+    for sql in [
+        "ALTER TABLE t RENAME TO \"Select\"",
+        "ALTER TABLE \"Select\" RENAME \"the end\" TO until",
+        "ALTER TABLE \"Select\" RENAME a TO \"group by\"",
+    ] {
+        db.execute(sql).unwrap();
+    }
+    db.close().unwrap();
+    db = file.open();
+    let found = db.tables().unwrap()[0].sql.clone();
+    for expected in [
+        "CONSTRAINT t_a_check CHECK (\"group by\" <> 5)",
+        "CONSTRAINT t_check CHECK (start <= \"select\".until)",
+    ] {
+        assert!(found.contains(expected), "{found}");
+    }
+    let error = error_of(&mut db, "UPDATE \"select\" SET \"group by\" = 5");
+    assert!(error.contains("CHECK (\"group by\" <> 5)"), "{error}");
+    let error = error_of(&mut db, "ALTER TABLE \"select\" DROP start");
+    assert!(
+        error.ends_with("because the rule 't_check' uses it"),
+        "{error}"
+    );
+
+    // What is called like a column stays.
+    db.execute(
+        "CREATE TABLE u (year INTEGER, date DATE, CHECK (EXTRACT(YEAR FROM date) = year),
+         CHECK (date > DATE '2000-01-01'))",
+    )
+    .unwrap();
+    db.execute("ALTER TABLE u RENAME year TO y").unwrap();
+    db.execute("ALTER TABLE u RENAME date TO d").unwrap();
+    let found = &db.tables().unwrap()[1].sql;
+    assert!(
+        found.contains("u_check CHECK (EXTRACT(YEAR FROM d) = y)")
+            && found.contains("u_date_check CHECK (d > DATE '2000-01-01')"),
+        "{found}"
+    );
+
+    // Names and words needn't have spaces between them.
+    db.execute(
+        "CREATE TABLE w (a BOOLEAN, b TEXT, CHECK (NOT\"a\"OR\"b\"IS NOT NULL), CHECK (1 = 1))",
+    )
+    .unwrap();
+    db.execute("ALTER TABLE w RENAME a TO c").unwrap();
+    db.execute("ALTER TABLE w RENAME b TO d").unwrap();
+    db.execute("INSERT INTO w VALUES (FALSE, NULL), (TRUE, '')")
+        .unwrap();
+    let error = error_of(&mut db, "INSERT INTO w VALUES (TRUE, NULL)");
+    assert!(error.contains("CHECK (NOT c OR d IS NOT NULL)"), "{error}");
+    db.execute("CREATE TABLE x (a INTEGER, CHECK (1 = 2))")
+        .unwrap();
+    assert!(error_of(&mut db, "INSERT INTO x VALUES (1)").contains("x_check"));
+
+    // All of a statement has the same time.
+    db.execute(
+        "CREATE TABLE y (a INTEGER, t TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+         CHECK (t >= CURRENT_TIMESTAMP))",
+    )
+    .unwrap();
+    db.execute("INSERT INTO y (a) VALUES (1)").unwrap();
+    db.execute("UPDATE y SET t = DEFAULT").unwrap();
+    for table in ["w", "x", "y"] {
+        db.execute(&format!("DROP TABLE {table}")).unwrap();
+    }
+
+    // A long one.
+    let terms: Vec<_> = (0..900).map(|i| format!("a <> {i} -- no\n")).collect();
+    db.execute(&format!(
+        "CREATE TABLE v (a INTEGER, CHECK ({}), CHECK (a <> 1000))",
+        terms.join(" AND ")
+    ))
+    .unwrap();
+    db.close().unwrap();
+    db = file.open();
+    db.execute("INSERT INTO v VALUES (900)").unwrap();
+    for a in [899, 1000] {
+        let error = error_of(&mut db, &format!("INSERT INTO v VALUES ({a})"));
+        assert!(error.contains("breaks the rule 'v_a_check"), "{error}");
+    }
+    db.execute("DROP TABLE v").unwrap();
+    // These words can also be names.
+    db.execute(
+        "CREATE TABLE v (check INTEGER CHECK (check < 3), constraint INTEGER CHECK (constraint < 9), references TEXT,
+         CONSTRAINT check CHECK (constraint > check))",
+    )
+    .unwrap();
+    let error = error_of(&mut db, "INSERT INTO v VALUES (2, 1, '')");
+    assert!(
+        error.contains("'check': CHECK (constraint > check)"),
+        "{error}"
+    );
+}
+
+#[test]
+fn checks_that_make_no_sense_are_refused() {
+    let file = TempFile::new("bad-checks");
+    let mut db = file.open();
+    for (check, expected) in [
+        ("CHECK (b > 0)", "table 't' has no column 'b'"),
+        ("CHECK (a + 1)", "CHECK needs BOOLEAN"),
+        ("CHECK ((SELECT TRUE))", "CHECK can't have a query"),
+        ("CHECK (SUM(a) > 1)", "SUM"),
+        ("CHECK (a > ?)", "a definition can't have parameters"),
+        ("CHECK a > 1", "expected '('"),
+        ("CONSTRAINT x UNIQUE", "expected CHECK"),
+        (
+            "CONSTRAINT x CHECK (a > 1) CONSTRAINT x CHECK (a > 2)",
+            "already has a rule 'x'",
+        ),
+    ] {
+        let error = error_of(&mut db, &format!("CREATE TABLE t (a INTEGER {check})"));
+        assert!(error.contains(expected), "{check}: {error}");
+    }
+    assert!(db.tables().unwrap().is_empty());
+
+    // A new column.
+    db.execute("CREATE TABLE t (a INTEGER)").unwrap();
+    db.execute("INSERT INTO t VALUES (1)").unwrap();
+    for (sql, expected) in [
+        (
+            "b INTEGER DEFAULT 1 CHECK (b > 1)",
+            "breaks the rule 't_b_check'",
+        ),
+        (
+            "b INTEGER DEFAULT 0 CHECK (b > a)",
+            "breaks the rule 't_check'",
+        ),
+    ] {
+        let error = error_of(&mut db, &format!("ALTER TABLE t ADD {sql}"));
+        assert!(error.contains(expected), "{error}");
+    }
+    db.execute("ALTER TABLE t ADD b INTEGER DEFAULT 2 CHECK (b > 1)")
+        .unwrap();
+    db.execute("ALTER TABLE t ADD c INTEGER CHECK (c > 1)")
+        .unwrap();
+    for sql in ["INSERT INTO t VALUES (1, 1, 2)", "UPDATE t SET c = b - 1"] {
+        assert!(error_of(&mut db, sql).contains("breaks the rule"));
+    }
+    db.execute("DELETE FROM t").unwrap();
+    db.execute("ALTER TABLE t ADD d INTEGER DEFAULT 0 CHECK (d > a)")
+        .unwrap();
+    db.execute("INSERT INTO t (a) VALUES (-1)").unwrap();
+    assert!(error_of(&mut db, "INSERT INTO t (a) VALUES (0)").contains("'t_check'"));
+}
+
+#[test]
+fn rows_can_replace_others_with_the_same_key() {
+    let file = TempFile::new("conflict");
+    let mut db = file.open();
+    db.execute(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT UNIQUE, n INTEGER DEFAULT 1
+         CHECK (n < 1000))",
+    )
+    .unwrap();
+    let inserted = |db: &mut Database, sql: &str| match db.execute(sql) {
+        Ok(QueryResult::Inserted(count)) => count,
+        other => panic!("{sql}: {other:?}"),
+    };
+    for in_transaction in [false, true] {
+        db.execute("DELETE FROM t").unwrap();
+        if in_transaction {
+            db.execute("BEGIN").unwrap();
+        }
+        let sql = "INSERT INTO t VALUES (1, 'a', 1), (2, 'b', 2)";
+        assert_eq!(inserted(&mut db, sql), 2);
+
+        // Any key, or only that one, and also of a row of the same statement.
+        let sql = "INSERT INTO t VALUES (3, 'a', 9), (2, 'c', 9), (4, 'd', 4), (4, 'e', 9)
+                   ON CONFLICT DO NOTHING";
+        assert_eq!(inserted(&mut db, sql), 1);
+        let sql = "INSERT INTO t (id) VALUES (4), (5) ON CONFLICT (id) DO NOTHING RETURNING id, n";
+        assert_eq!(rows(&mut db, sql), [[int(5), int(1)]]);
+
+        let sql = "INSERT INTO t VALUES (1, 'x', 10), (6, 'f', 6), (2, 'y', 20)
+                   ON CONFLICT (id) DO UPDATE SET n = t.n + excluded.n, name = t.name || '!'
+                   RETURNING id, name, n";
+        assert_eq!(
+            rows(&mut db, sql),
+            [
+                [int(1), text("a!"), int(11)],
+                [int(6), text("f"), int(6)],
+                [int(2), text("b!"), int(22)],
+            ]
+        );
+        let sql = "INSERT INTO t SELECT id, name, 50 FROM t WHERE id < 3
+                   ON CONFLICT (name) DO UPDATE SET n = excluded.n + (SELECT COUNT(*) FROM t)
+                   WHERE t.id > 1";
+        assert_eq!(inserted(&mut db, sql), 1);
+        // Rows can take over each other's keys.
+        let sql = "INSERT INTO t VALUES (1, 'n', 0), (100, 'a!', 1)
+                   ON CONFLICT (id) DO UPDATE SET name = 'new', id = 101, n = DEFAULT";
+        assert_eq!(inserted(&mut db, sql), 2);
+        assert_eq!(
+            rows(&mut db, "SELECT * FROM t ORDER BY id"),
+            [
+                [int(2), text("b!"), int(55)],
+                [int(4), text("d"), int(4)],
+                [int(5), Value::Null, int(1)],
+                [int(6), text("f"), int(6)],
+                [int(100), text("a!"), int(1)],
+                [int(101), text("new"), int(1)],
+            ]
+        );
+        // A key that a row has just lost can be used again, but not the new one.
+        let update = "ON CONFLICT (id) DO UPDATE SET id = 102, name = NULL";
+        let sql = format!("INSERT INTO t VALUES (101, 'p', 1), (101, 'q', 2) {update}");
+        assert_eq!(inserted(&mut db, &sql), 2);
+        let sql = "SELECT id, name FROM t WHERE id > 100 ORDER BY id";
+        let expected = [[int(101), text("q")], [int(102), Value::Null]];
+        assert_eq!(rows(&mut db, sql), expected);
+        db.execute("UPDATE t SET id = 103 WHERE id = 102").unwrap();
+        let sql = "INSERT INTO t (id) VALUES (102), (103) ON CONFLICT DO NOTHING";
+        assert_eq!(inserted(&mut db, sql), 1);
+        if in_transaction {
+            db.execute("COMMIT").unwrap();
+        }
+    }
+    let sql =
+        "INSERT INTO t VALUES (101, 'r', 1), (104, 's', 2) ON CONFLICT (id) DO UPDATE SET id = 104";
+    assert!(error_of(&mut db, sql).contains("twice"));
+
+    // The same for a row that was there before the transaction.
+    db.execute("BEGIN").unwrap();
+    db.execute("UPDATE t SET id = 200 WHERE id = 2").unwrap();
+    let sql = "INSERT INTO t (id) VALUES (2), (200) ON CONFLICT DO NOTHING";
+    assert_eq!(inserted(&mut db, sql), 1);
+    db.execute("ROLLBACK").unwrap();
+
+    // A row that isn't inserted has no influence on the numbers of others.
+    db.execute("CREATE TABLE v (id INTEGER GENERATED BY DEFAULT AS IDENTITY, a INTEGER UNIQUE)")
+        .unwrap();
+    db.execute("INSERT INTO v (a) SELECT 1 ON CONFLICT DO NOTHING")
+        .unwrap();
+    let sql = "INSERT INTO v VALUES (9223372036854775807, 1) ON CONFLICT (a) DO NOTHING";
+    assert_eq!(inserted(&mut db, sql), 0);
+    let sql = "INSERT INTO v (a) VALUES (2) RETURNING id";
+    assert_eq!(rows(&mut db, sql), [[int(2)]]);
+    let sql = "INSERT INTO v VALUES (3, 3), (DEFAULT, 4) ON CONFLICT (a) DO NOTHING RETURNING id";
+    assert_eq!(rows(&mut db, sql), [[int(3)], [int(4)]]);
+
+    for (sql, expected) in [
+        (
+            "INSERT INTO t VALUES (200, '1'), (200, '2') ON CONFLICT (id) DO UPDATE SET n = 1",
+            "expected 3 values",
+        ),
+        (
+            "INSERT INTO t VALUES (200, '1', 1), (200, '2', 1)
+             ON CONFLICT (id) DO UPDATE SET n = 1",
+            "would change a row of table 't' twice",
+        ),
+        (
+            "INSERT INTO t VALUES (2, '1', 1) ON CONFLICT (id) DO UPDATE SET name = 'd'",
+            "the same value in column 'name'",
+        ),
+        (
+            "INSERT INTO t VALUES (2, 'd', 1) ON CONFLICT (name) DO NOTHING",
+            "",
+        ),
+        (
+            "INSERT INTO t VALUES (2, 'zz', 1) ON CONFLICT (name) DO NOTHING",
+            "the same value in column 'id'",
+        ),
+        (
+            "INSERT INTO t VALUES (2, '1', 1) ON CONFLICT (id) DO UPDATE SET n = 1000",
+            "breaks the rule 't_n_check'",
+        ),
+        (
+            "INSERT INTO t VALUES (2, '1', 1000) ON CONFLICT (id) DO NOTHING",
+            "breaks the rule 't_n_check'",
+        ),
+        (
+            "INSERT INTO t VALUES (2, '1', 1) ON CONFLICT (n) DO NOTHING",
+            "exactly these columns: n",
+        ),
+        (
+            "INSERT INTO t VALUES (2, '1', 1) ON CONFLICT (id) DO UPDATE SET n = n + 1",
+            "'n' could be a column of any of these tables: t, excluded",
+        ),
+        (
+            "INSERT INTO t VALUES (2, '1', 1) ON CONFLICT DO UPDATE SET n = 1",
+            "DO UPDATE needs the columns of a key",
+        ),
+    ] {
+        match expected {
+            "" => assert_eq!(inserted(&mut db, sql), 0),
+            _ => assert!(error_of(&mut db, sql).contains(expected), "{sql}"),
+        }
+    }
+    let plan = rows(
+        &mut db,
+        "EXPLAIN INSERT INTO t VALUES (1, '', 1), (2, '', 2) ON CONFLICT (id) DO UPDATE SET n = 1",
+    );
+    assert_eq!(
+        plan,
+        [
+            [text("insert 2 rows into table 't'")],
+            [text("  change those whose key is there already")]
+        ]
+    );
+
+    // With parameters, and large values that stay where they are.
+    db.execute("CREATE TABLE u (a INTEGER, b INTEGER, data TEXT, n INTEGER, UNIQUE (a, b))")
+        .unwrap();
+    let data = "x".repeat(10) + &"data".repeat(5000);
+    let sql = "INSERT INTO u VALUES (?, ?, ?, 1)
+               ON CONFLICT (b, a) DO UPDATE SET n = u.n + ?4 WHERE u.n < ?5"
+        .replace("(?, ?, ?, 1)", "(?1, ?2, ?3, 1)");
+    let values = |a: i64| {
+        [
+            a.into(),
+            2.into(),
+            data.as_str().into(),
+            5.into(),
+            10.into(),
+        ]
+    };
+    for a in [1, 1, 1, 1, 2] {
+        db.execute_with(&sql, &values(a)).unwrap();
+    }
+    let sql = "SELECT a, n FROM u WHERE data = ? ORDER BY a";
+    let result = db.execute_with(sql, &[data.as_str().into()]).unwrap();
+    assert!(
+        matches!(&result, QueryResult::Rows { rows, .. }
+            if *rows == [[int(1), int(11)], [int(2), int(1)]]),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn foreign_keys_keep_references_right() {
+    let file = TempFile::new("foreign_keys");
+    let mut db = file.open();
+    for sql in [
+        "CREATE TABLE ports (id INTEGER PRIMARY KEY, land TEXT, \"The Code\" TEXT, UNIQUE (\"The Code\", land))",
+        "CREATE TABLE ships (name TEXT PRIMARY KEY, home INTEGER NOT NULL REFERENCES ports CHECK (home < 90),
+         land TEXT, code TEXT, leader TEXT CONSTRAINT follows REFERENCES ships (name),
+         FOREIGN KEY (land, code) REFERENCES ports (land, \"The Code\"))",
+        "INSERT INTO ports VALUES (1, 'nl', 'rtm'), (2, 'be', 'anr'), (3, 'nl', 'ams'), (4, NULL, 'x')",
+        // Rows of one statement can refer to each other in any order.
+        "INSERT INTO ships VALUES ('a', 1, 'nl', 'rtm', 'b'), ('b', 1, 'nl', 'ams', 'b')",
+        // One NULL is enough not to refer to anything.
+        "INSERT INTO ships VALUES ('c', 2, 'xx', NULL, NULL)",
+    ] {
+        db.execute(sql).unwrap();
+    }
+    let sql = "CREATE TABLE ships (\n  name TEXT PRIMARY KEY,\n  home INTEGER NOT NULL,\n  \
+               land TEXT,\n  code TEXT,\n  leader TEXT,\n  \
+               CONSTRAINT ships_home_check CHECK (home < 90),\n  \
+               CONSTRAINT ships_home_fkey FOREIGN KEY (home) REFERENCES ports (id),\n  \
+               CONSTRAINT follows FOREIGN KEY (leader) REFERENCES ships (name),\n  \
+               CONSTRAINT ships_land_code_fkey FOREIGN KEY (land, code) \
+               REFERENCES ports (land, \"the code\")\n)";
+    assert_eq!(db.tables().unwrap()[1].sql, sql);
+    db.close().unwrap();
+    let mut db = file.open();
+    assert_eq!(db.tables().unwrap()[1].sql, sql);
+
+    for index in [
+        "",
+        "CREATE INDEX i ON ships (code, home)",
+        "CREATE INDEX j ON ships (home)",
+    ] {
+        if !index.is_empty() {
+            db.execute(index).unwrap();
+        }
+        for (sql, rule) in [
+            (
+                "INSERT INTO ships VALUES ('d', 5, NULL, NULL, NULL)",
+                "ships_home_fkey",
+            ),
+            (
+                "INSERT INTO ships VALUES ('d', 1, 'be', 'rtm', NULL)",
+                "ships_land_code_fkey",
+            ),
+            (
+                "INSERT INTO ships VALUES ('d', 1, NULL, NULL, 'e')",
+                "follows",
+            ),
+            ("UPDATE ships SET home = home + 3", "ships_home_fkey"),
+            (
+                "UPDATE ships SET code = 'x' WHERE name = 'a'",
+                "ships_land_code_fkey",
+            ),
+            (
+                "UPDATE ships SET code = 'x' WHERE name = 'c'",
+                "ships_land_code_fkey",
+            ),
+            (
+                "INSERT INTO ships (name, home) VALUES ('c', 2) ON CONFLICT (name) DO UPDATE SET home = 7",
+                "ships_home_fkey",
+            ),
+        ] {
+            let error = error_of(&mut db, sql);
+            let expected =
+                format!("a row of table 'ships' breaks the rule '{rule}': FOREIGN KEY (");
+            assert!(error.contains(&expected), "{sql}: {error}");
+        }
+        for (sql, rule) in [
+            ("DELETE FROM ports WHERE id = 2", "ships_home_fkey"),
+            ("DELETE FROM ports WHERE id = 3", "ships_land_code_fkey"),
+            ("UPDATE ports SET id = id + 1", "ships_home_fkey"),
+            (
+                "UPDATE ports SET land = 'de' WHERE id = 1",
+                "ships_land_code_fkey",
+            ),
+            ("DELETE FROM ships WHERE name = 'b'", "follows"),
+            ("UPDATE ships SET name = 'z' WHERE name = 'b'", "follows"),
+            (
+                "INSERT INTO ports VALUES (2, 'x', 'y') ON CONFLICT (id) DO UPDATE SET id = 9",
+                "ships_home_fkey",
+            ),
+        ] {
+            let error = error_of(&mut db, sql);
+            let expected = format!("because the rule '{rule}' of table 'ships' needs it: FOREIGN");
+            assert!(error.contains(&expected), "{sql}: {error}");
+        }
+    }
+    // What nothing refers to can go, and keys can change hands.
+    for sql in [
+        "DELETE FROM ports WHERE id = 4",
+        "UPDATE ports SET id = 3 - id WHERE id < 3",
+        "UPDATE ports SET land = 'NL' WHERE land = 'xx'",
+        "UPDATE ships SET name = CASE name WHEN 'a' THEN 'b' ELSE 'a' END WHERE name <> 'c'",
+        "UPDATE ships SET name = 'f', leader = 'f' WHERE name = 'a'",
+        "UPDATE ships SET leader = 'f'",
+        "DELETE FROM ships WHERE name <> 'c' AND name <> 'f'",
+        "UPDATE ships SET leader = NULL WHERE name = 'c'",
+        "DELETE FROM ships WHERE name = 'f'",
+        "DELETE FROM ports WHERE id <> 2",
+    ] {
+        db.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    // A transaction sees its own changes.
+    db.execute_script(
+        "BEGIN; INSERT INTO ports (id) VALUES (10); INSERT INTO ships (name, home) VALUES ('g', 10);
+         UPDATE ships SET home = 2 WHERE name = 'g'; DELETE FROM ports WHERE id = 10; COMMIT",
+    )
+    .unwrap();
+    db.execute("BEGIN").unwrap();
+    db.execute("INSERT INTO ports (id) VALUES (10)").unwrap();
+    db.execute("INSERT INTO ships (name, home) VALUES ('h', 10)")
+        .unwrap();
+    let error = error_of(&mut db, "DELETE FROM ports WHERE id = 10");
+    assert!(error.contains("ships_home_fkey"), "{error}");
+    db.execute("ROLLBACK").unwrap();
+}
+
+#[test]
+fn foreign_keys_follow_what_they_refer_to() {
+    let file = TempFile::new("foreign_keys_altered");
+    let mut db = file.open();
+    db.execute_script(
+        "CREATE TABLE p (id INTEGER PRIMARY KEY, a TEXT, b DECIMAL(8, 2));
+         CREATE UNIQUE INDEX u ON p (b, a); CREATE UNIQUE INDEX v ON p (a, b);
+         BEGIN;
+         CREATE TABLE d (n INTEGER PRIMARY KEY, up INTEGER REFERENCES d);
+         CREATE TABLE c (a DECIMAL(5, 2), b TEXT, d INTEGER REFERENCES d,
+                         FOREIGN KEY (a, b) REFERENCES p (b, a));
+         INSERT INTO d VALUES (1, 1); INSERT INTO p VALUES (1, 'x', 1.5);
+         INSERT INTO c VALUES (1.5, 'x', 1);
+         COMMIT",
+    )
+    .unwrap();
+    // One of the two indexes is enough.
+    db.execute("DROP INDEX u").unwrap();
+    let error = error_of(&mut db, "DROP INDEX v");
+    assert!(
+        error.contains("index 'v' can't be dropped, because the rule 'c_a_b_fkey' of table 'c'"),
+        "{error}"
+    );
+    let error = error_of(&mut db, "DROP TABLE p");
+    assert!(
+        error.contains("table 'p' can't be dropped, because the rule 'c_a_b_fkey' of table 'c'"),
+        "{error}"
+    );
+    let error = error_of(&mut db, "ALTER TABLE c DROP a");
+    assert!(
+        error.contains("column 'a' can't be dropped, because the rule 'c_a_b_fkey' uses it"),
+        "{error}"
+    );
+    db.execute_script(
+        "CREATE UNIQUE INDEX w ON p (b, a); ALTER INDEX w RENAME TO x; DROP INDEX v;
+         ALTER TABLE p RENAME TO q; ALTER TABLE q RENAME a TO z; ALTER TABLE c RENAME b TO y;
+         ALTER TABLE q ADD e INTEGER REFERENCES d (n); ALTER TABLE q ADD f INTEGER UNIQUE REFERENCES q;",
+    )
+    .unwrap_err();
+    // `q` has a row, so it can't get a new key.
+    db.execute("ALTER TABLE q ADD f INTEGER REFERENCES q")
+        .unwrap();
+    db.close().unwrap();
+    let mut db = file.open();
+    let sql = |db: &mut Database, place: usize| db.tables().unwrap()[place].sql.clone();
+    assert!(
+        sql(&mut db, 0).ends_with(
+            "CONSTRAINT c_d_fkey FOREIGN KEY (d) REFERENCES d (n),\n  \
+             CONSTRAINT c_a_b_fkey FOREIGN KEY (y, a) REFERENCES q (z, b)\n)"
+        ),
+        "{}",
+        sql(&mut db, 0)
+    );
+    assert!(
+        sql(&mut db, 2).ends_with(
+            "CONSTRAINT q_e_fkey FOREIGN KEY (e) REFERENCES d (n),\n  \
+             CONSTRAINT q_f_fkey FOREIGN KEY (f) REFERENCES q (id)\n)"
+        ),
+        "{}",
+        sql(&mut db, 2)
+    );
+    let error = error_of(&mut db, "DELETE FROM q");
+    assert!(
+        error.contains("FOREIGN KEY (y, a) REFERENCES q (z, b)"),
+        "{error}"
+    );
+    for sql in [
+        "INSERT INTO c VALUES (1.50, 'y', 1)",
+        "UPDATE q SET e = 2",
+        "UPDATE q SET f = 2",
+    ] {
+        assert!(error_of(&mut db, sql).contains("breaks the rule"), "{sql}");
+    }
+    db.execute("UPDATE q SET e = 1, f = 1").unwrap();
+    // Without the table that refers to it, a table is free, also in the same
+    // transaction.
+    error_of(&mut db, "DROP TABLE d");
+    db.execute_script("BEGIN; DROP TABLE c; DROP TABLE q; DROP TABLE d; COMMIT")
+        .unwrap();
+    assert!(db.tables().unwrap().is_empty());
+}
+
+#[test]
+fn foreign_keys_that_make_no_sense_are_refused() {
+    let file = TempFile::new("wrong_foreign_keys");
+    let mut db = file.open();
+    db.execute("CREATE TABLE p (id INTEGER PRIMARY KEY, a TEXT, b DECIMAL(8, 2) UNIQUE, c REAL, UNIQUE (id, a))")
+        .unwrap();
+    db.execute("CREATE TABLE q (a INTEGER UNIQUE)").unwrap();
+    for (definition, expected) in [
+        ("x INTEGER REFERENCES r", "there is no table 'r'"),
+        ("x INTEGER REFERENCES p (z)", "table 'p' has no column 'z'"),
+        ("x INTEGER REFERENCES q", "table 'q' has no primary key"),
+        (
+            "x TEXT REFERENCES p (a)",
+            "has none with exactly these columns: a",
+        ),
+        (
+            "x INTEGER REFERENCES p (id, a)",
+            "with 1 column can't refer to 2 columns",
+        ),
+        (
+            "x REAL REFERENCES p",
+            "column 'x' is REAL and can't refer to column 'id', which is INTEGER",
+        ),
+        (
+            "x DECIMAL(8, 3) REFERENCES p (b)",
+            "can't refer to column 'b'",
+        ),
+        (
+            "x INTEGER, FOREIGN KEY (y) REFERENCES p",
+            "table 't' has no column 'y'",
+        ),
+        (
+            "x INTEGER, FOREIGN KEY (x, x) REFERENCES p (id, a)",
+            "column 'x' is listed twice",
+        ),
+        ("x INTEGER REFERENCES t", "table 't' has no primary key"),
+        (
+            "x INTEGER CONSTRAINT y CHECK (x > 1) CONSTRAINT y REFERENCES p",
+            "already has a rule 'y'",
+        ),
+        ("x INTEGER CONSTRAINT y", "expected CHECK or REFERENCES"),
+        (
+            "x INTEGER, CONSTRAINT y FOREIGN (x) REFERENCES p",
+            "expected KEY",
+        ),
+    ] {
+        let error = error_of(&mut db, &format!("CREATE TABLE t ({definition})"));
+        assert!(error.contains(expected), "{definition}: {error}");
+    }
+    // These words can still be names.
+    db.execute(
+        "CREATE TABLE t (references INTEGER REFERENCES p, foreign TEXT, key TEXT,
+         CONSTRAINT foreign FOREIGN KEY (references, foreign) REFERENCES p (id, a),
+         CONSTRAINT foreign_key_check FOREIGN KEY (references) REFERENCES q (a))",
+    )
+    .unwrap();
+    db.execute("INSERT INTO t VALUES (NULL, 'a', 'b')").unwrap();
+    db.execute("ALTER TABLE t ADD d INTEGER REFERENCES p")
+        .unwrap();
+    let error = error_of(
+        &mut db,
+        "ALTER TABLE t ADD e INTEGER DEFAULT 1 REFERENCES p",
+    );
+    assert!(error.contains("breaks the rule 't_e_fkey'"), "{error}");
+    db.execute("DELETE FROM t").unwrap();
+    db.execute("ALTER TABLE t ADD e INTEGER DEFAULT 1 REFERENCES p")
+        .unwrap();
+    let error = error_of(&mut db, "INSERT INTO t (key) VALUES ('c')");
+    assert!(error.contains("t_e_fkey"), "{error}");
+}
+
+#[test]
+fn foreign_keys_can_change_what_refers_to_a_row() {
+    let file = TempFile::new("actions");
+    let mut db = file.open();
+    db.execute_script(
+        "CREATE TABLE p (id INTEGER PRIMARY KEY, n INTEGER);
+         INSERT INTO p VALUES (0, 0), (1, 1), (2, 2), (3, 3);",
+    )
+    .unwrap();
+    let integers = |db: &mut Database, sql: &str| -> Vec<Vec<Option<i64>>> {
+        let value = |value: &Value| match value {
+            Value::Integer(i) => Some(*i),
+            Value::Null => None,
+            other => panic!("{other:?}"),
+        };
+        let rows = rows(db, sql);
+        rows.iter()
+            .map(|row| row.iter().map(value).collect())
+            .collect()
+    };
+    // What becomes of (1, 1), (2, 2), (3, 2) and (4, NULL) in `c (id, p)`, or
+    // `None` if it isn't allowed.
+    let delete = "DELETE FROM p WHERE id = 2";
+    let swap = "UPDATE p SET id = 3 - id WHERE id = 1 OR id = 2";
+    let change = "UPDATE p SET id = id + 10 WHERE id = 2";
+    for (rule, sql, expected) in [
+        ("", delete, None),
+        ("", change, None),
+        ("", swap, Some("1 2 2 -")),
+        ("ON DELETE RESTRICT", delete, None),
+        ("ON DELETE RESTRICT ON UPDATE RESTRICT", swap, None),
+        (
+            "ON DELETE CASCADE ON UPDATE NO ACTION",
+            delete,
+            Some("1 x x -"),
+        ),
+        ("ON DELETE CASCADE", change, None),
+        ("ON UPDATE CASCADE", change, Some("1 12 12 -")),
+        ("ON UPDATE CASCADE", swap, Some("2 1 1 -")),
+        ("ON UPDATE CASCADE", delete, None),
+        ("ON DELETE SET NULL", delete, Some("1 - - -")),
+        ("ON UPDATE SET NULL", swap, Some("- - - -")),
+        (
+            "ON UPDATE SET NULL ON DELETE SET DEFAULT",
+            delete,
+            Some("1 0 0 -"),
+        ),
+        ("ON UPDATE SET DEFAULT", change, Some("1 0 0 -")),
+        ("ON DELETE SET DEFAULT", "DELETE FROM p WHERE id <> 1", None),
+        // The default itself goes, and is what it was before.
+        ("DEFAULT 2 ON DELETE SET DEFAULT", delete, None),
+        ("DEFAULT 2 ON UPDATE SET DEFAULT", change, None),
+        (
+            "ON DELETE SET DEFAULT",
+            "DELETE FROM p WHERE id = 3",
+            Some("1 2 2 -"),
+        ),
+        (
+            "ON UPDATE CASCADE",
+            "INSERT INTO p VALUES (2, 5) ON CONFLICT (id) DO UPDATE SET id = 20",
+            Some("1 20 20 -"),
+        ),
+    ] {
+        for index in ["", "CREATE INDEX i ON c (p)"] {
+            db.execute(&format!(
+                "CREATE TABLE c (id INTEGER PRIMARY KEY, p INTEGER {} REFERENCES p {})",
+                if rule.starts_with("DEFAULT") {
+                    "DEFAULT 2"
+                } else {
+                    "DEFAULT 0"
+                },
+                rule.trim_start_matches("DEFAULT 2 ")
+            ))
+            .unwrap();
+            if !index.is_empty() {
+                db.execute(index).unwrap();
+            }
+            db.execute("INSERT INTO c VALUES (1, 1), (2, 2), (3, 2), (4, NULL)")
+                .unwrap();
+            db.execute("BEGIN").unwrap();
+            let result = db.execute(sql);
+            match expected {
+                None => assert!(
+                    matches!(result, Err(Error::Constraint(_))),
+                    "{rule}: {result:?}"
+                ),
+                Some(expected) => {
+                    result.unwrap_or_else(|e| panic!("{rule}: {sql}: {e}"));
+                    let found = integers(&mut db, "SELECT id, p FROM c ORDER BY id");
+                    let expected = expected.split(' ').zip(1..).filter(|(p, _)| *p != "x");
+                    let expected: Vec<_> = expected
+                        .map(|(p, id)| vec![Some(id), p.parse().ok()])
+                        .collect();
+                    assert_eq!(found, expected, "{rule}: {sql}");
+                }
+            }
+            db.execute("ROLLBACK").unwrap();
+            db.execute("DROP TABLE c").unwrap();
+        }
+    }
+
+    // Through several tables, and back to the first. Only the rows that the statement
+    // is about are counted and returned.
+    db.execute_script(
+        "CREATE TABLE tree (id INTEGER PRIMARY KEY, up INTEGER REFERENCES tree ON DELETE CASCADE ON UPDATE CASCADE);
+         CREATE TABLE leaves (tree INTEGER REFERENCES tree ON DELETE CASCADE ON UPDATE CASCADE CHECK (tree < 50), n INTEGER UNIQUE);
+         CREATE TABLE notes (leaf INTEGER REFERENCES leaves (n) ON DELETE SET NULL);
+         INSERT INTO tree VALUES (1, NULL), (2, 1), (3, 2), (4, 3), (5, 1), (6, 6);
+         INSERT INTO leaves VALUES (1, 10), (4, 40), (5, 50), (6, 60);
+         INSERT INTO notes VALUES (10), (40), (50), (60)",
+    )
+    .unwrap();
+    let result = db.execute("UPDATE tree SET id = id + 20 WHERE id <> 5 RETURNING id");
+    assert!(matches!(result, Ok(QueryResult::Rows { rows, .. }) if rows.len() == 5));
+    let tree = "SELECT id, up FROM tree ORDER BY id";
+    let row = |id, up| vec![Some(id), up];
+    assert_eq!(
+        integers(&mut db, tree),
+        [
+            row(5, Some(21)),
+            row(21, None),
+            row(22, Some(21)),
+            row(23, Some(22)),
+            row(24, Some(23)),
+            row(26, Some(26))
+        ]
+    );
+    // A row that the statement itself lets refer to something else stays like that.
+    db.execute("UPDATE tree SET id = id + 1, up = up + 1 WHERE id > 20")
+        .unwrap();
+    assert_eq!(
+        integers(&mut db, tree),
+        [
+            row(5, Some(22)),
+            row(22, None),
+            row(23, Some(22)),
+            row(24, Some(23)),
+            row(25, Some(24)),
+            row(27, Some(27))
+        ]
+    );
+    let error = error_of(&mut db, "UPDATE tree SET id = 50 WHERE id = 5");
+    assert!(error.contains("leaves_tree_check"), "{error}");
+    assert_eq!(
+        db.execute("DELETE FROM tree WHERE id = 23 OR id = 27")
+            .unwrap(),
+        QueryResult::Deleted(2)
+    );
+    assert_eq!(integers(&mut db, tree), [row(5, Some(22)), row(22, None)]);
+    assert_eq!(
+        integers(&mut db, "SELECT * FROM leaves ORDER BY n"),
+        [row(22, Some(10)), row(5, Some(50))]
+    );
+    assert_eq!(
+        integers(&mut db, "SELECT leaf FROM notes ORDER BY leaf"),
+        [[None], [None], [Some(10)], [Some(50)]]
+    );
+
+    // Tables whose keys follow each other.
+    db.execute_script(
+        "CREATE TABLE a (n INTEGER PRIMARY KEY);
+         CREATE TABLE b (n INTEGER PRIMARY KEY REFERENCES a ON UPDATE CASCADE);
+         INSERT INTO a VALUES (1), (2); INSERT INTO b VALUES (1), (2);
+         ALTER TABLE a ADD CONSTRAINT back FOREIGN KEY (n) REFERENCES b ON UPDATE CASCADE;
+         UPDATE a SET n = 3 - n; UPDATE a SET n = n + 5; UPDATE b SET n = n + 1",
+    )
+    .unwrap();
+    for table in ["a", "b"] {
+        let sql = format!("SELECT n FROM {table} ORDER BY n");
+        assert_eq!(integers(&mut db, &sql), [[Some(7)], [Some(8)]]);
+    }
+    // What a statement says itself counts, also if it was the same before.
+    db.execute_script(
+        "DROP TABLE notes; DROP TABLE leaves; DELETE FROM tree;
+         INSERT INTO tree VALUES (1, NULL), (2, 1), (3, 2);
+         UPDATE tree SET id = id + 1, up = 2",
+    )
+    .unwrap();
+    assert_eq!(
+        integers(&mut db, tree),
+        [row(2, Some(2)), row(3, Some(2)), row(4, Some(2))]
+    );
+    db.execute("INSERT INTO tree VALUES (2, NULL), (2, 2) ON CONFLICT (id) DO UPDATE SET id = 20")
+        .unwrap();
+    assert_eq!(
+        integers(&mut db, tree),
+        [
+            row(2, Some(2)),
+            row(3, Some(20)),
+            row(4, Some(20)),
+            row(20, Some(20))
+        ]
+    );
+    // A key that changes in two steps, and with others that follow the same one.
+    db.execute_script(
+        "CREATE TABLE x (id INTEGER PRIMARY KEY);
+         CREATE TABLE y (a INTEGER REFERENCES x ON UPDATE CASCADE, b INTEGER REFERENCES x ON UPDATE CASCADE, UNIQUE (a, b));
+         CREATE TABLE z (a INTEGER, b INTEGER, FOREIGN KEY (a, b) REFERENCES y (a, b) ON UPDATE CASCADE);
+         CREATE TABLE w (a INTEGER REFERENCES x ON UPDATE CASCADE, b INTEGER, FOREIGN KEY (a, b) REFERENCES y (a, b) ON UPDATE CASCADE);
+         INSERT INTO x VALUES (1), (2); INSERT INTO y VALUES (1, 1), (2, 1), (2, 2);
+         INSERT INTO z VALUES (1, 1), (2, 1); INSERT INTO w SELECT * FROM y; UPDATE x SET id = 3 - id",
+    )
+    .unwrap();
+    for (table, expected) in [
+        ("y", &[[1, 1], [1, 2], [2, 2]][..]),
+        ("z", &[[1, 2], [2, 2]]),
+        ("w", &[[1, 1], [1, 2], [2, 2]]),
+    ] {
+        let found = integers(&mut db, &format!("SELECT a, b FROM {table} ORDER BY a, b"));
+        assert_eq!(
+            found,
+            expected.iter().map(|row| row.map(Some)).collect::<Vec<_>>()
+        );
+    }
+    // Parts of a key, large values, and numbers that are assigned automatically.
+    db.execute_script(&format!(
+        "CREATE TABLE k (a INTEGER, b TEXT, UNIQUE (b, a));
+         CREATE TABLE l (x TEXT, big TEXT, y INTEGER, id INTEGER GENERATED BY DEFAULT AS IDENTITY,
+                         FOREIGN KEY (x, y) REFERENCES k (b, a) ON UPDATE CASCADE ON DELETE SET NULL);
+         INSERT INTO k VALUES (1, 'a'), (1, 'b'), (2, 'a');
+         INSERT INTO l VALUES ('a', '{}', 1, 7), ('b', NULL, 1, 8), ('a', NULL, 2, 9);
+         UPDATE k SET a = a + 1, b = 'c' WHERE b = 'a'; UPDATE k SET a = NULL WHERE b = 'b';
+         DELETE FROM k WHERE a = 3",
+        "large ".repeat(3000)
+    ))
+    .unwrap();
+    let found = rows(&mut db, "SELECT x, y, LENGTH(big), id FROM l ORDER BY id");
+    let text = |text: &str| Value::Text(text.into());
+    let number = |number| Value::Integer(number);
+    assert_eq!(
+        found,
+        [
+            [text("c"), number(2), number(18000), number(7)],
+            [text("b"), Value::Null, Value::Null, number(8)],
+            [Value::Null, Value::Null, Value::Null, number(9)],
+        ]
+    );
+}
+
+#[test]
+fn rules_come_and_go() {
+    let file = TempFile::new("rules");
+    let mut db = file.open();
+    db.execute_script(
+        "CREATE TABLE p (id INTEGER PRIMARY KEY); INSERT INTO p VALUES (1), (2);
+         CREATE TABLE t (a INTEGER, b INTEGER); INSERT INTO t VALUES (1, 5), (2, 6), (NULL, 7)",
+    )
+    .unwrap();
+    for (rule, expected) in [
+        (
+            "CHECK (b > 5)",
+            "a row of table 't' breaks the rule 't_b_check': CHECK (b > 5)",
+        ),
+        (
+            "FOREIGN KEY (b) REFERENCES p",
+            "a row of table 't' breaks the rule 't_b_fkey': FOREIGN",
+        ),
+        ("CONSTRAINT x CHECK (z > 5)", "table 't' has no column 'z'"),
+        ("FOREIGN KEY (a) REFERENCES t", "has no primary key"),
+        ("CONSTRAINT x UNIQUE (a)", "expected"),
+    ] {
+        let error = error_of(&mut db, &format!("ALTER TABLE t ADD {rule}"));
+        assert!(error.contains(expected), "{rule}: {error}");
+    }
+    db.execute_script(
+        "ALTER TABLE t ADD CHECK (a < b); ALTER TABLE t ADD CONSTRAINT x FOREIGN KEY (a) REFERENCES p ON DELETE CASCADE",
+    )
+    .unwrap();
+    let error = error_of(&mut db, "ALTER TABLE t ADD CONSTRAINT x CHECK (a > 0)");
+    assert!(error.contains("already has a rule 'x'"), "{error}");
+    db.close().unwrap();
+    let mut db = file.open();
+    let sql = "CREATE TABLE t (\n  a INTEGER,\n  b INTEGER,\n  CONSTRAINT t_check CHECK (a < b),\n  \
+               CONSTRAINT x FOREIGN KEY (a) REFERENCES p (id) ON DELETE CASCADE\n)";
+    assert_eq!(db.tables().unwrap()[1].sql, sql);
+    error_of(&mut db, "INSERT INTO t VALUES (2, 1)");
+    error_of(&mut db, "INSERT INTO t VALUES (3, 4)");
+    error_of(&mut db, "DROP TABLE p");
+    error_of(&mut db, "ALTER TABLE t DROP a");
+    db.execute("DELETE FROM p WHERE id = 1").unwrap();
+    assert_eq!(rows(&mut db, "SELECT * FROM t").len(), 2);
+
+    // In the same transaction, and as columns with these names.
+    db.execute_script(
+        "BEGIN; ALTER TABLE t DROP CONSTRAINT x; ALTER TABLE t DROP CONSTRAINT t_check;
+         INSERT INTO t VALUES (9, 0); DROP TABLE p; COMMIT;
+         ALTER TABLE t ADD check INTEGER; ALTER TABLE t ADD constraint TEXT;
+         ALTER TABLE t DROP constraint; ALTER TABLE t DROP COLUMN check",
+    )
+    .unwrap();
+    let error = error_of(&mut db, "ALTER TABLE t DROP CONSTRAINT x");
+    assert!(error.contains("table 't' has no rule 'x'"), "{error}");
+    db.execute_script(
+        "BEGIN; CREATE TABLE u (a INTEGER PRIMARY KEY); INSERT INTO u VALUES (1), (2);
+         ALTER TABLE u ADD CONSTRAINT few CHECK (a < 3)",
+    )
+    .unwrap();
+    error_of(&mut db, "ALTER TABLE u ADD CONSTRAINT fewer CHECK (a < 2)");
+    db.execute_script(
+        "ROLLBACK; BEGIN; CREATE TABLE u (a INTEGER PRIMARY KEY); INSERT INTO u VALUES (1), (2)",
+    )
+    .unwrap();
+    let error = error_of(
+        &mut db,
+        "ALTER TABLE u ADD b INTEGER DEFAULT 3 REFERENCES u",
+    );
+    assert!(error.contains("u_b_fkey"), "{error}");
+    db.execute_script(
+        "ROLLBACK; BEGIN; CREATE TABLE u (a INTEGER PRIMARY KEY); INSERT INTO u VALUES (1), (2);
+         ALTER TABLE u ADD b INTEGER DEFAULT 2 REFERENCES u CHECK (b >= a); COMMIT",
+    )
+    .unwrap();
+    error_of(&mut db, "INSERT INTO u (a) VALUES (3)");
+    error_of(&mut db, "DELETE FROM u WHERE a = 2");
+    // A default that doesn't fit is only a problem for rows.
+    db.execute("CREATE TABLE v (a INTEGER)").unwrap();
+    db.execute("ALTER TABLE v ADD b INTEGER DEFAULT 9 REFERENCES u")
+        .unwrap();
+    error_of(&mut db, "INSERT INTO v (a) VALUES (1)");
+    db.execute("INSERT INTO v VALUES (1, 2)").unwrap();
+}
+
+/// The rows of a query as text.
+fn texts(db: &mut Database, sql: &str) -> Vec<Vec<String>> {
+    let rows = rows(db, sql).into_iter();
+    rows.map(|row| row.iter().map(|value| value.to_string()).collect())
+        .collect()
+}
+
+#[test]
+fn views_are_read_like_tables() {
+    let file = TempFile::new("views");
+    let mut db = file.open();
+    db.execute_script(
+        "CREATE TABLE ports (id INTEGER PRIMARY KEY, name TEXT, depth INTEGER);
+         CREATE TABLE ships (name TEXT, port INTEGER);
+         INSERT INTO ports VALUES (1, 'Lisbon', 17), (2, 'Macau', 4), (3, 'Goa', 9);
+         INSERT INTO ships VALUES ('Ana', 1), ('Bela', 1), ('Cora', 2);",
+    )
+    .unwrap();
+    let created = db.execute("CREATE VIEW deep AS SELECT id, name FROM ports WHERE depth > 5");
+    assert_eq!(created.unwrap(), QueryResult::ViewCreated);
+    db.execute("CREATE VIEW moored AS SELECT s.name, d.name AS port FROM ships s JOIN deep d ON d.id = s.port").unwrap();
+    db.execute("CREATE VIEW counts AS WITH c AS (SELECT port, count(*) AS n FROM moored GROUP BY port) SELECT * FROM c").unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            texts(&mut db, "SELECT * FROM deep ORDER BY id"),
+            [["1", "Lisbon"], ["3", "Goa"]]
+        );
+        assert_eq!(
+            texts(&mut db, "SELECT name, port FROM moored ORDER BY name"),
+            [["Ana", "Lisbon"], ["Bela", "Lisbon"]]
+        );
+        assert_eq!(texts(&mut db, "SELECT * FROM counts"), [["Lisbon", "2"]]);
+        // In a subquery, the names in the view never mean columns outside of it.
+        assert_eq!(
+            texts(
+                &mut db,
+                "SELECT p.name, (SELECT count(*) FROM moored AS m WHERE m.port = p.name) FROM ports p ORDER BY 1"
+            ),
+            [["Goa", "0"], ["Lisbon", "2"], ["Macau", "0"]]
+        );
+        let mut streamed = db
+            .query(
+                "SELECT x FROM deep AS d (x, y) WHERE y = ?",
+                &["Goa".into()],
+            )
+            .unwrap();
+        assert_eq!(
+            streamed.next().unwrap().unwrap().get::<i64>("x").unwrap(),
+            3
+        );
+        drop(streamed);
+        db.close().unwrap();
+        db = file.open();
+    }
+    // They can use indexes, and be used by statements that change rows.
+    let plan = texts(&mut db, "EXPLAIN SELECT * FROM deep WHERE id = 3");
+    assert!(plan.concat().concat().contains("key"), "{plan:?}");
+    db.execute("INSERT INTO ships SELECT 'of ' || name, id FROM deep")
+        .unwrap();
+    db.execute("DELETE FROM ships WHERE port IN (SELECT id FROM deep WHERE name = 'Goa')")
+        .unwrap();
+    db.execute(
+        "UPDATE ships SET name = (SELECT name FROM deep WHERE id = port) WHERE name = 'of Lisbon'",
+    )
+    .unwrap();
+    assert_eq!(
+        texts(&mut db, "SELECT name FROM ships ORDER BY name"),
+        [["Ana"], ["Bela"], ["Cora"], ["Lisbon"]]
+    );
+    for (sql, error) in [
+        (
+            "INSERT INTO deep VALUES (1, 'a')",
+            "'deep' is a view, not a table",
+        ),
+        (
+            "UPDATE deep SET name = 'a'",
+            "'deep' is a view, not a table",
+        ),
+        ("DELETE FROM deep", "'deep' is a view, not a table"),
+        (
+            "ALTER TABLE deep RENAME TO d",
+            "'deep' is a view, not a table",
+        ),
+        (
+            "CREATE INDEX i ON deep (id)",
+            "'deep' is a view, not a table",
+        ),
+        ("DROP TABLE deep", "'deep' is a view, not a table"),
+        ("DROP TABLE IF EXISTS deep", "'deep' is a view, not a table"),
+        ("DROP VIEW ships", "'ships' is a table, not a view"),
+        (
+            "DROP VIEW IF EXISTS ships",
+            "'ships' is a table, not a view",
+        ),
+        ("DROP VIEW d", "there is no view 'd'"),
+        (
+            "CREATE TABLE deep (a INTEGER)",
+            "view 'deep' already exists",
+        ),
+        (
+            "CREATE TABLE IF NOT EXISTS deep (a INTEGER)",
+            "view 'deep' already exists",
+        ),
+        ("CREATE VIEW deep AS SELECT 1", "view 'deep' already exists"),
+        (
+            "CREATE VIEW IF NOT EXISTS ships AS SELECT 1",
+            "table 'ships' already exists",
+        ),
+        (
+            "ALTER TABLE ships RENAME TO deep",
+            "view 'deep' already exists",
+        ),
+        ("CREATE VIEW v AS SELECT * FROM v", "there is no table 'v'"),
+        (
+            "CREATE VIEW v AS SELECT depht FROM ports",
+            "table 'ports' has no column 'depht'",
+        ),
+        (
+            "CREATE VIEW v AS SELECT * FROM ports p, ships",
+            "the view would have two columns called 'name', so one needs another name",
+        ),
+        (
+            "CREATE VIEW v AS SELECT id AS a, name AS \"A\" FROM ports",
+            "the view would have two columns called 'a', so one needs another name",
+        ),
+        (
+            "DROP VIEW deep",
+            "view 'deep' can't be dropped, because the view 'moored' uses it",
+        ),
+        (
+            "DROP TABLE ships",
+            "table 'ships' can't be dropped, because the view 'moored' uses it",
+        ),
+        (
+            "ALTER TABLE ports DROP COLUMN depth",
+            "column 'depth' can't be dropped, because the view 'deep' uses it",
+        ),
+    ] {
+        assert_eq!(error_of(&mut db, sql), error, "{sql}");
+    }
+    assert!(matches!(
+        db.execute_with("CREATE VIEW v AS SELECT ? AS a", &[1.into()]),
+        Err(Error::Syntax { message, .. }) if message == "a definition can't have parameters"
+    ));
+    db.execute("CREATE VIEW IF NOT EXISTS deep AS SELECT 1")
+        .unwrap();
+    for view in ["counts", "moored", "deep", "deep"] {
+        let dropped = db.execute(&format!("DROP VIEW IF EXISTS {view}"));
+        assert_eq!(dropped.unwrap(), QueryResult::ViewDropped);
+    }
+    assert!(db.views().unwrap().is_empty());
+    db.execute("DROP TABLE ships").unwrap();
+}
+
+#[test]
+fn views_keep_their_meaning() {
+    let file = TempFile::new("views-renamed");
+    let mut db = file.open();
+    db.execute_script(
+        "CREATE TABLE t (a INTEGER, b INTEGER, c INTEGER);
+         CREATE TABLE u (a INTEGER, d INTEGER);
+         INSERT INTO t VALUES (1, 2, 3), (4, 5, 6);
+         INSERT INTO u VALUES (1, 7);
+         CREATE VIEW every AS SELECT * FROM t;
+         CREATE VIEW some AS SELECT x.q FROM t AS x (p, q);
+         CREATE VIEW both AS SELECT b, d FROM t JOIN u USING (a);
+         CREATE VIEW inner_one AS SELECT b FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.a = t.a AND c = 3);
+         CREATE VIEW plain AS SELECT count(*) AS n FROM t;
+         CREATE VIEW unnamed AS SELECT (SELECT MAX(c) FROM t) + 1, (SELECT (SELECT 1 FROM t LIMIT 1)) FROM u;
+         CREATE VIEW outer_one AS SELECT \"(SELECT MAX(c) FROM t) + 1\" AS m FROM unnamed;
+         CREATE VIEW grouped AS SELECT (SELECT b FROM t WHERE t.a = u.a) AS x, count(*) AS n
+            FROM u GROUP BY (SELECT b FROM t WHERE t.a = u.a);
+         CREATE VIEW named AS WITH w AS (SELECT 1 AS a), \"my table\" AS (SELECT a FROM w),
+            t AS (SELECT a, c FROM t) SELECT \"my table\".a, u.d, t.c FROM \"my table\", u, t, w AS x WHERE t.a = u.a;
+         CREATE VIEW twice AS WITH w AS (SELECT a FROM t) SELECT w.a, v.a AS other FROM w, w AS v;",
+    )
+    .unwrap();
+    let queries = [
+        (
+            "SELECT * FROM every",
+            vec![vec!["1", "2", "3"], vec!["4", "5", "6"]],
+        ),
+        ("SELECT * FROM some", vec![vec!["2"], vec!["5"]]),
+        ("SELECT * FROM both", vec![vec!["2", "7"]]),
+        ("SELECT * FROM inner_one", vec![vec!["2"]]),
+        ("SELECT n FROM plain", vec![vec!["2"]]),
+        ("SELECT n FROM plain", vec![vec!["2"]]),
+        ("SELECT * FROM outer_one", vec![vec!["7"]]),
+        ("SELECT * FROM grouped", vec![vec!["2", "1"]]),
+        ("SELECT * FROM named", vec![vec!["1", "7", "3"]]),
+        ("SELECT sum(a * other) FROM twice", vec![vec!["25"]]),
+    ];
+    let check = |db: &mut Database, when: &str| {
+        for (sql, expected) in &queries {
+            assert_eq!(texts(db, sql), *expected, "{sql} after {when}");
+        }
+        // What is given as SQL means the same.
+        let script = |db: &mut Database| {
+            let tables = db.tables().unwrap().into_iter().map(|table| table.sql);
+            let tables: Vec<_> = tables.collect();
+            let views = db.views().unwrap().into_iter().map(|view| view.sql);
+            (tables, views.collect::<Vec<_>>())
+        };
+        let (tables, views) = script(db);
+        let file = TempFile::new("views-copy");
+        let mut copy = file.open();
+        tables
+            .iter()
+            .for_each(|sql| drop(copy.execute(sql).unwrap()));
+        for table in db.tables().unwrap() {
+            let found = texts(db, &format!("SELECT * FROM \"{}\"", table.name));
+            for row in found {
+                let row = row
+                    .iter()
+                    .map(|value| value.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                copy.execute(&format!("INSERT INTO \"{}\" VALUES ({row})", table.name))
+                    .unwrap();
+            }
+        }
+        for sql in &views {
+            copy.execute(sql)
+                .unwrap_or_else(|e| panic!("{sql} after {when}: {e}"));
+        }
+        for (sql, expected) in &queries {
+            assert_eq!(
+                texts(&mut copy, sql),
+                *expected,
+                "{sql} in a copy after {when}: {views:?}"
+            );
+        }
+    };
+    check(&mut db, "nothing");
+    for sql in [
+        "ALTER TABLE t RENAME TO \"my table\"",
+        "ALTER TABLE \"my table\" RENAME COLUMN a TO \"select\"",
+        "ALTER TABLE u RENAME COLUMN a TO c",
+        "ALTER TABLE u ADD COLUMN b INTEGER",
+        "ALTER TABLE \"my table\" ADD COLUMN d INTEGER DEFAULT 8",
+        "ALTER TABLE u ADD COLUMN \"new \"\"c\"\"\" INTEGER",
+        "ALTER TABLE u RENAME TO t",
+        "ALTER TABLE \"my table\" RENAME COLUMN b TO a",
+    ] {
+        db.execute(sql).unwrap();
+        check(&mut db, sql);
+        db.close().unwrap();
+        db = file.open();
+        check(&mut db, "opening it again");
+    }
+    let views = db.views().unwrap();
+    assert_eq!(
+        (&views[0].name[..], &views[0].sql[..]),
+        (
+            "every",
+            "CREATE VIEW every AS SELECT * FROM (SELECT \"select\" AS a, a AS b, c FROM \"my table\") AS t"
+        )
+    );
+}
+
+#[test]
+fn views_let_go_of_what_they_do_not_use() {
+    let file = TempFile::new("views-unused");
+    let mut db = file.open();
+    db.execute_script(
+        "CREATE TABLE t (a INTEGER, b INTEGER, c INTEGER);
+         INSERT INTO t VALUES (1, 2, 3);
+         CREATE VIEW v AS SELECT r FROM t AS x (p, q, r);
+         CREATE VIEW w AS SELECT (SELECT count(*) FROM t AS u WHERE u.a = t.c) AS m FROM t;",
+    )
+    .unwrap();
+    for (column, view) in [("c", "v"), ("a", "w")] {
+        assert_eq!(
+            error_of(&mut db, &format!("ALTER TABLE t DROP COLUMN {column}")),
+            format!("column '{column}' can't be dropped, because the view '{view}' uses it")
+        );
+    }
+    db.execute("DROP VIEW w").unwrap();
+    for sql in [
+        "ALTER TABLE t DROP COLUMN a",
+        "ALTER TABLE t ADD COLUMN a INTEGER DEFAULT 9",
+        "ALTER TABLE t DROP COLUMN b",
+    ] {
+        db.execute(sql).unwrap();
+        // The names go on belonging to the same columns.
+        assert_eq!(texts(&mut db, "SELECT * FROM v"), [["3"]]);
+        let sql = db.views().unwrap().remove(0).sql;
+        db.execute(&sql.replace("VIEW v", "VIEW x")).unwrap();
+        assert_eq!(texts(&mut db, "SELECT * FROM x"), [["3"]], "{sql}");
+        db.execute("DROP VIEW x").unwrap();
+    }
+    // A condition, a join and a sort also need their columns.
+    for query in [
+        "SELECT 1 AS x FROM t WHERE c > 0",
+        "SELECT 1 AS x FROM t ORDER BY c",
+        "SELECT count(*) AS x FROM t GROUP BY c",
+        "SELECT 1 AS x FROM t JOIN (SELECT 3 AS c) AS u USING (c)",
+        "SELECT 1 AS x FROM (SELECT * FROM t) AS u",
+        "SELECT 1 AS x WHERE EXISTS (SELECT 1 FROM t WHERE c = 1)",
+        "SELECT 1 AS x FROM t UNION SELECT c FROM t",
+    ] {
+        db.execute(&format!("CREATE VIEW x AS {query}")).unwrap();
+        db.execute("DROP VIEW v").unwrap();
+        assert_eq!(
+            error_of(&mut db, "ALTER TABLE t DROP COLUMN c"),
+            "column 'c' can't be dropped, because the view 'x' uses it",
+            "{query}"
+        );
+        db.execute("CREATE VIEW v AS SELECT c FROM t").unwrap();
+        db.execute("DROP VIEW x").unwrap();
+    }
+}
+
+#[test]
+fn views_get_the_time_and_have_limits() {
+    let file = TempFile::new("views-limits");
+    let mut db = file.open();
+    db.execute_script(
+        "CREATE TABLE t (a INTEGER);
+         INSERT INTO t VALUES (1);
+         CREATE VIEW now AS SELECT CURRENT_TIMESTAMP AS x;",
+    )
+    .unwrap();
+    // It is the same everywhere in a statement.
+    for _ in 0..100 {
+        let sql =
+            "SELECT count(*) FROM now, now AS n WHERE now.x = CURRENT_TIMESTAMP AND n.x = now.x";
+        assert_eq!(texts(&mut db, sql), [["1"]]);
+    }
+    let first = texts(&mut db, "SELECT x FROM now");
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    assert_ne!(texts(&mut db, "SELECT x FROM now"), first);
+
+    // Its SQL still fits after the table has changed.
+    let tables: Vec<_> = (0..62).map(|i| format!("t AS t{i}")).collect();
+    let tables = tables.join(", ");
+    let sql = format!("CREATE VIEW wide AS SELECT 1 AS a FROM (SELECT * FROM {tables}) AS x");
+    db.execute(&sql).unwrap();
+    db.execute("ALTER TABLE t ADD b INTEGER").unwrap();
+    let sql = db.views().unwrap().remove(1).sql;
+    assert!(sql.contains("(SELECT a FROM t) AS t61"), "{sql}");
+    db.execute("DROP VIEW wide").unwrap();
+    db.execute(&sql).unwrap();
+    assert_eq!(texts(&mut db, "SELECT * FROM wide"), [["1"]]);
+
+    // Only a plain query can go beyond the limit in `FROM`.
+    let nested = |inner: &str| {
+        (0..11).fold(inner.to_string(), |sql, _| {
+            format!("SELECT 1 FROM ({sql}) AS x")
+        })
+    };
+    db.execute(&nested("SELECT a, 1 FROM t")).unwrap();
+    for inner in [
+        "SELECT a + 1 FROM t".to_string(),
+        format!("SELECT {} TRUE FROM t", "NOT ".repeat(200_000)),
+        format!(
+            "SELECT {}1{} FROM t",
+            "(".repeat(200_000),
+            ")".repeat(200_000)
+        ),
+    ] {
+        let error = error_of(&mut db, &nested(&inner));
+        assert!(error.contains("nested"), "{error}");
+    }
+
+    // Subqueries of the result don't count with the joins.
+    db.execute("CREATE VIEW one AS SELECT a FROM t").unwrap();
+    let sql = format!("SELECT (SELECT count(*) FROM t) FROM one, t AS u, {tables}");
+    assert_eq!(texts(&mut db, &sql), [["1"]]);
+
+    // Each one joins the one before with itself.
+    db.execute("CREATE VIEW v0 AS SELECT a FROM t").unwrap();
+    let error = (1..).find_map(|i| {
+        let before = i - 1;
+        let sql =
+            format!("CREATE VIEW v{i} AS SELECT x.a FROM v{before} x JOIN v{before} y USING (a)");
+        db.execute(&sql).err().map(|error| (error, before))
+    });
+    let error = error.unwrap().0.to_string();
+    assert!(
+        error.contains("a query can join up to 64 tables"),
+        "{error}"
+    );
+    assert_eq!(texts(&mut db, "SELECT * FROM v4"), [["1"]]);
+
+    db.execute("CREATE VIEW w0 AS SELECT a FROM t").unwrap();
+    let error = (1..).find_map(|i| {
+        let before = i - 1;
+        let sql = format!("CREATE VIEW w{i} AS SELECT a FROM w{before} LIMIT 5");
+        db.execute(&sql).err().map(|error| (error, before))
+    });
+    let (error, last) = error.unwrap();
+    assert!(error.to_string().contains("nested too deeply"), "{error}");
+    assert!(last > 5);
+    let sql = format!("SELECT * FROM w{last}");
+    assert_eq!(texts(&mut db, &sql), [["1"]]);
+
+    // What they are like after a change of the table can also be created.
+    db.execute("ALTER TABLE t ADD c INTEGER").unwrap();
+    let views = db.views().unwrap();
+    for view in views.iter().filter(|view| view.name.starts_with('w')) {
+        let sql = view
+            .sql
+            .replace("VIEW w", "VIEW x")
+            .replace("FROM w", "FROM x");
+        db.execute(&sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    assert_eq!(texts(&mut db, &format!("SELECT * FROM x{last}")), [["1"]]);
+
+    db.execute("CREATE VIEW u0 AS SELECT a FROM t UNION SELECT a + 1 FROM t")
+        .unwrap();
+    let error = (1..).find_map(|i| {
+        let before = i - 1;
+        let sql = format!(
+            "CREATE VIEW u{i} AS SELECT a FROM u{before} UNION SELECT a + 1 FROM u{before}"
+        );
+        db.execute(&sql).err().map(|error| (error, before))
+    });
+    let (error, last) = error.unwrap();
+    let (error, sql) = (error.to_string(), format!("SELECT count(*) FROM u{last}"));
+    assert_eq!(texts(&mut db, &sql), [[(last + 2).to_string()]]);
+    assert!(
+        error.contains("there are more than 1000") || error.contains("nested too deeply"),
+        "{error}"
     );
 }

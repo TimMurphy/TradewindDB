@@ -1,6 +1,6 @@
 # TradewindDB specification
 
-This is the record of what TradewindDB should do. It describes intent; work is delivered in milestones. Milestones 1 to 7 are done. Milestones 8 to 12 are what is left until version 1.0, in the order in which they are worked on. Details that only show during the work are settled then, and recorded here.
+This is the record of what TradewindDB should do. It describes intent; work is delivered in milestones. Milestones 1 to 11 are done. Milestone 12 leads to version 1.0, and only publishing that is left of it. Details that only show during the work are settled then, and recorded here.
 
 ## Overview
 
@@ -15,7 +15,7 @@ TradewindDB is a database engine that supports SQL. It is written from scratch i
   - Each result is written out as soon as its statement finishes. If the reader of the output goes away, the remaining statements still run.
   - If the database can't be closed properly, the shell says so and exits with an error, because the log then has to be kept.
   - Control characters in values, and characters that change the direction of text, are shown escaped, except as CSV.
-  - An argument that starts with a dash is an option, unless it follows `--`. The options are `--csv` and `--help`.
+  - An argument that starts with a dash is an option, unless it follows `--`. The options are `--csv`, `--read-only`, `--help` and `--version`.
 - A server may be added on top of the library after version 1.0. It is not planned in detail.
 
 ## Dependencies
@@ -49,7 +49,7 @@ A thin slice through every layer: create a table, insert rows, query them, and f
 - `INSERT INTO t [(cols)] VALUES (...), (...)`. Columns left out are set to `NULL`.
 - `SELECT * | col, ... FROM t [WHERE expr]`
 - Expressions: literals, columns, unary minus, `=`, `<>`, `!=`, `<`, `<=`, `>`, `>=`, `IS [NOT] NULL`, `AND`, `OR`, `NOT` and parentheses.
-- Keywords and identifiers are case-insensitive. Identifiers are made of ASCII letters, digits and underscores. Quoted identifiers are not supported yet.
+- Keywords and identifiers are case-insensitive. Identifiers are made of ASCII letters, digits and underscores. Others have to be in double quotes.
 - Expressions can nest up to 100 levels deep.
 - `--` starts a comment that runs to the end of the line.
 
@@ -145,12 +145,14 @@ Tables can have primary keys and indexes, so that finding a few rows doesn't mea
 
 ### Building an index
 
-- Others can go on reading and committing while `CREATE INDEX` runs. It first commits an entry in the catalog for an unfinished index. Then it goes through the table in the order of the row ids, and adds a limited number of rows in each commit, so that nobody has to wait for long. That is 4,000 rows, with a pause of a millisecond in between, without which the build would often get the lock for commits again before those who wait for it.
-- Each of these commits also saves how far the index goes. Other commits keep the part up to there up to date, and leave later rows to the build. Nothing is missed, because only one session commits at a time, and each uses the newest version.
+- Others can go on reading and committing while `CREATE INDEX` runs. It first commits an entry in the catalog for an unfinished index. Then it adds a limited number of rows in each commit, so that nobody has to wait for long. It begins with 4,000, and adapts that so that a commit keeps others from making theirs for about 0.1 seconds. There is a pause of a millisecond in between, without which the build would often get the lock for commits again before those who wait for it.
+- If the table has more than 4,000 rows, the entries of all rows in a snapshot are sorted first, in a temporary file if they don't fit in memory, and added in that order. In any other order, each could need another page of a large index. After that, the build goes through the table in the order of the row ids, and corrects the entries of rows that have changed since the snapshot.
+- Each commit of this last part also saves how far the index goes. Other commits keep the part up to there up to date, and leave later rows to the build. Nothing is missed, because only one session commits at a time, and each uses the newest version.
+- An entry of the snapshot that is out of date can have the key of a new one in a unique index. The build then starts again with an empty index, and adds the rows in the order of their ids. That takes longer, but the index never has anything then but what it should. Small tables are always done like this.
 - Statements don't use an unfinished index. The last commit of the build marks it as finished, and snapshots from then on can use it.
 - If the rows turn out to break the uniqueness of the index, `CREATE INDEX` fails with `Constraint`, and the index is removed. Changes by others don't fail because of an unfinished index. One that breaks its uniqueness, or has a value that is too long for the index, makes the build fail instead, even if it is undone before the build gets to it.
 - The session that builds an index claims its name. If that session was closed or killed, the unfinished index is of no use. It is removed by the next session to open the database, even if others have it open, because the free name shows that nobody is building the index any more. A `CREATE INDEX` or `DROP INDEX` with its name also removes it.
-- `DROP INDEX` frees all pages of the index in one commit, which others have to wait for.
+- `DROP INDEX` frees all pages of the index in one commit, which others have to wait for. It reads them all first, to find damage, but changes only the root page.
 
 ### Storage
 
@@ -189,8 +191,8 @@ Queries on one table can calculate, sort, limit and summarize.
 - Arithmetic on integers: `+`, `-`, `*`, `/` and `%`. Division drops the remainder. A result that doesn't fit in 64 bits and a division by zero fail with an error of their own, `Arithmetic`. Arithmetic with `NULL` gives `NULL`.
 - `||` joins texts. `LENGTH`, `LOWER`, `UPPER`, `SUBSTR`, `ABS` and `COALESCE` are the first functions. `LOWER` and `UPPER` only change ASCII letters. Lengths and places in a text count characters, and the first has the number 1.
 - `[NOT] IN (expr, ...)`, `[NOT] BETWEEN`, `[NOT] LIKE` with `%` and `_`, and `CASE`. `LIKE` is case-sensitive. `ESCAPE` names a character that makes the next one in the pattern stand for itself. There is none by default.
-- Aggregates: `COUNT(*)`, and `COUNT`, `SUM`, `MIN` and `MAX` of an expression, each optionally with `DISTINCT`. They leave out `NULL`. Without `GROUP BY`, they give one row, even for no rows at all. Then `COUNT` is 0 and the others are `NULL`. `AVG` comes with the types of milestone 9.
-- The sum of a `SUM` fails with `Arithmetic` only if the whole of it doesn't fit, whatever the order of the rows.
+- Aggregates: `COUNT(*)`, and `COUNT`, `SUM`, `MIN` and `MAX` of an expression, each optionally with `DISTINCT`. They leave out `NULL`. Without `GROUP BY`, they give one row, even for no rows at all. Then `COUNT` is 0 and the others are `NULL`. `AVG` is described with the types of [milestone 9](#milestone-9).
+- The sum of a `SUM` fails with `Arithmetic` only if the whole of it doesn't fit, whatever the order of the rows. For a `REAL`, the order can matter, because each step is rounded.
 - `GROUP BY` can use names and numbers of result columns too. Unlike in `ORDER BY`, a name means the column of the table first, as in PostgreSQL.
 - A column outside an aggregate has to be in the `GROUP BY`. `NULL`s make one group, and count as the same for `DISTINCT`.
 - `ORDER BY` can use names and numbers of result columns, and columns that aren't in the result. A name by itself means the column of the result, if there is one. With `GROUP BY`, the same rule applies to these as to the result, and with `DISTINCT`, only expressions of the result can be used. `NULL` comes first, or last with `DESC`, which is the order of the indexes.
@@ -203,7 +205,7 @@ Queries on one table can calculate, sort, limit and summarize.
 - `ORDER BY` with a small `LIMIT` only keeps the rows that can still be in the result, and doesn't sort all others.
 - With `ORDER BY` and a `LIMIT`, only the first rows are read if an index has the order. Otherwise sorting is faster, because reading rows in another order than the table's is slow. If the condition has terms for which another index fits as well or better, that one is used instead, because it may lead to few rows. Rows are then read in the order of the index until there are enough. This stops if it finds too few rows that meet the condition, before it would take longer than reading the whole table, which is then done instead. Rows that the transaction has changed are sorted along with those that were found.
 - Ids of rows that are found through indexes are sorted, in batches that fit in memory. A condition with long lists uses an index only for as many combinations of values as help, and for 100,000 at most.
-- Sorting, grouping and `DISTINCT` use memory up to a limit, and temporary files for what doesn't fit. The limit is about 16 MiB for each of these steps. Sorted parts are written to files and then merged. Groups, and the rows that `DISTINCT` has seen, are in hash tables. Rows for which there is no space are divided by the hash of their keys into 16 parts, which are then done one after the other, and divided again if necessary. A result can therefore be larger than memory once rows can be read one at a time, in milestone 7.
+- Sorting, grouping and `DISTINCT` use memory up to a limit, and temporary files for what doesn't fit. The limit is about 16 MiB for each of these steps, unless the [settings](#settings) change it. Sorted parts are written to files and then merged. Groups, and the rows that `DISTINCT` has seen, are in hash tables. Rows for which there is no space are divided by the hash of their keys into 16 parts, which are then done one after the other, and divided again if necessary. A result can therefore be larger than memory once rows can be read one at a time, in milestone 7.
 - Each session has at most one temporary file, which is made of blocks that are used again once they have been read. A checksum of each block is kept in memory, so damage is noticed. An error with the file, such as a full disk, only makes the statement fail.
 - Temporary files are in the lock folder, so they are as private as the database, and need space on the same disk. They are removed when the statement ends. What a killed program leaves could fill the disk, so it doesn't stay until the last session closes: whoever opens the database next removes the temporary files of sessions that are gone.
 - `MIN` and `MAX` of the first column of an index only read its ends, if the query has no other aggregates and no groups. The same goes for a later column if the condition gives those before it a certain value. `IN` and `IS NULL` use indexes, and so does `OR` if an index fits each side. If these are different ones, each side has to give certain values, not only a range, because several ranges could lead to most of the table more than once.
@@ -308,7 +310,7 @@ Measured on one Linux computer with an NVMe disk, with 200,000 rows in each tabl
 
 ## Milestone 9
 
-Rows can be large, and there are more types of values. This changes the file format, to version 6, which also saves which key of a table is the primary one. Version 6 isn't settled until the milestone is done, so a file made by a build from before that may not work in an older one of the same version. Later milestones raise the version again if they need to, and older files are upgraded when they are opened, as before.
+Rows can be large, and there are more types of values. This changes the file format, to version 6, which also saves which key of a table is the primary one. This milestone is done, and with it version 6: files from builds between its steps may not work in older ones of the same version. Later milestones raise the version again if they need to, and older files are upgraded when they are opened, as before.
 
 ### Large rows
 
@@ -327,87 +329,176 @@ The limits, and how large rows are handled, are the same as in PostgreSQL, which
 
 ### Types
 
-- `REAL`, a 64-bit floating-point number. `NaN` can't be stored, and a calculation that gives `NaN` or infinity is an error. `-0.0` and `0.0` are the same value.
-- `DECIMAL(precision, scale)`, an exact number with up to 38 digits, of which `scale` are after the point. `NUMERIC` means the same. Without a scale, it is 0. A number with a point, such as `12.50`, is a `DECIMAL`, and one with an exponent, such as `1e3`, a `REAL`.
-- Calculations with `DECIMAL` are exact, except that a division and a value with more digits than its column has are rounded, with halves away from zero. A result with more than 38 digits is an error.
-- `BLOB`, any bytes, written as `X'00FF'`.
-- `DATE`, and `TIMESTAMP` in UTC with microseconds, written as `DATE '2027-01-01'` and `TIMESTAMP '2027-01-01 12:00:00'`, with functions for the current time and for the parts of a date. Time zones aren't supported: programs convert to local time themselves.
-- `CAST(expr AS type)` converts between types. Typing stays strict otherwise, with one exception: an `INTEGER` can be used where a `DECIMAL` is needed, and either of them where a `REAL` is. An `INTEGER` that a `REAL` can't represent exactly is an error.
-- `AVG`, which gives a `DECIMAL` for a `DECIMAL` and a `REAL` for anything else, and `ROUND`.
+- `REAL`, a 64-bit floating-point number. `NaN` can't be stored, and a calculation that gives `NaN` or infinity is an error. `-0.0` and `0.0` are the same value. As a text, it has as many digits as it takes to tell it from all others, and always a point or an exponent.
+- `DECIMAL(precision, scale)`, an exact number with up to 38 digits, of which `scale` are after the point. `NUMERIC` means the same. Without a scale, it is 0, and without a precision, that is 38. The scale is only a matter of how a value is written: `1.50` and `1.5` are equal, also as a key and in groups. A number with a point, such as `12.50`, is a `DECIMAL`, and one with an exponent, such as `1e3`, a `REAL`.
+- Calculations with `DECIMAL` are exact, except that a division and a value with more digits than its column has are rounded, with halves away from zero. A value that then still has too many digits before the point for its column is an error, and so is a result with more than 38 digits. The result of a division has 16 digits, or as many after the point as one of the operands if that is more and they fit, and no further zeros at the end.
+- `BLOB`, any bytes, written as `X'00FF'`. `LENGTH`, `SUBSTR` and `||` also work with its bytes. A `CAST` between `BLOB` and `TEXT` keeps the content, which has to be UTF-8 for a `TEXT`.
+- `DATE`, and `TIMESTAMP` in UTC with microseconds, written as `DATE '2027-01-01'` and `TIMESTAMP '2027-01-01 12:00:00'`, from the year 1 to 9999. Digits after the sixth are rounded. Time zones aren't supported: programs convert to local time themselves.
+- `CURRENT_DATE` and `CURRENT_TIMESTAMP` give the time at which the statement started, which is the same everywhere in it. These two words are reserved, unlike the names of the types.
+- `EXTRACT(field FROM time)` gives `YEAR`, `QUARTER`, `MONTH`, `DAY`, `DOW` (the day of the week, from 0 for Sunday), `DOY` (the day of the year), `HOUR` and `MINUTE` as an `INTEGER`, and `SECOND` and `EPOCH` (the seconds since 1970) as a `DECIMAL` with six digits after the point. `TO_TIMESTAMP(seconds)` is the opposite of the last.
+- Days can be added to a `DATE` and subtracted, and two dates subtracted from each other, which gives days. There is no type for intervals.
+- `CAST(expr AS type)` converts between types. Typing stays strict otherwise, with one exception: an `INTEGER` can be used where a `DECIMAL` is needed, and either of them where a `REAL` is. An `INTEGER` that a `REAL` can't represent exactly is an error. Comparing an `INTEGER` with a `REAL` is always exact, and never an error. A `DECIMAL` that is used as a `REAL` is rounded, also to be compared with one, so `0.1 = 1e-1` is true.
+- A `CAST` from any number to an `INTEGER` rounds halves away from zero. One from an `INTEGER` to a `REAL` gives the nearest one. Any type can become a `TEXT`, and a `TEXT` that is written like a value of a type can become that. `INTEGER` and `BOOLEAN` can become each other, where 1 is `TRUE`. A `DATE` as a `TIMESTAMP` is the start of the day.
+- An index can also be used for a comparison with a number of another type. That number is rounded to the type of the column, and the comparison changed to one that is true for the same rows.
+- `AVG` gives a `DECIMAL` for a `DECIMAL`, and a `REAL` for anything else. `ROUND(number, places)` keeps the type, rounds halves away from zero, and never adds digits. Without `places`, it rounds to a whole number, and if that is negative, to tens, hundreds and so on. A `REAL` is rounded as it is written, so `ROUND(1.005e0, 2)` is `1.01`.
 - All types can be in indexes, whose order is that of the values.
 
 ### Steps
 
 1. Format version 6, upgrading, and the trees for large values. Done.
 2. Compression. Done. It takes about 4 seconds for a gigabyte, and source code gets half as large.
-3. `REAL` and `CAST`.
-4. `DECIMAL` and `AVG`.
-5. `BLOB`, `DATE` and `TIMESTAMP`.
-6. Crash, damage and stress tests with large rows, and measurements.
+3. `REAL` and `CAST`. Done.
+4. `DECIMAL`, `AVG` and `ROUND`. Done.
+5. `BLOB`, `DATE` and `TIMESTAMP`. Done.
+6. Crash, damage and stress tests with large rows, and measurements. Done. A desktop computer inserts 100 MB in rows of 10 KB in 0.8 seconds, and reads them in 0.1 to 0.2. Reading or changing another column of these 10,000 rows takes 3 and 50 milliseconds.
 
 ## Milestone 10
 
 Tables can be changed and dropped, and can fill in values by themselves.
 
 - `DROP TABLE t`, which also drops its indexes and large values, and frees their pages in one commit.
-- `ALTER TABLE t RENAME TO name`, `RENAME COLUMN a TO b`, `ADD COLUMN ...` and `DROP COLUMN a`. Adding and dropping a column doesn't rewrite the rows. Rows from before have the new column's default, so a `NOT NULL` column needs one if the table has rows. A column that needs a different value in each row, because it is a key, unique or numbered automatically, can only be added to a table without rows. A column that is part of a key or an index can't be dropped. `ALTER INDEX name RENAME TO name` is there too.
+- `ALTER TABLE t RENAME TO name`, `RENAME [COLUMN] a TO b`, `ADD [COLUMN] ...` and `DROP [COLUMN] a`. Adding and dropping a column doesn't rewrite the rows. A dropped column keeps its place, and counts towards the limit of 1,600. Its values go when the row is changed next. Rows from before have the new column's default, as it is calculated when the column is added, so a `NOT NULL` column needs one if the table has rows. A column that needs a different value in each row, because it is a key, unique or numbered automatically, can only be added to a table without rows. Rows that the transaction has deleted itself count too. A column that is part of a key or an index can't be dropped, and neither can the last one. `ALTER INDEX name RENAME TO name` is there too.
 - `IF NOT EXISTS` and `IF EXISTS` for creating and dropping.
-- `DEFAULT value` for a column, and `DEFAULT` in place of a value in an `INSERT` or `UPDATE`.
-- Numbers that are assigned automatically, for one `INTEGER` column of a table: `id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY`, as in standard SQL. With `ALWAYS` in place of `BY DEFAULT`, an `INSERT` can't give a number of its own. Sessions that insert at the same time don't wait for each other or conflict because of them. They therefore have gaps, and aren't always in the order of the commits. `RETURNING` gives them to the program.
-- Names in double quotes can have any characters, and can be reserved words. They are still case-insensitive.
+- `DEFAULT value` for a column, and `DEFAULT` in place of a value in an `INSERT` or `UPDATE`. `INSERT INTO t DEFAULT VALUES` adds a row that only has those. The value is a constant, a call, or anything in parentheses, without columns, queries or parameters. It is calculated for each statement, so `CURRENT_TIMESTAMP` gives the time of the insert, which is the same as elsewhere in the statement. The catalog has the SQL of it. Creating the table calculates it once, to report a mistake then. `DEFAULT` is a reserved word.
+- Numbers that are assigned automatically, for one `INTEGER` column of a table: `id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY`, as in standard SQL. The column is `NOT NULL`, and can't have another default. The first is 1, or another one with `(START WITH number)` at the end. With `ALWAYS` in place of `BY DEFAULT`, an `INSERT` or `UPDATE` can't give a number of its own, except for `INSERT INTO t (columns) OVERRIDING SYSTEM VALUE ...`, which is for copying rows. None is used again after a commit, including those that statements gave themselves. Outside a transaction, a statement gets larger ones than all that were committed before. Sessions that insert at the same time don't wait for each other or conflict because of them. They therefore have gaps, and aren't always in the order of the commits. `RETURNING` gives them to the program. The catalog has the last number of each table, which a commit raises. A transaction claims the numbers that it takes, and the largest that it gives itself, so that others take larger ones. If a statement gives a row a number that another transaction has just taken, only a key keeps both out. It takes one at first, and up to 1,024 at once if it needs more.
+- Names in double quotes can have any characters, and can be reserved words. They are still case-insensitive, as far as ASCII letters go, so `"Port"` and `port` are the same. `"` in a name is written twice. What the engine gives as SQL has quotes where a name needs them.
 - All of this can be part of a transaction, except for what `CREATE INDEX` rules out.
-- A transaction that has changed rows of a table conflicts with one that drops or alters it. Older snapshots go on seeing the table as it was.
-- A table is known by its root page so far, which another table can have after a `DROP TABLE`. Tables get numbers that are never used again, for claims and for transactions that are open meanwhile.
+- A transaction that has changed rows of a table can't commit after somebody else has dropped or altered it, and fails with `Conflict`. Nobody waits for it, and if it commits first, its changes are dropped with the table. Older snapshots go on seeing the table as it was.
+- Dropping a table waits while somebody is building an index for it. It is a conflict if an index has been created that the transaction doesn't know. The same goes for dropping a column. Rows that somebody else has added before the transaction commits get the default of its new column.
+- Tables and indexes have numbers that are never used again, for claims and for transactions that are open meanwhile. Root pages aren't enough for that, because another table can have them after a `DROP TABLE`.
 
 ### Steps
 
-1. Numbers for tables, and `DROP TABLE`.
-2. `ALTER TABLE`, defaults and quoted names.
-3. Numbers that are assigned automatically.
-4. Interleaved, crash and stress tests with definitions that change.
+1. Numbers for tables, `DROP TABLE`, `IF EXISTS` and `IF NOT EXISTS`. Done.
+2. Defaults and quoted names. Done.
+3. `ALTER TABLE`. Done.
+4. Numbers that are assigned automatically. Done.
+5. Interleaved, crash and stress tests with definitions that change. Done.
 
 ## Milestone 11
 
 The database can keep more rules by itself.
 
-- `CHECK (expr)` for a column or a table. A row is refused if the condition is false, but not if it is `NULL`.
-- `FOREIGN KEY (col, ...) REFERENCES t (col, ...)`, and `REFERENCES` after a column. The columns referred to have to be a primary key or unique. A foreign key with a `NULL` isn't checked.
-- `ON DELETE` and `ON UPDATE` with `NO ACTION`, which is the default, `RESTRICT`, `CASCADE`, `SET NULL` or `SET DEFAULT`. Changes that these cause are part of the statement.
+- `CHECK (expr)` for a column or a table. A row is refused if the condition is false, but not if it is `NULL`. The condition can use all columns of the row, but no queries or parameters. `CURRENT_DATE` is when the row is inserted or changed. Each has a name, which errors say: `CONSTRAINT name CHECK (expr)`, or one that is made up as in PostgreSQL, such as `ships_length_check` if it uses only that column, and `ships_check` otherwise. The catalog has the SQL of it. An `UPDATE` only looks at those whose columns it sets.
+- `FOREIGN KEY (col, ...) REFERENCES t (col, ...)`, and `REFERENCES` after a column. The columns referred to have to be a primary key or have a unique index, and the same types, where a `DECIMAL` has the same number of digits after the point. Without them, it is the primary key. A foreign key with a `NULL` isn't checked. It gets a name like a `CHECK`, such as `ships_port_fkey`.
+- `ON DELETE` and `ON UPDATE` with `NO ACTION`, which is the default, `RESTRICT`, `CASCADE`, `SET NULL` or `SET DEFAULT`. Changes that these cause are part of the statement, but aren't counted or returned. They go by the rows after the statement's own changes. A row follows the key of the row that it referred to before the statement, also if that changes in several steps, unless the statement says itself what it refers to. As in PostgreSQL, the foreign keys of a table take their turns, and its other rules are checked after each of them. So `SET id = id + 1, parent = parent + 1` does what it says. `RESTRICT` doesn't allow it even if another row gets the key.
 - Foreign keys are checked at the end of each statement, like uniqueness.
+- If rows referred to are changed or deleted, an index on the columns of the foreign key is used to find those that refer to them. Without one, the statement reads the whole table once.
 - Two transactions must not break a foreign key together, one by deleting a row and the other by referring to it. Whoever refers to a row claims its key. Several can do that at once, so claims get a second kind that can be shared. Whoever deletes or changes a key claims it alone. A claim ends with its transaction, so after claiming, both sides also look at the newest committed version: whether the key is still there, and whether any row refers to it. If that differs from the snapshot in a way that breaks the foreign key, the transaction fails with `Conflict`.
-- A table or column that a foreign key of another table, a view or a `CHECK` uses can't be dropped before that is. Renaming it changes them too.
-- Rules can be added to a table with rows by `ALTER TABLE ... ADD CONSTRAINT`, which checks them, and removed again by `DROP CONSTRAINT`.
-- `INSERT ... ON CONFLICT DO NOTHING` and `DO UPDATE SET ...`, for rows whose key is there already.
-- `CREATE VIEW name AS SELECT ...` and `DROP VIEW`. Rows can't be changed through a view.
+- Whoever doesn't know a foreign key yet claims nothing because of it. A transaction can therefore not commit changes of a table to which somebody else's new foreign key refers. A transaction that adds a foreign key also claims the name of the table that it refers to, as `DROP TABLE` and dropping a unique index do. A foreign key has a number like tables and indexes, so that one that was dropped and added again isn't taken for the same.
+- A table, unique index or column that a foreign key, a view or a `CHECK` uses can't be dropped before that is. Renaming it changes them too.
+- Rules can be added to a table with rows by `ALTER TABLE ... ADD CONSTRAINT`, which checks them, and removed again by `DROP CONSTRAINT`. Only a `CHECK` and a foreign key have such a name. A unique index can be added as a key, and keys that come with a table stay. If anything was committed since the snapshot, the rows are checked again at the commit, which others have to wait for, and it is a conflict if they break the rule. This isn't necessary for a new column whose rules are only about itself, because all rows have the same there.
+- `INSERT ... ON CONFLICT DO NOTHING` and `DO UPDATE SET ... [WHERE ...]`, for rows whose key is there already. As in PostgreSQL, `ON CONFLICT (columns)` is about one key, which `DO UPDATE` needs, `excluded` has the values of the row that wasn't inserted, and a statement can't change a row twice. Columns of the table need its name in front, because `excluded` has them too. If somebody else has just added a row with the key, that is a conflict, so the statement is run again and finds it.
+- `CREATE VIEW name AS SELECT ...` and `DROP VIEW`. Rows can't be changed through a view. Tables and views share their names, and the columns of a view need different ones. The catalog has the SQL of a view as it was created, with the number of each table that it reads, and the columns that the table had then, with their names. So the view goes on meaning the same, whatever is renamed or added: `SELECT *` doesn't get new columns. What the engine gives as its SQL is adapted to the new names, with aliases for the table and its columns, or a query in place of the table if `*` would stand for new columns. A query in `FROM` that only picks columns of one table therefore doesn't count towards the limits for depth and joins.
+- A view takes its place in a query like one from `WITH`, so it uses indexes in the same way. The limits for the depth of queries, and for how many there are and how many tables they join, count what is in the views.
+- Whoever creates a view claims the names of the tables and views that it reads until the end of the transaction. Dropping one of them, or a column, is a conflict if somebody has created a view with it that the transaction doesn't know.
 
 ### Steps
 
-1. `CHECK`, and `ON CONFLICT`.
-2. Claims that can be shared, and foreign keys without actions.
-3. Actions, and adding and removing rules.
-4. Views.
-5. Interleaved and stress tests.
+1. `CHECK`, and `ON CONFLICT`. Done.
+2. Claims that can be shared, and foreign keys without actions. Done.
+3. Actions, and adding and removing rules. Done.
+4. Views. Done.
+5. Interleaved, crash and stress tests. Done.
 
 ## Milestone 12
 
 The engine can be looked after and relied on, and is released as version 1.0.
 
 - **Backup:** copies a database to a new file while others use it. The copy is one snapshot.
-- **Compacting:** writes the database to a new file without free and half-empty pages. This needs the database to itself at first.
+- **Compacting:** writes the database again without free and half-empty pages, while nobody else has it open.
 - **Checking:** goes through the whole file, and reports damage, lost pages, and indexes that don't agree with their tables. An index can be built again.
-- **Dump:** the shell writes a database as SQL, and as much as can be read of a damaged one.
+- **Dump:** writes a database as SQL, and as much as can be read of a damaged one.
 - **Settings:** the size of the page cache, the size at which a log is copied, how much memory a statement uses before it needs temporary files, and opening a database only for reading.
 - **Speed:** a set of repeatable measurements. Building an index sorts the rows first, because adding them in random order is the slowest part of it now. Dropping an index or a table no longer holds all of its pages in memory.
 - **Documentation:** a guide, all of the SQL, and the file format, with examples that are run as tests.
 - **Promises:** from 1.0 on, every later version can open the files, and the public API follows semantic versioning.
 - **Release:** published on crates.io as `tradewinddb`, for the current stable version of Rust, with the shell as ready-made programs for the three platforms.
 
+### Checking
+
+- `Database::check` goes through a whole database as it is in one snapshot, and returns a list of problems, each with a message, and the table and the index that it is about. An empty list means that nothing is damaged. Pages that are neither in use nor free are in it too, but marked as harmless. Others can go on using the database meanwhile. It isn't allowed in a transaction. In the shell, it is `.check`.
+- It reads every page from the disk again, not from memory, and goes on after it has found damage: a page that is damaged or can't be read only keeps it from looking at what that page leads to. At most 100 problems are described.
+- Of each tree, it checks the kinds of pages, the order of the keys, the links between leaves, and that no page is used twice. Of each row, it checks that it can be decoded with its large values, that the values have the types of their columns, and `NOT NULL`. It then compares large values and the entries of indexes with the rows, and reports pages that are neither in use nor free. `CHECK` and foreign keys aren't checked.
+- To compare an index with its table, it adds up a hash of each entry on both sides, so that it needs no memory for them, and reads both in the order in which they are stored. Only if the sums differ does it look up each row to count what is missing.
+- If the catalog is damaged, the database can't be opened, and the error says so.
+- `REINDEX INDEX name` and `REINDEX TABLE name` build an index again, or all those of a table with the ones of its keys, one after the other. If one can't be built, it goes on with the rest before it fails. Like `CREATE INDEX`, this isn't allowed in a transaction, and others can go on. The new index is built beside the old one, which stays in use, and takes its place in the last commit. If that session is killed, the old index stays, and the unfinished one is removed like any other. If two rows turn out to have the same key in a unique index, because it was damaged, `REINDEX` fails with `Constraint`, and the old index stays.
+- While it is built, the new index has a name with upper-case letters, `REINDEX` and the number of the old one, which no statement can have. The number of an index stays the same when it is built again, and its root page changes. Versions from before that can't share a database with this one.
+- A damaged index or table can be dropped. Its pages are only freed if nothing is wrong with its whole tree, because otherwise some could belong to another one. If not, they are lost, which does no harm, until the database is compacted.
+
+Measured with a million rows and two indexes in a file of 145 MB: checking took 0.8 seconds.
+
+### Backup and compacting
+
+- `Database::back_up` copies the database to a new file as it is in one snapshot, while others go on using it. In the shell, it is `.backup file`. The copy has all pages, also the free ones, and the checksum of each page is checked when it is read, so a damaged page makes the backup fail rather than go into the copy. Everything that has been committed is in the file itself, so the copy needs no logs.
+- It fails if there is a file with the name already, or a log that would belong to it. If it fails later, it removes the file. On Unix, the copy gets the same owner, group and permissions as the database, and is private if it can't get the same group, like a log. It has an id of its own, so that logs of one can't be taken for those of the other.
+- `Database::compact`, or `.compact` in the shell, writes the database again without free pages, and with full pages in the order of the keys, so that the file gets as small as it can be. If anybody else has the database open, it fails with the error `InUse`. While it works, others wait to open it.
+- The new file is written in the lock folder and synced, and then takes the place of the old one in one step by renaming it. If that is interrupted at any point, there is either the old database or the new one, whole. What is left of an unfinished one is removed by the next to open the database. It needs as much free disk space as the new file.
+- On Unix, the new file must be able to have the same owner, group and permissions as the old one, or compacting fails and changes nothing. Access control lists are neither copied nor noticed, because the standard library knows nothing of them.
+- A session that waits for its turn to open the database opens the main file again once it has it, because it may have been replaced meanwhile. Versions from before this, which weren't released, don't. They can't have a database open together with this one, but one that waits just while the database is compacted and closed would still use the old file.
+- If the files can't be read again after that, the session fails until it is closed, and gives up the lock folder at once, so that others don't go on with what was known about the old file.
+- Neither is allowed in a transaction. A database that is damaged isn't compacted, and stays as it was.
+
+Measured with the same million rows: a backup took 0.2 seconds. After three quarters of the rows had been deleted, compacting took 0.2 seconds, and the file went from 145 MB to 25 MB.
+
+### Dump
+
+- `Database::dump` writes the statements that make the same database again, as it is in one snapshot, while others go on using it. In the shell, it is `.dump`, and its output is a script for the shell. Like the others, it isn't allowed in a transaction.
+- First come the tables with their rows, then the indexes, because building them afterwards is faster, then the views, and the foreign keys, because tables can refer to each other. At last come `CHECK`s that depend on the current time, because rows that met them when they were inserted may not meet them any more. Then only these can't be added. All values come back exactly as they were. An `INSERT` has up to 1,000 rows, and is a commit of its own, so that running the script doesn't need memory for everything. A script that fails therefore leaves a part of the database.
+- Numbers that are assigned automatically go on where they were, so none is given again. For that, the dump uses `GENERATED ... AS IDENTITY (START WITH number)`, which is standard SQL, and can be used in any statement that adds such a column. The number has to be at least 1, which is also the default, and can be one too large for an `INTEGER` if none are left. If a transaction drops such a column and adds another to the same table, the numbers also go on after those of the old one.
+- Of a damaged database, it writes all rows that can be read, and returns the problems, in the same form as `Database::check`. They are also at the end of the script as comments, and the shell fails. A row of which a large value is damaged is left out as a whole. If a page that leads to others is damaged, these are found through the links between leaves, except for what comes before the first leaf that can be found. If that is the root page of a table with more than one page, its rows are lost. Foreign keys may not fit what is left, which is another reason for them to come late.
+- Not every row can be inserted again: with the defaults of hundreds of columns that were added later, which aren't stored in older rows, a row can be larger than the most allowed. Its `INSERT` then fails.
+
+Measured with 250,000 rows of three columns and two indexes: writing 13 MB of SQL took 0.1 seconds, and running it 4.7 seconds.
+
+### Settings
+
+- `Options` opens a database with other settings than `Database::open`: `Options::new().cache_size(bytes).open(path)`. They are only for that session, and not saved in the file. Any size is accepted, also 0.
+- `cache_size` is how much of the file is kept in memory once it has been read, 16 MiB by default. `log_size` is how large a log gets before it is copied to the file, 4 MiB. Each session goes by its own after its commits. `statement_memory` is how much a step of a query uses before it needs a temporary file, 16 MiB.
+- `read_only` makes everything that would change the database fail with the error `ReadOnly`, or abort the transaction that it is in. The shell has `--read-only` for it. The database has to exist. The session still takes part in everything that sessions do together: it can recover the database, upgrade an old file, copy a log, and remove the files at the end.
+- If the program can't write to the file or its directory, which also is the case on a read-only file system or a full disk, `read_only` still works, in another way: there is no lock folder, and the session keeps the main file locked as the oldest versions did. Any number of these sessions can have the database open, but whoever wants to write gets the error `Locked` meanwhile. Others who open it with `read_only` then do it in this way too, even if they could write. Nothing is changed, and an old file isn't upgraded. What would be in temporary files is in memory.
+- This needs a database that was closed properly. If there is a log or a lock folder, somebody may be writing, or the logs have to be recovered first, so opening it fails and says why.
+
+### Speed
+
+- `cargo bench` runs a set of measurements that is the same each time, and prints how long each took. `cargo bench -- 1000000 index` uses a million rows, and prints only those with `index` in their names. It isn't part of the continuous integration, because the times depend on the computer.
+- [Building an index](#building-an-index) sorts the rows first. Dropping a table or an index changes only the root pages of its trees, so it needs little memory, however large they are.
+- The page cache keeps the pages that were used last, and only forgets those that haven't been used for the longest time, in two parts. It used to forget all when it was full.
+
+Measured with a million rows on the same computer: building a unique index on random numbers took 3 seconds instead of 22. Meanwhile, the commits of another session took 2 milliseconds, and 0.25 seconds at most. Dropping the index took 0.1 seconds.
+
+### Documentation
+
+- [docs/guide.md](docs/guide.md) is the guide to the library and the shell, [docs/sql.md](docs/sql.md) describes all of the SQL, and [docs/format.md](docs/format.md) the format of the file and of the logs. The README only says what TradewindDB is, and leads to them.
+- The examples are run as tests. Those in Rust are in a test that runs them all as one program, and fails if the guide or the README has one that isn't in it. Those in SQL are run in the shell, whose output has to be what the document says.
+- A test has a reader of files that shares nothing with the engine, and only follows the document about the format. It compares a new file, and one of version 9 that was saved, with what the engine says. The saved file has to stay as it is. Each later version of the format gets another.
+- Every public item has documentation, and the compiler warns if one doesn't.
+
+### Promises
+
+From version 1.0 on, and as the guide says:
+
+- Every later version can open the databases of earlier ones, also those left behind with logs.
+- The Rust API and the SQL follow semantic versioning.
+- The texts of errors and of `EXPLAIN`, the order of rows without `ORDER BY`, the names of expressions without `AS`, and what is in the files beside the database can change at any time.
+
+So that more can be added without breaking programs, `Error`, `QueryResult`, `DataType` and `Value` are marked as not exhaustive: a `match` needs an arm for what it doesn't know. The results of changing definitions are called `TableCreated`, `TableAltered` and `TableDropped`, like those for indexes and views. They used to be `Created`, `Altered` and `Dropped`. A `Database` and what it gives out can be moved to another thread.
+
+### Release
+
+- The crate is published as `tradewinddb`, and has the library, the shell, the documentation and the measurements, but not the tests. It needs the version of Rust that was current at its release. The continuous integration builds the documentation and the package each time.
+- A tag such as `v1.0.0` builds the shell for Linux on x86-64 and ARM, macOS on both of its processors, and Windows on x86-64, tries each, and puts them into a draft of a release on GitHub, with checksums and the part of [CHANGELOG.md](CHANGELOG.md) about that version. On Linux, the program needs nothing else of the system. The programs aren't signed.
+- To release a version: change it in `Cargo.toml`, `Cargo.lock` and `CHANGELOG.md` in a pull request, and merge that. Then push the tag, publish the draft, and run `cargo publish`. These last steps are always a person's decision, because a version on crates.io can't be taken back.
+
 ### Steps
 
-1. Checking, backup and compacting.
-2. Settings and speed.
-3. Documentation, and a review of the whole public API.
-4. Release.
+1. Checking, and building indexes again. Done.
+2. Backup and compacting. Done.
+3. Dump. Done.
+4. Settings. Done.
+5. Speed. Done.
+6. Documentation, and a review of the whole public API. Done.
+7. Release. Prepared. What is left is to push the tag `v1.0.0`, publish the draft, and run `cargo publish`.
 
 ## After version 1.0
 
@@ -418,34 +509,35 @@ These aren't planned in detail, and may never come: a server, recursive `WITH`, 
 - By convention, the name of a database file ends in `.tradewind`. This isn't enforced.
 - A database is one file of 4,096-byte pages, with up to two more files for the write-ahead logs while it is in use. Integers are little-endian.
 - Page 0 is the header: magic bytes, format version, page size, page count, the root page of the catalog, a random id that every checkpoint changes, a checksum, the first free page, and a counter that changes with every table definition. A file with the wrong magic, version or page size is refused.
-- The format version is 6. Files of versions 2 to 5 can still be opened, and are upgraded at once, because an older program wouldn't notice the second log, keep indexes up to date, or find large values. Files of version 1 are refused with advice to recreate them.
+- The format version is 9. Files of versions 2 to 8 can still be opened, and are upgraded at once, because an older program wouldn't notice the second log, keep indexes up to date, find large values, know the numbers of tables, follow the rules for rows, or understand free trees. Files of version 1 are refused with advice to recreate them.
 - Every page has a CRC-32C checksum of its number and contents, which is checked whenever the page is read from disk. It is in the last 4 bytes, except in page 0, where it follows the header so that both are in one disk sector.
 - Every table is a B+tree, and so is every index. Leaf pages hold keys with their rows or values, and link to the next leaf. Interior pages hold keys and child page numbers.
 - A table's rows are keyed by hidden, increasing 64-bit ids.
-- A tree's root page never moves.
-- A page that becomes empty is taken out of its tree, except for the root, and put on the list of free pages. New pages are taken from that list first. Pages that are only partly empty aren't merged, and the file never gets shorter.
-- The catalog, which holds the definitions of tables and indexes, is itself a B+tree. An index refers to its table by the table's root page, and to its columns by their positions. The entry of a table has the root page of its tree for large values, if it has one, and that of a key says whether it is the primary one. That isn't known for tables from before version 6, whose primary keys are shown as `NOT NULL UNIQUE`.
+- A tree's root page never moves. An index that is built again gets a new tree.
+- A page that becomes empty is taken out of its tree, except for the root, and put on the list of free pages. New pages are taken from that list first. A tree that is dropped goes there as a whole: only its root page is changed, which then has the numbers of its children. They are taken one after the other, and one that has children itself is then put on the list in the same way. Pages that are only partly empty aren't merged. The file only gets shorter when the database is [compacted](#backup-and-compacting).
+- The catalog, which holds the definitions of tables and indexes, is itself a B+tree. Each table and index has a number, and the row with the key 0 has the last one that was given. What is from before version 7 has its root page as its number, and the first new number is larger than any page then. An index refers to its table by the table's number, and to its columns by their positions. The entry of a table has the root page of its tree for large values, if it has one, and that of a key says whether it is the primary one. That of a column has the SQL of its default, if there is one, and what it has in rows from before it was added, which are shorter. Both together can take up about 950 bytes with the name. The `CHECK`s of a table follow its columns, and can have any length. A dropped column has an empty name. That isn't known for tables from before version 6, whose primary keys are shown as `NOT NULL UNIQUE`.
 - An encoded row takes up to 1,000 bytes in the tree of its table. Large values of a longer one are compressed, or moved to the table's tree for them, and a row that is still longer is moved there as a whole, as described under [Large rows](#large-rows). That tree is made by the first commit that needs it.
 - The tree for large values holds pieces of up to 1,000 bytes, with the value's number and the piece's position as the key. It also has the next number, under the number 0. A transaction only gives its values their final numbers when it commits, so sessions don't have to agree on them before that.
 - A damaged file never causes a panic. Damage produces an error when the page it is in is read. A scan also checks that the leaf links agree with the interior pages.
 
 ## Write-ahead log
 
-- There are two logs, used in turn, so that commits can go on while one is waiting to be copied to the main file. They are files named after the database file with `-log` and `-log2` added, such as `ports.tradewind-log` and `ports.tradewind-log2`. They are beside the real file when the database is opened through a symbolic link. Each is created by the first commit that needs it, so the directory has to be writable, and on Unix readable, because it has to be synced. On Unix, a log gets the same owner, group and permissions as the database. If it can't get the same group, only its owner can use it.
+- There are two logs, used in turn, so that commits can go on while one is waiting to be copied to the main file. They are files named after the database file with `-log` and `-log2` added, such as `ports.tradewind-log` and `ports.tradewind-log2`. They are beside the real file when the database is opened through a symbolic link. Each is created by the first commit that needs it, so the directory has to be writable, and on Unix readable, because it has to be synced. On Unix, a log gets the same owner, group and permissions as the database. If it can't get the same group, only its owner can use it. Its owner can always read and write it, even if the database has been made read-only since it was opened, because other sessions may have to open the log after that.
 - A log starts with a header: magic bytes, format version, page size, the id of the main file that it builds on, a random generation number, the number of the last commit before it and a checksum. Copying the log makes its generation number the main file's new id. A log that follows one that hasn't been copied yet builds on that one's generation number. The header is synced before any frame is written.
 - The log format's version is 2. A log of version 1, left behind by an older program, can still be recovered, but isn't added to.
 - Frames follow, one for each page that a commit writes: the page number, whether it is the commit's last frame, the commit's number, the log's generation, the last commit that was known to be synced, a checksum and the page. Commits are numbered from one log to the next.
 - The file grows ahead of its use, filled with zeros, because syncing is about twice as fast when a file's length hasn't changed.
 - A commit appends its changed pages to the log, and is done once the log has been synced. Commits that were written before a sync starts share it. Nobody waits in the hope that more will come. The first commit after opening also syncs the main file and the directory, in case the last program was killed before it did.
 - If a commit can't be written, because the disk is full for example, the log is cut back to where it was and synced. The commit's changes are undone and the database stays usable. If cutting it back fails, the next commit does it. If a sync fails, the database has to be reopened.
-- When a log passes 4 MiB, commits go to the other one. A checkpoint then copies the newest version of each page in the first to the main file, syncs it, and empties that log. This also happens to both logs when a database is opened, and when it is closed, which also removes them. If a checkpoint fails, the log is kept and the next commit tries again.
+- When a log passes 4 MiB, or what the [settings](#settings) say, commits go to the other one. A checkpoint then copies the newest version of each page in the first to the main file, syncs it, and empties that log. This also happens to both logs when a database is opened, and when it is closed, which also removes them. If a checkpoint fails, the log is kept and the next commit tries again.
 
 ## Lock folder
 
 - While a database is open, there is a folder named after the database file with `-lock` added, such as `ports.tradewind-lock`. It has the files that sessions lock, and one in which they tell each other the state of the database: how far each log goes, which log commits go to, how much of it has been synced, and the newest header. The last session to close the database removes it. Nothing in it has to survive, and what a killed program leaves is replaced.
 - The file with the state starts with a version number, which changes with anything that sessions have to agree on: the files in the folder, the use of the locks, the formats of the logs and the database, and what a commit has to keep up to date. A session that finds another number while somebody has the database open fails with the error `Locked`, and touches nothing. Versions from before there was a number refuse a folder that has one. What another version left when it was killed is replaced like anything else.
+- The state is written to two places in turn, and read without a lock. If either place is incomplete, the other may be outdated, because there can have been two changes during the read. The state is then read again, and if that doesn't help, with the lock for commits. Otherwise a session could miss commits that were there before it began to read, even its own.
 - Something else with the name of the folder, or a file in it that isn't the engine's, is refused and left alone. So are symbolic links.
-- The directory of the database has to be writable, even for reading, and the disk needs a little free space. On Unix, the folder is as accessible as the database.
+- The directory of the database has to be writable, unless it is [opened only for reading](#settings), and the disk needs a little free space. On Unix, the folder is as accessible as the database.
 - Opening and closing take turns. The first session to open a database recovers it, and the last to close it does the final checkpoint.
 - Writing commits takes turns too. A session marks the log as busy before it writes to it, and tells the others about the commit once it is written. If the next session to commit finds the log busy, the one before was killed, and its unfinished commit is removed.
 - After writing its commit, a session takes a separate lock for syncing. Whoever gets it syncs all that has been written by then, while others write more. Most of those who wait for the lock then find that their commits have been synced.
@@ -457,7 +549,7 @@ These aren't planned in detail, and may never come: a server, recursive `WITH`, 
 - A session that changes rows, or needs a temporary file, gets a number, and two files: one that it keeps locked, and one with its transaction's claims, which are the rows that it has changed. Rows are claimed before they are changed, and stay claimed until the transaction has ended and others can see what it committed. If the lock is free, the session was closed or killed, and its claims don't count. Whoever opens the database next then removes its temporary file, which has the same number.
 - A statement that changes several rows claims those that are free at once, and waits for the rest. If it is run again because of a conflict, it keeps its claims, so that small changes can't hold up a large one for ever.
 - A transaction that has to wait says for which others. Each time that it looks, it follows these entries, and gives up if they lead back to itself. The session then claims nothing for a tenth of a second, so that the others can go on. It looks again whether the rows are free after 1 millisecond, and then at growing intervals of up to 50.
-- Once a transaction has claimed a row, it compares it with the newest version, and fails if that is different from what its snapshot has. New tables, and indexes that are created or dropped, claim their names in the same way, and a value in a unique index is claimed under the index's root page. Both are claimed by a 64-bit hash, so two that share one may wait for each other for no reason. The newest version includes commits that haven't been synced, because a session may have been killed before it did that. They are synced before the transaction fails, so that it can be run again.
+- Once a transaction has claimed a row, it compares it with the newest version, and fails if that is different from what its snapshot has. New tables, and indexes that are created or dropped, claim their names in the same way, and a value in a unique index is claimed under the index's number. Both are claimed by a 64-bit hash, so two that share one may wait for each other for no reason. The newest version includes commits that haven't been synced, because a session may have been killed before it did that. They are synced before the transaction fails, so that it can be run again.
 - If a sync fails, all sessions have to close the database before it can be used again.
 
 ## Recovery
@@ -533,3 +625,26 @@ None at the moment.
 | 2027-01-01 | Format version 6. Texts can have up to 1 GB, rows 8,160 bytes without their large values, and tables 1,600 columns. |
 | 2027-01-01 | Large values are compressed. |
 | 2027-01-01 | Random queries are compared with SQLite for every pull request, by a Python script that needs no crate. |
+| 2027-01-01 | Added `REAL` and `CAST`. Numbers of different types can be compared and calculated with. |
+| 2027-01-01 | Added `DECIMAL`, `AVG` and `ROUND`. A number with a point is a `DECIMAL`. |
+| 2027-01-01 | Added `BLOB`, `DATE` and `TIMESTAMP`, with the current time, `EXTRACT` and calculations with days. |
+| 2027-01-01 | Added crash, damage and stress tests with large values. Milestone 9 is done. |
+| 2027-01-01 | Format version 7. Added `DROP TABLE`, `IF EXISTS` and `IF NOT EXISTS`, and numbers for tables and indexes. |
+| 2027-01-01 | Added `DEFAULT`, and names in double quotes. |
+| 2027-01-01 | Added `ALTER TABLE` and `ALTER INDEX`. |
+| 2027-01-01 | Added `GENERATED ... AS IDENTITY`, with `OVERRIDING SYSTEM VALUE`. |
+| 2027-01-01 | Milestone 10 is done. |
+| 2027-01-01 | Format version 8. Added `CHECK` and `ON CONFLICT`. |
+| 2027-01-01 | Added foreign keys, without actions. Claims can be shared. |
+| 2027-01-01 | Added `ON DELETE`, `ON UPDATE`, `ADD CONSTRAINT` and `DROP CONSTRAINT`. |
+| 2027-01-02 | Added views. They keep their meaning when something is renamed. |
+| 2027-01-02 | The name of a `CHECK` depends on the columns that it uses, not on where it is written. |
+| 2027-01-02 | Added interleaved, crash and stress tests with rules and views. Milestone 11 is done. |
+| 2027-01-02 | Added `Database::check`, `.check` and `REINDEX`. Damaged indexes and tables can be dropped. The steps of milestone 12 are smaller. |
+| 2027-01-02 | Added `Database::back_up` and `Database::compact`, `.backup` and `.compact`, and the error `InUse`. |
+| 2027-01-02 | Added `Database::dump` and `.dump`, and `START WITH` for numbers that are assigned automatically. |
+| 2027-01-02 | Added `Options`, with the size of the cache, of the logs and of the memory for a statement, and opening only for reading, also without the permission to write. The error `ReadOnly`. |
+| 2027-01-02 | Format version 9, in which whole trees can be free. Indexes are built from sorted rows, and commits of a build are limited by time. The page cache is 16 MiB, and keeps what was used last. Added `cargo bench`. |
+| 2027-01-02 | Added the guide, the reference of the SQL and the description of the format, whose examples are tests. Said what stays the same from version 1.0 on. Renamed `Created`, `Altered` and `Dropped` of `QueryResult` to `TableCreated`, `TableAltered` and `TableDropped`, and marked the public enums as not exhaustive. |
+| 2027-01-02 | Version 1.0.0: how versions are released, `CHANGELOG.md`, and `--version` in the shell. |
+| 2027-01-02 | The state in the lock folder isn't trusted if one of its two places is incomplete. A session could rarely miss a commit, even its own. |

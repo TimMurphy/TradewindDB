@@ -7,6 +7,7 @@ use crate::expr::ExprType;
 use crate::group::{Distinct, ENTRY};
 use crate::join::Input;
 use crate::nested;
+use crate::number;
 use crate::query::{self, Plan, Row, Source, Step, Unique};
 use crate::runs::{Parts, size};
 use crate::sql::ast::{Select, SetOperator};
@@ -22,10 +23,12 @@ pub fn bind(
 ) -> Result<(Input, Vec<(String, ExprType)>)> {
     let (mut columns, mut steps, mut rows): (Vec<(String, ExprType)>, _, _) =
         (Vec::new(), Vec::new(), 0.0);
+    let mut all_types = Vec::new();
     for (number, query) in queries.into_iter().enumerate() {
         rows += nested::estimate_rows(source, &query)?;
         let query = query::plan(source, query)?;
         steps.push(query.step);
+        all_types.push(query.types.clone());
         if number == 0 {
             columns = query.columns.into_iter().zip(query.types).collect();
             continue;
@@ -39,17 +42,22 @@ pub fn bind(
             )));
         }
         for ((name, first), other) in columns.iter_mut().zip(query.types) {
-            match (*first, other) {
-                (Some(first), Some(other)) if first != other => {
-                    return Err(Error::Type(format!(
+            *first = match (*first, other) {
+                (Some(first), Some(other)) => Some(number::common(first, other).ok_or_else(|| {
+                    Error::Type(format!(
                         "column '{name}' is {first} in one of the combined queries, and {other} \
                          in another"
-                    )));
-                }
-                _ => *first = first.or(other),
-            }
+                    ))
+                })?),
+                (first, other) => first.or(other),
+            };
         }
     }
+    let common: Vec<_> = columns.iter().map(|(_, data_type)| *data_type).collect();
+    let steps = steps.into_iter().zip(all_types);
+    let steps: Vec<_> = steps
+        .map(|(step, types)| query::widen(step, &types, &common))
+        .collect();
     let step: Box<dyn Step> = match operator {
         SetOperator::UnionAll => Box::new(Append::new(steps)),
         SetOperator::Union => Box::new(Unique {

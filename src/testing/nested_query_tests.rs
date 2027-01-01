@@ -3,7 +3,8 @@
 //!
 //! A random query is a tree, which is written as SQL, and which the model goes
 //! through in the plainest way: a join compares all rows with each other, and a
-//! subquery runs each time that its value is needed. All values are integers.
+//! subquery runs each time that its value is needed. All values are whole numbers,
+//! but the columns can have any type of number.
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -720,6 +721,8 @@ fn run(db: &mut Database, sql: &str) -> crate::Result<Vec<Row>> {
     };
     let number = |value| match value {
         Value::Integer(number) => Some(number),
+        Value::Real(number) if number.fract() == 0.0 => Some(number as i64),
+        Value::Decimal(number) if number.is_whole() => number.to_integer(),
         Value::Null => None,
         other => panic!("{other:?} in {sql}"),
     };
@@ -752,12 +755,16 @@ fn compare_with_model(seed: u64, counts: &mut Counts) {
         steps: Cell::new(0),
     };
     let keys = [0; 3].map(|_| maker.one_in(2));
+    let mut types = Vec::new();
     for (table, has_key) in keys.into_iter().enumerate() {
         let key = if has_key { " PRIMARY KEY" } else { "" };
+        let [id, a, b] =
+            [(); 3].map(|()| ["INTEGER", "INTEGER", "REAL", "DECIMAL(14, 1)"][maker.below(4)]);
         db.execute(&format!(
-            "CREATE TABLE t{table} (id INTEGER{key}, a INTEGER, b INTEGER)"
+            "CREATE TABLE t{table} (id {id}{key}, a {a}, b {b})"
         ))
         .unwrap();
+        types.push([id, a, b]);
         for (number, columns) in ["a", "a, b", "b"].iter().enumerate() {
             if maker.one_in(3) {
                 db.execute(&format!(
@@ -824,7 +831,14 @@ fn compare_with_model(seed: u64, counts: &mut Counts) {
             counts.empty += u32::from(found.is_empty());
             if maker.one_in(4) {
                 let table = maker.below(3);
-                if change(&mut db, &mut model, table, width, &sql, found) {
+                if change(
+                    &mut db,
+                    &mut model,
+                    (table, types[table]),
+                    width,
+                    &sql,
+                    found,
+                ) {
                     counts.changes += 1;
                 } else if is_own {
                     return;
@@ -856,7 +870,7 @@ fn insert(db: &mut Database, model: &mut Model, table: usize, row: Row) {
 fn change(
     db: &mut Database,
     model: &mut Model,
-    table: usize,
+    (table, [id, a, b]): (usize, [&str; 3]),
     width: usize,
     sql: &str,
     found: Vec<Row>,
@@ -898,7 +912,8 @@ fn change(
             }
             let sql = format!(
                 "INSERT INTO t{table}
-                     SELECT v + 1 + (SELECT COALESCE(MAX(id), 0) FROM t{table}), MIN(w), MAX(x)
+                     SELECT CAST(v + 1 + (SELECT COALESCE(MAX(id), 0) FROM t{table}) AS {id}),
+                         CAST(MIN(w) AS {a}), CAST(MAX(x) AS {b})
                      FROM ({sql}) q (v, w, x) WHERE v IS NOT NULL GROUP BY v ORDER BY v LIMIT 4"
             );
             let new: Vec<_> = new.into_values().take(4).collect();
