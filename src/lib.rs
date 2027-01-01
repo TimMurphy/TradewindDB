@@ -33,6 +33,7 @@ mod group;
 mod interrupt;
 mod join;
 mod lookup;
+mod order;
 mod prepared;
 mod query;
 mod rows;
@@ -347,7 +348,11 @@ impl Database {
         if self.transaction == Transaction::None {
             self.begin()?;
         }
-        let query = query::plan(&self.catalog, *select)?;
+        let mut source = Source {
+            pager: &mut self.pager,
+            changes: &self.changes,
+        };
+        let query = query::plan(&mut source, &self.catalog, *select)?;
         self.reading = true;
         Ok(Started::Query(query))
     }

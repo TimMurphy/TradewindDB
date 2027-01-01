@@ -1,5 +1,7 @@
 //! Checks statements against the catalog and runs them.
 
+use std::sync::Arc;
+
 use crate::catalog::{Catalog, Table};
 use crate::changes::{self, Changes, KeyChanges, RowId};
 use crate::error::{Error, Result};
@@ -107,7 +109,7 @@ fn explain(source: &mut Source, catalog: &Catalog, statement: Statement) -> Resu
     let mut plan = Plan::default();
     match statement {
         Statement::Select(select) => {
-            query::plan(catalog, *select)?
+            query::plan(source, catalog, *select)?
                 .step
                 .explain(source, &mut plan)?;
         }
@@ -307,8 +309,8 @@ fn select(
     catalog: &Catalog,
     select: Select,
 ) -> Result<QueryResult> {
-    let Query { columns, mut step } = query::plan(catalog, select)?;
     let mut source = Source { pager, changes };
+    let Query { columns, mut step } = query::plan(&mut source, catalog, select)?;
     let mut rows = Vec::new();
     let result = loop {
         match step.next(&mut source) {
@@ -414,7 +416,7 @@ fn delete(
 fn scan(
     pager: &mut Pager,
     changes: &Changes,
-    table: &Table,
+    table: &Arc<Table>,
     filter: Option<Expr>,
     mut found: impl FnMut(RowId, &[Value]) -> Result<()>,
 ) -> Result<()> {
@@ -427,7 +429,7 @@ fn scan(
 }
 
 /// Reads the rows that an UPDATE or DELETE is about.
-fn read(table: &Table, filter: Option<Expr>) -> Result<Read> {
+fn read(table: &Arc<Table>, filter: Option<Expr>) -> Result<Read> {
     let scope = Scope::of_table(table);
     let resolve = |name: &Name| scope.resolve(name);
     let filter = filter.map(|f| expr::bind_as(f, DataType::Boolean, "WHERE", &resolve));

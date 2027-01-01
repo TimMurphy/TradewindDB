@@ -9,6 +9,7 @@ use std::ops::{Bound, ControlFlow};
 use crate::catalog::{self, Build, Catalog, Index, Table};
 use crate::error::{Error, Result};
 use crate::lookup::{Lookup, Ordered};
+use crate::query::Source;
 use crate::storage::btree::{self, Cursor, Key};
 use crate::storage::pager::{PageNo, Pager};
 use crate::storage::{entry, row};
@@ -435,10 +436,14 @@ pub fn append<'r>(
 pub struct Scan {
     table: TableId,
     part: Part,
+    /// How many rows this has looked at, also deleted ones.
+    count: u64,
 }
 
 /// What a scan goes through at the moment. Each part is followed by the next.
 enum Part {
+    /// No row is of interest.
+    Nothing,
     /// The rows that the lookups lead to, which have to be found first.
     Lookup(Vec<Lookup>),
     Found(FoundRows),
@@ -456,18 +461,29 @@ impl Scan {
     pub fn new(table: TableId, lookups: Option<Vec<Lookup>>) -> Scan {
         let part = match (table, lookups) {
             (TableId::New(_), _) => Part::New(Bound::Unbounded),
+            (_, Some(lookups)) if lookups.is_empty() => Part::Nothing,
             (TableId::Stored(_), Some(lookups)) => Part::Lookup(lookups),
             (TableId::Stored(_), None) => Part::Table,
         };
-        Scan { table, part }
+        Scan {
+            table,
+            part,
+            count: 0,
+        }
     }
 
     /// The lookups that this goes by, before its first row.
     pub fn lookups(&self) -> Option<&[Lookup]> {
         match &self.part {
             Part::Lookup(lookups) => Some(lookups),
+            Part::Nothing => Some(&[]),
             _ => None,
         }
+    }
+
+    /// How many rows this has looked at so far.
+    pub fn count(&self) -> u64 {
+        self.count
     }
 
     /// Only the rows that the transaction has changed or inserted.
@@ -476,7 +492,11 @@ impl Scan {
             TableId::New(_) => Part::New(Bound::Unbounded),
             TableId::Stored(_) => Part::Changed(Bound::Unbounded),
         };
-        Scan { table, part }
+        Scan {
+            table,
+            part,
+            count: 0,
+        }
     }
 
     pub fn next(
@@ -491,7 +511,9 @@ impl Scan {
             TableId::New(_) => 0,
         };
         loop {
+            self.count += 1;
             match &mut self.part {
+                Part::Nothing => return Ok(None),
                 Part::Lookup(_) => {
                     let Part::Lookup(lookups) = std::mem::replace(&mut self.part, Part::Table)
                     else {
@@ -519,6 +541,8 @@ impl Scan {
                     None => self.part = Part::New(Bound::Unbounded),
                 },
                 Part::Changed(last) => {
+                    // There can be many deleted rows in a row.
+                    pager.interrupter().check()?;
                     let rows =
                         changes.map(|changes| changes.stored.range((*last, Bound::Unbounded)));
                     match rows.and_then(|mut rows| rows.next()) {
@@ -542,6 +566,16 @@ impl Scan {
             }
         }
     }
+}
+
+/// About how many rows a table has for the transaction.
+pub fn estimate_rows(source: &mut Source, table: TableId) -> Result<u64> {
+    let new = source.changes.tables.get(&table);
+    let new = new.map_or(0, |changes| changes.new.len() as u64);
+    Ok(match table {
+        TableId::Stored(root) => new + btree::estimate_entries::<u64>(source.pager, root)?,
+        TableId::New(_) => new,
+    })
 }
 
 /// If the next row that a lookup needs is at most this many ids further, the

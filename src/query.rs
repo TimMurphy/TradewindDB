@@ -4,18 +4,20 @@
 //! it needs one, so no more rows are read than necessary, and only those steps
 //! that need many rows at once keep them in memory.
 
+use std::borrow::Borrow;
 use std::ops::ControlFlow;
+use std::sync::Arc;
 
 use crate::catalog::{Catalog, Index, Table};
 use crate::changes::{self, Changes, RowId, Scan, TableId};
 use crate::error::{Error, Result};
 use crate::expr;
 use crate::group::{Distinct, Groups};
-use crate::join;
-use crate::lookup::{self, Ordered};
+use crate::lookup::{self, Lookup, Ordered};
+use crate::order;
 use crate::runs::{self, SortKey, Sorted, Sorter};
 use crate::scope::Scope;
-use crate::sql::ast::{Aggregate, Column, Expr, Item, Name, OrderBy, Select, Summary};
+use crate::sql::ast::{Aggregate, Expr, Item, Name, OrderBy, Select, Summary};
 use crate::storage::btree;
 use crate::storage::pager::Pager;
 use crate::value::{DataType, Value};
@@ -68,8 +70,8 @@ pub struct Query {
 }
 
 /// Checks a query against the catalog, and decides how to run it.
-pub fn plan(catalog: &Catalog, select: Select) -> Result<Query> {
-    let (scope, mut tables) = join::bind(catalog, select.tables)?;
+pub fn plan(source: &mut Source, catalog: &Catalog, select: Select) -> Result<Query> {
+    let (scope, mut tables) = order::bind(catalog, select.tables)?;
     let resolve = |name: &Name| scope.resolve(name);
     // With only one table, more can be done while it is read.
     let table = match tables.len() {
@@ -122,11 +124,8 @@ pub fn plan(catalog: &Catalog, select: Select) -> Result<Query> {
         || exprs
             .iter()
             .any(|expr| expr::find_aggregate(expr).is_some());
-    let mut read = table.map(|table| {
-        let read = Read::new(&table, filter.clone());
-        (table, read)
-    });
-    if let Some((table, read)) = &mut read
+    let mut read = table.map(|table| Read::new(&table, filter.clone()));
+    if let Some(read) = &mut read
         && let Some(keep) = keep
         && !has_groups
         && !select.distinct
@@ -138,7 +137,7 @@ pub fn plan(catalog: &Catalog, select: Select) -> Result<Query> {
         if let Some(order) = order.collect::<Option<Vec<_>>>()
             && !order.is_empty()
         {
-            read.only_first(table, &[order], keep, false);
+            read.only_first(&[order], keep, false);
         }
     }
     let mut groups = None;
@@ -163,31 +162,22 @@ pub fn plan(catalog: &Catalog, select: Select) -> Result<Query> {
             };
             Some(vec![(column_of(aggregate.operand.as_ref()?)?, descending)])
         });
-        if let Some((table, read)) = &mut read
+        if let Some(read) = &mut read
             && keys.is_empty()
             && let Some(ends) = ends.collect::<Option<Vec<_>>>()
         {
-            read.only_first(table, &ends, 1, true);
+            read.only_first(&ends, 1, true);
         }
         groups = Some((Groups::new(keys, aggregates), filter));
     }
 
     let mut step: Box<dyn Step> = match read {
-        Some((_, read)) => Box::new(read),
-        None => match join::join(tables) {
-            None => Box::new(Once {
-                filter,
-                done: false,
-            }),
-            Some(joined) => match filter {
-                None => joined,
-                Some(filter) => Box::new(Filter {
-                    input: joined,
-                    filter,
-                    what: "rows that meet WHERE",
-                }),
-            },
-        },
+        Some(read) => Box::new(read),
+        None if tables.is_empty() => Box::new(Once {
+            filter,
+            done: false,
+        }),
+        None => order::join(source, tables, filter, &scope.types())?,
     };
     if let Some((groups, filter)) = groups {
         step = Box::new(Group {
@@ -468,11 +458,8 @@ impl Step for Once {
 /// others if an index helps.
 pub struct Read {
     scan: Scan,
-    id: TableId,
-    /// The name of the table.
-    table: String,
-    columns: Vec<Column>,
-    filter: Option<Expr<usize>>,
+    table: Arc<Table>,
+    filter: Option<Arc<Expr<usize>>>,
     /// If this isn't empty, only the first rows in each of these orders are
     /// needed. They have to be sorted after this, because the rows that the
     /// transaction has changed come last.
@@ -484,15 +471,25 @@ pub struct Read {
 }
 
 impl Read {
-    pub fn new(table: &Table, filter: Option<Expr<usize>>) -> Read {
-        let lookups = filter
-            .as_ref()
-            .and_then(|filter| lookup::find(table, filter));
+    pub fn new(table: &Arc<Table>, filter: Option<Expr<usize>>) -> Read {
+        Read::filtered(table, filter.map(Arc::new))
+    }
+
+    pub fn filtered(table: &Arc<Table>, filter: Option<Arc<Expr<usize>>>) -> Read {
+        let lookups = filter.as_deref();
+        let lookups = lookups.and_then(|filter| lookup::find(table, filter));
+        Read::with_lookups(table, filter, lookups)
+    }
+
+    /// Reads the rows that these indexes lead to, or all without them.
+    pub fn with_lookups(
+        table: &Arc<Table>,
+        filter: Option<Arc<Expr<usize>>>,
+        lookups: Option<Vec<Lookup>>,
+    ) -> Read {
         Read {
             scan: Scan::new(table.id, lookups),
-            id: table.id,
-            table: table.name.clone(),
-            columns: table.columns.clone(),
+            table: table.clone(),
             filter,
             ends: Vec::new(),
             keep: 0,
@@ -504,11 +501,11 @@ impl Read {
     /// orders, if indexes help with that. Some can be there more than once. With
     /// `not_null`, rows don't count if they have `NULL` in the column that the
     /// order is about.
-    fn only_first(&mut self, table: &Table, orders: &[Vec<SortKey>], keep: u64, not_null: bool) {
-        let filter = self.filter.as_ref();
+    fn only_first(&mut self, orders: &[Vec<SortKey>], keep: u64, not_null: bool) {
+        let filter = self.filter.as_deref();
         let ends = orders
             .iter()
-            .map(|order| lookup::in_order(table, filter, order, not_null));
+            .map(|order| lookup::in_order(&self.table, filter, order, not_null));
         if let Some(ends) = ends.collect::<Option<_>>() {
             self.ends = ends;
             self.keep = keep;
@@ -519,7 +516,7 @@ impl Read {
     /// Going to a row through an index takes less time than reading a page of the
     /// table and its rows.
     fn most_entries(&self, source: &mut Source) -> Result<u64> {
-        Ok(match self.id {
+        Ok(match self.table.id {
             TableId::Stored(root) => 100 + btree::estimate_leaves::<u64>(source.pager, root)? / 2,
             TableId::New(_) => 0,
         })
@@ -540,7 +537,7 @@ impl Read {
             let done = changes::read_in_order(
                 source.pager,
                 source.changes,
-                self.id,
+                self.table.id,
                 end,
                 most,
                 &mut |row| {
@@ -564,17 +561,20 @@ impl Read {
     }
 
     pub fn explain(&self, source: &mut Source, plan: &mut Plan) -> Result<()> {
-        let (table, check) = (&self.table, check(&self.filter));
+        let (table, check) = (&self.table.name, check(&self.filter));
         let index_name = |index: &Index| match &index.name {
             Some(name) => format!("index '{name}'"),
             None => {
                 let columns = index.columns.iter();
-                let columns = columns.map(|&column| &self.columns[column].name[..]);
+                let columns = columns.map(|&column| &self.table.columns[column].name[..]);
                 format!("the key ({})", columns.collect::<Vec<_>>().join(", "))
             }
         };
         let whole = match self.scan.lookups() {
             None => format!("read all of table '{table}'{check}"),
+            Some([]) => {
+                format!("read nothing of table '{table}', because no row can meet the condition")
+            }
             Some(lookups) => {
                 let lookups = lookups.iter().map(|lookup| {
                     let count = lookup.ranges.len();
@@ -617,10 +617,15 @@ impl Read {
         Ok(None)
     }
 
+    /// How many rows this has looked at so far, about.
+    pub fn count(&self) -> u64 {
+        self.scan.count()
+    }
+
     /// Makes sure that a row from the file fits its table.
     fn check(&self, row: &[Value]) -> Result<()> {
-        let mut columns = self.columns.iter().zip(row);
-        let fits = row.len() == self.columns.len()
+        let mut columns = self.table.columns.iter().zip(row);
+        let fits = row.len() == self.table.columns.len()
             && columns.all(|(column, value)| match value.data_type() {
                 Some(data_type) => data_type == column.data_type,
                 None => !column.not_null,
@@ -628,7 +633,7 @@ impl Read {
         if fits {
             Ok(())
         } else {
-            let message = format!("a row doesn't fit table '{}'", self.table);
+            let message = format!("a row doesn't fit table '{}'", self.table.name);
             Err(Error::corrupt(message))
         }
     }
@@ -640,7 +645,7 @@ impl Step for Read {
             let ends = std::mem::take(&mut self.ends);
             if let Some(rows) = self.find_first(source, &ends)? {
                 self.first = rows.into_iter();
-                self.scan = Scan::changed(self.id);
+                self.scan = Scan::changed(self.table.id);
             }
         }
         if let Some(row) = self.first.next() {
@@ -654,16 +659,16 @@ impl Step for Read {
     }
 }
 
-fn check(filter: &Option<Expr<usize>>) -> &'static str {
+fn check<E>(filter: &Option<E>) -> &'static str {
     match filter {
         Some(_) => ", and check the condition",
         None => "",
     }
 }
 
-fn meets(filter: &Option<Expr<usize>>, row: &[Value]) -> Result<bool> {
+fn meets<E: Borrow<Expr<usize>>>(filter: &Option<E>, row: &[Value]) -> Result<bool> {
     Ok(match filter {
-        Some(filter) => expr::truth(filter, row)? == Some(true),
+        Some(filter) => expr::is_true(filter.borrow(), row)?,
         None => true,
     })
 }
@@ -692,17 +697,17 @@ impl Step for Calculate {
     }
 }
 
-struct Filter {
-    input: Box<dyn Step>,
-    filter: Expr<usize>,
+pub struct Filter {
+    pub input: Box<dyn Step>,
+    pub filter: Expr<usize>,
     /// What this keeps.
-    what: &'static str,
+    pub what: &'static str,
 }
 
 impl Step for Filter {
     fn next(&mut self, source: &mut Source) -> Result<Option<Row>> {
         while let Some(row) = self.input.next(source)? {
-            if expr::truth(&self.filter, &row)? == Some(true) {
+            if expr::is_true(&self.filter, &row)? {
                 return Ok(Some(row));
             }
         }
