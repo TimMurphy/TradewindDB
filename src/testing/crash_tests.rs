@@ -205,6 +205,8 @@ fn definition_workload() -> Vec<Step> {
             "CREATE TABLE d (id INTEGER, name TEXT, b INTEGER REFERENCES b)",
             "CREATE TABLE gone (id INTEGER PRIMARY KEY)",
             "DROP TABLE gone",
+            "CREATE VIEW v AS SELECT d.name, size FROM d JOIN b ON d.b = b.id",
+            "CREATE VIEW all_v AS SELECT * FROM v",
         ]),
         sql(&format!(
             "INSERT INTO d SELECT 1, '{large}', MAX(id) FROM b"
@@ -219,7 +221,14 @@ fn definition_workload() -> Vec<Step> {
         ]),
         sql("INSERT INTO b (n) VALUES (0)"),
         sql("CREATE INDEX names ON b (n, id)"),
-        transaction(&["DROP TABLE d", "DROP TABLE a", "ALTER TABLE b RENAME TO a"]),
+        sql("DROP VIEW all_v"),
+        transaction(&[
+            "DROP VIEW v",
+            "DROP TABLE d",
+            "DROP TABLE a",
+            "ALTER TABLE b RENAME TO a",
+            "CREATE VIEW v AS SELECT n FROM a",
+        ]),
         sql("INSERT INTO a (n) VALUES (1)"),
     ]
 }
@@ -305,6 +314,8 @@ fn contents(db: &mut Database) -> Contents {
     indexes.sort();
     let tables_but_c = db.catalog.tables().filter(|table| table.name != "c");
     let mut definitions: Vec<_> = tables_but_c.map(|table| table.sql(&db.catalog)).collect();
+    let views = db.catalog.views().into_iter();
+    definitions.extend(views.map(|view| view.sql(&db.catalog)));
     definitions.sort();
     Contents {
         tables,

@@ -30,6 +30,12 @@
 //! and its number. Right after it comes a row for each of its columns, with the
 //! column's position in the table.
 //!
+//! A view is a row with `NULL`, its name and its number. It is followed by rows with
+//! `NULL` and a piece of the SQL of its query. Then, for each table in that, there is a
+//! row with `NULL`, `TRUE` and the table's number, and one for each column that the table
+//! had when the view was created, with `NULL`, its position, its name then, and whether
+//! the view uses it. For a view that it uses, there is a row with `NULL` and `FALSE`.
+//!
 //! The row with the key 0 has the last number that was given. Before version 7
 //! of the format, there were no numbers, and tables and indexes from then have
 //! their root page as their number. It is left out whenever the two are the same.
@@ -52,6 +58,7 @@ use crate::storage::pager::{PageNo, Pager};
 use crate::storage::row;
 use crate::time::Timestamp;
 use crate::value::{DataType, Digits, Value};
+use crate::views::{Listed, ListedColumn, Target, View};
 
 #[derive(Clone)]
 pub struct Table {
@@ -543,14 +550,31 @@ impl Table {
 pub struct Catalog {
     /// Shared, so that a query can keep those that it reads.
     tables: HashMap<String, Arc<Table>>,
+    /// None has the name of a table.
+    views: HashMap<String, Arc<View>>,
     /// The version of the definitions that this has.
     version: u32,
-    /// What `tables` was at the last commit, if the transaction has changed it.
-    before: Option<HashMap<String, Arc<Table>>>,
+    /// What was there at the last commit, if the transaction has changed it.
+    before: Option<Before>,
     /// How many tables the transaction has created.
     new_tables: usize,
     /// The table of an index that it has created, and the index's name.
     created: Option<(String, String)>,
+}
+
+struct Before {
+    tables: HashMap<String, Arc<Table>>,
+    views: HashMap<String, Arc<View>>,
+}
+
+/// A view as it is in the file.
+struct StoredView {
+    name: String,
+    number: u32,
+    key: u64,
+    sql: String,
+    /// `None` stands for another view.
+    targets: Vec<Option<Listed>>,
 }
 
 impl Catalog {
@@ -569,7 +593,8 @@ impl Catalog {
         let mut checks: Vec<(usize, String, String)> = Vec::new();
         // Each with the place of its table.
         let mut foreign_keys: Vec<(usize, ForeignKey)> = Vec::new();
-        // The key after the last row that belongs to a table.
+        let mut views: Vec<StoredView> = Vec::new();
+        // The key after the last row that belongs to a table or view.
         let mut end = 0;
         let root = pager.catalog_root();
         let mut cursor = Cursor::<u64>::new(pager, root)?;
@@ -616,6 +641,24 @@ impl Catalog {
                     if key - table.key != table.columns.len() as u64 || key != end {
                         return Err(damaged());
                     }
+                    end += 1;
+                }
+                [Value::Null, Value::Text(name), Value::Integer(number)] => {
+                    views.push(StoredView {
+                        name: name.clone(),
+                        number: u32::try_from(*number).map_err(|_| damaged())?,
+                        key,
+                        sql: String::new(),
+                        targets: Vec::new(),
+                    });
+                    end = key + 1;
+                }
+                [Value::Null, rest @ ..]
+                    if !matches!(rest, [Value::Integer(_)] | [_, _, _, _, ..]) =>
+                {
+                    // Removing the view relies on this.
+                    let view = views.last_mut().filter(|_| key == end);
+                    add_to_view(view.ok_or_else(damaged)?, rest)?;
                     end += 1;
                 }
                 [Value::Null, Value::Integer(_)] => {
@@ -762,8 +805,17 @@ impl Catalog {
                 return Err(damaged());
             }
         }
+        let mut views_by_name = HashMap::new();
+        for stored in views {
+            let view = load_view(stored, &by_name, &views_by_name)?;
+            if !numbers.insert(view.number) {
+                return Err(damaged());
+            }
+            views_by_name.insert(view.name.clone(), Arc::new(view));
+        }
         Ok(Catalog {
             tables: by_name,
+            views: views_by_name,
             version: pager.schema_version(),
             before: None,
             new_tables: 0,
@@ -792,13 +844,27 @@ impl Catalog {
     /// The tables to change, with a copy of what they are now if this is the
     /// transaction's first change.
     fn change(&mut self) -> &mut HashMap<String, Arc<Table>> {
-        self.before.get_or_insert_with(|| self.tables.clone());
+        self.keep_before();
         &mut self.tables
+    }
+
+    fn keep_before(&mut self) {
+        self.before.get_or_insert_with(|| Before {
+            tables: self.tables.clone(),
+            views: self.views.clone(),
+        });
     }
 
     /// The tables as of the snapshot.
     fn snapshot(&self) -> &HashMap<String, Arc<Table>> {
-        self.before.as_ref().unwrap_or(&self.tables)
+        let before = self.before.as_ref();
+        before.map_or(&self.tables, |before| &before.tables)
+    }
+
+    /// The views as of the snapshot.
+    fn snapshot_views(&self) -> &HashMap<String, Arc<View>> {
+        let before = self.before.as_ref();
+        before.map_or(&self.views, |before| &before.views)
     }
 
     /// Writes the changes of definitions since the last commit, and gives new
@@ -806,10 +872,19 @@ impl Catalog {
     /// of the newest commit, if they aren't the ones of the snapshot. If this or
     /// the commit fails, [`Catalog::rollback`] has to follow.
     pub fn apply(&mut self, pager: &mut Pager, newest: Option<&Catalog>) -> Result<()> {
-        self.number_tables(pager)?;
+        let new_views = self.number_tables(pager)?;
         let Some(before) = &self.before else {
             return Ok(());
         };
+        let newest_views = newest.map_or(&before.views, |newest| &newest.views);
+        for (name, view) in &before.views {
+            let is_it = |other: &&Arc<View>| other.number == view.number;
+            if self.views.get(name).filter(is_it).is_none() {
+                let newest = newest_views.get(name).filter(is_it);
+                remove_view(pager, newest.ok_or_else(table_has_changed)?)?;
+            }
+        }
+        let before = &before.tables;
         let newest = newest.map_or(before, |newest| &newest.tables);
         let newest: BTreeMap<_, _> = newest.values().map(|table| (table.id, table)).collect();
         let now: BTreeMap<_, _> = self
@@ -895,11 +970,19 @@ impl Catalog {
                 }
             }
         }
+        for view in new_views {
+            let key = changes::append(pager, pager.catalog_root(), &encode_view(&view)?)?;
+            pager.schema_changed();
+            let view = View { key, ..view };
+            self.views.insert(view.name.clone(), Arc::new(view));
+        }
         Ok(())
     }
 
-    /// Gives the tables and foreign keys that the transaction has created their numbers. They keep their ids until [`Catalog::commit`].
-    fn number_tables(&mut self, pager: &mut Pager) -> Result<()> {
+    /// Gives the tables and foreign keys that the transaction has created their numbers.
+    /// They keep their ids until [`Catalog::commit`]. Returns its views, which also have
+    /// numbers now, in the order in which they were created.
+    fn number_tables(&mut self, pager: &mut Pager) -> Result<Vec<View>> {
         let new = self.tables().filter(|table| table.number == 0);
         let mut new: Vec<_> = new.map(|table| (table.id, table.name.clone())).collect();
         new.sort_unstable();
@@ -919,7 +1002,16 @@ impl Catalog {
                 }
             }
         }
-        Ok(())
+        let mut views: Vec<_> = self.views().into_iter().collect();
+        views.retain(|view| view.number == 0);
+        let views = views.into_iter().map(|view| {
+            let view = view.with_tables(&|id| *numbers.get(&id).unwrap_or(&id))?;
+            Ok(View {
+                number: new_number(pager)?,
+                ..view
+            })
+        });
+        views.collect()
     }
 
     /// The foreign keys that refer to a table, each with the table that has it.
@@ -985,7 +1077,7 @@ impl Catalog {
     /// Forgets what was created and dropped since the last commit.
     pub fn rollback(&mut self) {
         if let Some(before) = self.before.take() {
-            self.tables = before;
+            (self.tables, self.views) = (before.tables, before.views);
         }
         self.new_tables = 0;
         self.created = None;
@@ -1037,11 +1129,15 @@ impl Catalog {
                 (None, None) => true,
                 _ => false,
             };
-            if !is_same {
+            let number = |views: &HashMap<String, Arc<View>>| {
+                let view = views.get(name);
+                view.map(|view| view.number)
+            };
+            if !is_same || number(&newest.views) != number(self.snapshot_views()) {
                 pager.settle()?;
                 return Err(Error::Conflict(
-                    "another transaction has created, dropped or altered a table with the same \
-                     name"
+                    "another transaction has created, dropped or altered a table or view \
+                     with the same name"
                         .into(),
                 ));
             }
@@ -1072,6 +1168,26 @@ impl Catalog {
         if has_lost_key || is_needed && self.has_new_reference(&newest, table.id) {
             pager.settle()?;
             return Err(table_has_changed());
+        }
+        Ok(())
+    }
+
+    /// Makes sure that a table or view, whose name has been claimed, isn't used by a view
+    /// that the snapshot doesn't have.
+    fn check_new_views(&self, pager: &mut Pager, uses: &dyn Fn(&View) -> bool) -> Result<()> {
+        if !pager.look_for_changes()? {
+            return Ok(());
+        }
+        let Some(newest) = self.newest(pager)? else {
+            return Ok(());
+        };
+        let known: HashSet<u32> = self.snapshot_views().values().map(|v| v.number).collect();
+        let mut new = newest.views.values();
+        if new.any(|view| !known.contains(&view.number) && uses(view)) {
+            pager.settle()?;
+            return Err(Error::Conflict(
+                "another transaction has created a view that uses the same table or view".into(),
+            ));
         }
         Ok(())
     }
@@ -1329,9 +1445,94 @@ impl Catalog {
     }
 
     pub fn table(&self, name: &str) -> Result<&Arc<Table>> {
-        self.tables
-            .get(name)
-            .ok_or_else(|| Error::Semantic(format!("there is no table '{name}'")))
+        self.tables.get(name).ok_or_else(|| {
+            Error::Semantic(match self.views.contains_key(name) {
+                true => format!("'{name}' is a view, not a table"),
+                false => format!("there is no table '{name}'"),
+            })
+        })
+    }
+
+    pub fn has_table(&self, name: &str) -> bool {
+        self.tables.contains_key(name)
+    }
+
+    /// A table that a view reads.
+    pub fn listed(&self, listed: &Listed) -> Result<&Arc<Table>> {
+        let mut tables = self.tables.values();
+        let table = tables.find(|table| table.id == listed.table);
+        table.ok_or_else(damaged)
+    }
+
+    pub fn view(&self, name: &str) -> Option<&Arc<View>> {
+        self.views.get(name)
+    }
+
+    pub fn has_views(&self) -> bool {
+        !self.views.is_empty()
+    }
+
+    /// All views, in the order in which they were created.
+    pub fn views(&self) -> Vec<&Arc<View>> {
+        let mut views: Vec<_> = self.views.values().collect();
+        views.sort_unstable_by_key(|view| (view.number == 0, view.key));
+        views
+    }
+
+    /// Makes sure that nothing has this name.
+    fn check_name(&self, name: &str) -> Result<()> {
+        let what = match (self.tables.get(name), self.views.get(name)) {
+            (None, None) => return Ok(()),
+            (Some(_), _) => "table",
+            (_, Some(_)) => "view",
+        };
+        Err(Error::Semantic(format!("{what} '{name}' already exists")))
+    }
+
+    /// Adds a view. It waits and fails like [`Catalog::create_table`], and also if
+    /// something that it uses is changed or dropped.
+    pub fn create_view(&mut self, pager: &mut Pager, view: View) -> Result<()> {
+        self.check_name(&view.name)?;
+        for entry in encode_view(&view)? {
+            check_entry(&entry)?;
+        }
+        self.claim_table(pager, &view.name)?;
+        for target in view.targets() {
+            match target {
+                Target::View(name) => self.claim_table(pager, name)?,
+                Target::Table(listed) if matches!(listed.table, TableId::Stored(_)) => {
+                    self.claim_table(pager, &self.listed(listed)?.name)?;
+                }
+                Target::Table(_) => {}
+            }
+        }
+        let new = self.views.values().filter(|view| view.number == 0);
+        let key = new.map(|view| view.key + 1).max().unwrap_or(0);
+        self.keep_before();
+        let view = View { key, ..view };
+        self.views.insert(view.name.clone(), Arc::new(view));
+        Ok(())
+    }
+
+    /// Drops a view that no other one uses.
+    pub fn drop_view(&mut self, pager: &mut Pager, name: &str) -> Result<()> {
+        if self.view(name).is_none() {
+            return Err(Error::Semantic(match self.has_table(name) {
+                true => format!("'{name}' is a table, not a view"),
+                false => format!("there is no view '{name}'"),
+            }));
+        }
+        if let Some(user) = self.views().iter().find(|view| view.reads_view(name)) {
+            return Err(Error::Semantic(format!(
+                "view '{name}' can't be dropped, because the view '{}' uses it",
+                user.name
+            )));
+        }
+        self.claim_table(pager, name)?;
+        self.check_new_views(pager, &|view| view.reads_view(name))?;
+        self.keep_before();
+        self.views.remove(name);
+        Ok(())
     }
 
     /// Finds a table by what its changes are kept under.
@@ -1349,9 +1550,7 @@ impl Catalog {
         columns: Vec<Column>,
         rules: Rules,
     ) -> Result<()> {
-        if self.tables.contains_key(&name) {
-            return Err(Error::Semantic(format!("table '{name}' already exists")));
-        }
+        self.check_name(&name)?;
         check_count(&name, columns.len())?;
         check_identity(&columns)?;
         for (i, column) in columns.iter().enumerate() {
@@ -1400,11 +1599,7 @@ impl Catalog {
     /// Gives a table another name.
     pub fn rename_table(&mut self, pager: &mut Pager, name: &str, new_name: String) -> Result<()> {
         self.table(name)?;
-        if self.tables.contains_key(&new_name) {
-            return Err(Error::Semantic(format!(
-                "table '{new_name}' already exists"
-            )));
-        }
+        self.check_name(&new_name)?;
         let mut table = self.claim_to_alter(pager, name)?;
         table.name.clone_from(&new_name);
         for check in &mut table.checks {
@@ -1513,6 +1708,17 @@ impl Catalog {
                 key.name
             )));
         }
+        let id = old.id;
+        let uses = |view: &View| {
+            let mut tables = view.tables();
+            tables.any(|listed| listed.table == id && listed.uses(place))
+        };
+        if let Some(view) = self.views().iter().find(|view| uses(view)) {
+            return Err(Error::Semantic(format!(
+                "column '{name}' can't be dropped, because the view '{}' uses it",
+                view.name
+            )));
+        }
         if old
             .columns
             .iter()
@@ -1525,6 +1731,7 @@ impl Catalog {
             )));
         }
         self.claim_to_alter(pager, table)?;
+        self.check_new_views(pager, &uses)?;
         for name in unfinished {
             self.claim_index(pager, &name)?;
             // Whoever was building it is gone.
@@ -1562,8 +1769,15 @@ impl Catalog {
                 key.name, user.name
             )));
         }
+        if let Some(view) = self.views().iter().find(|view| view.reads_table(table.id)) {
+            return Err(Error::Semantic(format!(
+                "table '{name}' can't be dropped, because the view '{}' uses it",
+                view.name
+            )));
+        }
         if let TableId::Stored(_) = table.id {
             self.claim_references(pager, &table, true)?;
+            self.check_new_views(pager, &|view| view.reads_table(table.id))?;
             for index in table.indexes.iter().filter(|index| !index.dropped) {
                 if let Some(name) = &index.name {
                     self.claim_index(pager, name)?;
@@ -1815,6 +2029,120 @@ fn encode_table(table: &Table, last: i64) -> Result<Vec<Vec<u8>>> {
         }
     }
     Ok(entries)
+}
+
+/// The rows of the catalog that define a view.
+fn encode_view(view: &View) -> Result<Vec<Vec<u8>>> {
+    let mut entries = vec![row::encode(&[
+        Value::Null,
+        Value::Text(view.name.clone()),
+        Value::Integer(i64::from(view.number)),
+    ])?];
+    let mut rest = &view.sql[..];
+    while !rest.is_empty() {
+        let (piece, others) = rest.split_at(rest.floor_char_boundary(MAX_PIECE));
+        entries.push(row::encode(&[Value::Null, Value::Text(piece.into())])?);
+        rest = others;
+    }
+    for target in view.targets() {
+        let Target::Table(listed) = target else {
+            entries.push(row::encode(&[Value::Null, Value::Boolean(false)])?);
+            continue;
+        };
+        let number = match listed.table {
+            TableId::Stored(number) => number,
+            // Only to find out whether this fits.
+            TableId::New(_) => 0,
+        };
+        entries.push(row::encode(&[
+            Value::Null,
+            Value::Boolean(true),
+            Value::Integer(i64::from(number)),
+        ])?);
+        for column in &listed.columns {
+            entries.push(row::encode(&[
+                Value::Null,
+                Value::Integer(column.place as i64),
+                Value::Text(column.name.clone()),
+                Value::Boolean(column.is_used()),
+            ])?);
+        }
+    }
+    Ok(entries)
+}
+
+/// Adds what one of the rows after the first one says, without the `NULL`.
+fn add_to_view(view: &mut StoredView, row: &[Value]) -> Result<()> {
+    match row {
+        [Value::Text(sql)] if view.targets.is_empty() => view.sql.push_str(sql),
+        [Value::Boolean(false)] => view.targets.push(None),
+        [Value::Boolean(true), Value::Integer(table)] => {
+            let table = u32::try_from(*table).map_err(|_| damaged())?;
+            let listed = Listed::of(TableId::Stored(table), Vec::new());
+            view.targets.push(Some(listed));
+        }
+        [
+            Value::Integer(place),
+            Value::Text(name),
+            Value::Boolean(used),
+        ] => {
+            let Some(Some(listed)) = view.targets.last_mut() else {
+                return Err(damaged());
+            };
+            let place = usize::try_from(*place).map_err(|_| damaged())?;
+            let mut last = listed.columns.last().into_iter();
+            if last.any(|last| last.place >= place) {
+                return Err(damaged());
+            }
+            let column = ListedColumn::new(place, name.clone(), *used);
+            listed.columns.push(column);
+        }
+        _ => return Err(damaged()),
+    }
+    Ok(())
+}
+
+/// Makes a view from what the file says. It can only use views that come before it.
+fn load_view(
+    stored: StoredView,
+    tables: &HashMap<String, Arc<Table>>,
+    views: &HashMap<String, Arc<View>>,
+) -> Result<View> {
+    if stored.number == 0 || tables.contains_key(&stored.name) || views.contains_key(&stored.name) {
+        return Err(damaged());
+    }
+    for listed in stored.targets.iter().flatten() {
+        let table = tables.values().find(|table| table.id == listed.table);
+        let count = table.ok_or_else(damaged)?.columns.len();
+        if listed.columns.iter().any(|column| column.place >= count) {
+            return Err(damaged());
+        }
+    }
+    let targets = stored
+        .targets
+        .into_iter()
+        .map(|target| target.map(Arc::new));
+    let view = View::of(stored.name, stored.sql, targets.collect()).map_err(|_| damaged())?;
+    let is_missing =
+        |target: &Target| matches!(target, Target::View(name) if !views.contains_key(name));
+    if view.targets().any(is_missing) {
+        return Err(damaged());
+    }
+    Ok(View {
+        number: stored.number,
+        key: stored.key,
+        ..view
+    })
+}
+
+/// Removes the rows of a view in the catalog.
+fn remove_view(pager: &mut Pager, view: &View) -> Result<()> {
+    let end = view.key + encode_view(view)?.len() as u64;
+    for key in view.key..end {
+        btree::remove(pager, pager.catalog_root(), &key)?;
+    }
+    pager.schema_changed();
+    Ok(())
 }
 
 /// How much of a long text goes into one row of the catalog. The name of a rule
@@ -2319,6 +2647,77 @@ mod tests {
         for (case, entries) in cases {
             let disk = disk.fork();
             append(&disk, &entries);
+            let result = Database::open_on(Box::new(disk));
+            assert!(matches!(result, Err(Error::Corrupt(_))), "{case}");
+        }
+    }
+
+    #[test]
+    fn damaged_views_are_noticed() {
+        let disk = SimDisk::new();
+        let mut db = Database::open_on(Box::new(disk.clone())).unwrap();
+        db.execute("CREATE TABLE t (a INTEGER, b INTEGER)").unwrap();
+        let t = i64::from(db.catalog.table("t").unwrap().number);
+        db.close().unwrap();
+        let (null, text) = (|| Value::Null, |text: &str| Value::Text(text.into()));
+        let name = |name: &str, number| vec![null(), text(name), Value::Integer(number)];
+        let sql = |sql: &str| vec![null(), text(sql)];
+        let table = |table| vec![null(), Value::Boolean(true), Value::Integer(table)];
+        let column = |place, name: &str| {
+            vec![
+                null(),
+                Value::Integer(place),
+                text(name),
+                Value::Boolean(true),
+            ]
+        };
+        let view = || vec![null(), Value::Boolean(false)];
+        let (first, query) = (name("v", 90), sql("SELECT * FROM t"));
+        let fine = [&first, &query, &table(t), &column(0, "a"), &column(1, "b")];
+        let fine = fine.map(|row| row.clone()).to_vec();
+        let with = |place: usize, row: Vec<Value>| {
+            let mut rows = fine.clone();
+            rows[place] = row;
+            rows
+        };
+        let and = |rows: &[Vec<Value>]| [&fine[..], rows].concat();
+        let second =
+            |from: &str| and(&[name("w", 91), sql(&format!("SELECT 1 FROM {from}")), view()]);
+        for rows in [fine.clone(), second("v")] {
+            let good = disk.fork();
+            let rows = rows.iter().map(|row| row::encode(row).unwrap());
+            append(&good, &rows.collect::<Vec<_>>());
+            let mut db = Database::open_on(Box::new(good)).unwrap();
+            db.execute("SELECT * FROM v").unwrap();
+        }
+        let cases = [
+            ("no such table", with(2, table(80))),
+            ("another name of a table", with(0, name("t", 90))),
+            ("number of a table", with(0, name("v", t))),
+            ("no number", with(0, name("v", 0))),
+            ("no query", with(1, sql("SELECT"))),
+            ("more tables", with(1, sql("SELECT * FROM t, t AS u"))),
+            ("no tables", with(1, sql("SELECT 1"))),
+            ("no such column", with(4, column(2, "c"))),
+            ("a column twice", with(4, column(0, "c"))),
+            ("no first row", fine[1..].to_vec()),
+            ("no such view", second("w")),
+            ("twice", and(&fine)),
+            ("late SQL", and(&[sql(", u")])),
+            (
+                "column of a view",
+                and(&[
+                    name("w", 91),
+                    sql("SELECT 1 FROM v"),
+                    view(),
+                    column(0, "a"),
+                ]),
+            ),
+        ];
+        for (case, rows) in cases {
+            let disk = disk.fork();
+            let rows = rows.iter().map(|row| row::encode(row).unwrap());
+            append(&disk, &rows.collect::<Vec<_>>());
             let result = Database::open_on(Box::new(disk));
             assert!(matches!(result, Err(Error::Corrupt(_))), "{case}");
         }

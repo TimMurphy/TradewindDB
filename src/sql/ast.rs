@@ -5,6 +5,7 @@ use crate::error::Result;
 use crate::nested::Nested;
 use crate::time::{Field, Timestamp};
 use crate::value::{DataType, Exact, Value};
+use crate::views::Listed;
 
 /// Anything that can be executed.
 #[derive(Debug, Clone, PartialEq)]
@@ -50,6 +51,16 @@ pub enum Statement {
         if_missing: bool,
     },
     DropIndex {
+        name: String,
+        if_exists: bool,
+    },
+    CreateView {
+        name: String,
+        /// Its query.
+        sql: String,
+        if_missing: bool,
+    },
+    DropView {
         name: String,
         if_exists: bool,
     },
@@ -142,6 +153,29 @@ impl Select {
         Select::around(From::Combined(operator, vec![first, second]))
     }
 
+    /// Whether this only picks columns of one table. That is how the SQL of a view says
+    /// what the table was like, so it doesn't count towards any limit in `FROM`.
+    pub fn is_projection(&self) -> bool {
+        let is_plain = |item: &Item| match item {
+            Item::All(_) => true,
+            Item::Expr(expr, _) => matches!(expr, Expr::Column(_) | Expr::Literal(_)),
+        };
+        matches!(
+            self.tables[..],
+            [Joined {
+                table: From::Table(_) | From::Listed(_),
+                ..
+            }]
+        ) && self.items.iter().all(is_plain)
+            && !self.distinct
+            && self.filter.is_none()
+            && self.group.is_empty()
+            && self.group_filter.is_none()
+            && self.order.is_empty()
+            && self.limit.is_none()
+            && self.offset.is_none()
+    }
+
     /// Takes all rows of something.
     pub fn around(table: From) -> Select {
         Select {
@@ -152,6 +186,7 @@ impl Select {
                 name: String::new(),
                 columns: Vec::new(),
                 is_named: false,
+                now: None,
                 keep: false,
                 condition: JoinCondition::None,
             }],
@@ -186,7 +221,7 @@ impl Select {
     pub fn for_each_query<'s>(&'s self, visit: &mut dyn FnMut(&'s Select)) {
         for joined in &self.tables {
             match &joined.table {
-                From::Table(_) => {}
+                From::Table(_) | From::Listed(_) => {}
                 From::Query(query) => visit(query),
                 From::Combined(_, queries) => queries.iter().for_each(&mut *visit),
             }
@@ -252,10 +287,12 @@ pub struct Joined {
     pub name: String,
     /// Other names for its first columns.
     pub columns: Vec<String>,
-    /// Whether this is a query that `WITH` has given a name to. It can't use
+    /// Whether this is a query that `WITH` has given a name to, or a view. It can't use
     /// columns of the queries around it, because these can be different ones in
     /// each place where it is used.
     pub is_named: bool,
+    /// The time of the statement, if it is known already, for a view.
+    pub now: Option<Timestamp>,
     /// Whether rows stay that have no partner in this table.
     pub keep: bool,
     /// The first table has none.
@@ -265,10 +302,28 @@ pub struct Joined {
 /// What a query reads from.
 #[derive(Debug, Clone, PartialEq)]
 pub enum From {
+    /// A table, or a view that hasn't been replaced by its query yet.
     Table(String),
+    /// A table in a view.
+    Listed(Arc<Listed>),
     Query(Box<Select>),
     /// Several queries whose rows are combined. They have no name.
     Combined(SetOperator, Vec<Select>),
+}
+
+impl From {
+    /// Whether this is a query that reads a single table, which takes its place. There
+    /// is nothing to join in it.
+    pub fn is_single(&self) -> bool {
+        let From::Query(query) = self else {
+            return false;
+        };
+        let tables = query.tables.iter().map(|joined| &joined.table);
+        matches!(
+            tables.collect::<Vec<_>>()[..],
+            [From::Table(_) | From::Listed(_)]
+        )
+    }
 }
 
 /// What to do with the rows of queries, from left to right.

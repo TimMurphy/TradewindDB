@@ -1035,6 +1035,120 @@ fn take_turns(disk: &SimDisk, steps: &[(usize, &str, &str)]) {
     check_indexes(&mut session(disk));
 }
 
+/// What a view uses can't be dropped while somebody creates it, or by somebody who
+/// doesn't know it.
+#[test]
+fn views_keep_what_they_use() {
+    let create = "CREATE VIEW v AS SELECT n FROM t";
+    let cannot = |what: &str, view: &str| {
+        format!("{what} can't be dropped, because the view '{view}' uses it")
+    };
+    for (drop, error) in [
+        ("DROP TABLE t", cannot("table 't'", "v")),
+        ("ALTER TABLE t DROP n", cannot("column 'n'", "v")),
+    ] {
+        take_turns(
+            &disk_with_numbers(),
+            &[
+                (0, "BEGIN", "fine"),
+                (0, create, "fine"),
+                (1, drop, "timeout"),
+                (1, "INSERT INTO t VALUES (6, NULL)", "fine"),
+                (0, "COMMIT", "fine"),
+                (1, drop, &error),
+                (1, "SELECT * FROM v", "6 rows"),
+            ],
+        );
+        take_turns(
+            &disk_with_numbers(),
+            &[
+                (1, "BEGIN", "fine"),
+                (1, "SELECT * FROM t", "5 rows"),
+                (0, create, "fine"),
+                (1, drop, "conflict"),
+                (1, "ROLLBACK", "fine"),
+                (1, drop, &error),
+            ],
+        );
+        take_turns(
+            &disk_with_numbers(),
+            &[
+                (1, "BEGIN", "fine"),
+                (1, "SELECT * FROM t", "5 rows"),
+                (0, drop, "fine"),
+                (1, create, "conflict"),
+            ],
+        );
+    }
+    let outer = "CREATE VIEW w AS SELECT n FROM v";
+    take_turns(
+        &disk_with_numbers(),
+        &[
+            (0, create, "fine"),
+            (1, "BEGIN", "fine"),
+            (1, "SELECT * FROM v", "5 rows"),
+            (0, outer, "fine"),
+            (1, "DROP VIEW v", "conflict"),
+            (1, "ROLLBACK", "fine"),
+            (1, "DROP VIEW v", &cannot("view 'v'", "w")),
+            (0, "DROP VIEW w", "fine"),
+            (0, "BEGIN", "fine"),
+            (0, outer, "fine"),
+            (1, "DROP VIEW v", "timeout"),
+            (0, "ROLLBACK", "fine"),
+            (0, "BEGIN", "fine"),
+            (0, "SELECT * FROM v", "5 rows"),
+            (1, "DROP VIEW v", "fine"),
+            (1, "CREATE VIEW v AS SELECT 1 AS n", "fine"),
+            (0, "SELECT * FROM v", "5 rows"),
+            (0, outer, "conflict"),
+            (0, "ROLLBACK", "fine"),
+            (0, outer, "fine"),
+            (0, "SELECT * FROM w", "1 rows"),
+        ],
+    );
+    // A table and a view can't get the same name.
+    take_turns(
+        &disk_with_numbers(),
+        &[
+            (0, "BEGIN", "fine"),
+            (0, create, "fine"),
+            (1, "CREATE TABLE v (n INTEGER)", "timeout"),
+            (1, "BEGIN", "fine"),
+            (1, "SELECT * FROM t", "5 rows"),
+            (0, "COMMIT", "fine"),
+            (1, "ALTER TABLE t RENAME TO v", "conflict"),
+        ],
+    );
+    // Renaming a table meanwhile is fine, because views know its number.
+    take_turns(
+        &disk_with_numbers(),
+        &[
+            (1, "BEGIN", "fine"),
+            (1, "SELECT * FROM t", "5 rows"),
+            (0, create, "fine"),
+            (1, "ALTER TABLE t RENAME TO u", "fine"),
+            (1, "CREATE TABLE t (n INTEGER)", "fine"),
+            (1, "COMMIT", "fine"),
+            (0, "SELECT * FROM v", "5 rows"),
+            (1, "BEGIN", "fine"),
+            (
+                1,
+                "CREATE VIEW x AS SELECT * FROM v, (SELECT count(*) AS c FROM t) AS t",
+                "fine",
+            ),
+            (1, "CREATE TABLE a (b TEXT)", "fine"),
+            (1, "CREATE VIEW y AS SELECT * FROM a CROSS JOIN x", "fine"),
+            (1, "INSERT INTO a VALUES ('a')", "fine"),
+            (1, "SELECT * FROM y", "5 rows"),
+            (0, "CREATE TABLE z (b TEXT)", "fine"),
+            (1, "COMMIT", "fine"),
+            (1, "SELECT * FROM y", "5 rows"),
+            (0, "SELECT * FROM y", "5 rows"),
+        ],
+    );
+}
+
 /// Whoever has a snapshot goes on seeing a dropped table, but can't change its
 /// rows, also if something else has its pages by then.
 #[test]

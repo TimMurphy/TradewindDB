@@ -6,7 +6,7 @@ use std::ffi::OsString;
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::process::ExitCode;
 
-use tradewinddb::{Database, Prepared, QueryResult, Value};
+use tradewinddb::{Database, Prepared, QueryResult, TableInfo, Value, ViewInfo};
 
 const USAGE: &str = "\
 usage: tradewind [--csv] [--] <database file>
@@ -20,9 +20,9 @@ Put -- before a file name that starts with a dash.
 const HELP: &str = "\
 Statements end with a semicolon, and can take up several lines.
 These are on a line of their own, without a semicolon:
-  .tables          lists the tables
+  .tables          lists the tables and views
   .indexes         lists the indexes
-  .schema [table]  shows how the tables and their indexes can be created
+  .schema [name]   shows how the tables with their indexes, and the views, can be created
   .mode csv        prints rows as CSV, and nothing else
   .mode table      prints rows as a table again
   .help            shows this
@@ -354,8 +354,13 @@ fn command(
         [".mode", "csv"] => *mode = Mode::Csv,
         [".mode", "table"] => *mode = Mode::Table,
         [".tables"] => {
-            for table in db.tables()? {
-                writeln!(output, "{}", escape(&table.name))?;
+            let (tables, views) = definitions(db)?;
+            let tables = tables.into_iter().map(|table| table.name);
+            let mut names: Vec<_> = tables.collect();
+            names.extend(views.into_iter().map(|view| view.name));
+            names.sort_unstable();
+            for name in names {
+                writeln!(output, "{}", escape(&name))?;
             }
         }
         [".indexes"] => {
@@ -363,19 +368,25 @@ fn command(
                 writeln!(output, "{}", escape(&index.name))?;
             }
         }
-        [".schema"] => print_schema(output, &db.tables()?)?,
+        [".schema"] => {
+            let (tables, views) = definitions(db)?;
+            print_schema(output, &tables, &views)?;
+        }
         [".schema", ..] => {
             // A name can have spaces, and be in quotes as in a statement.
             let name = line.trim()[".schema".len()..].trim();
             let inner = name.strip_prefix('"').and_then(|n| n.strip_suffix('"'));
             let name = inner.map_or(name.to_string(), |inner| inner.replace("\"\"", "\""));
-            let mut tables = db.tables()?;
+            let (mut tables, mut views) = definitions(db)?;
             tables.retain(|table| table.name.eq_ignore_ascii_case(&name));
-            if tables.is_empty() {
+            views.retain(|view| view.name.eq_ignore_ascii_case(&name));
+            if tables.is_empty() && views.is_empty() {
                 let name = escape(&name);
-                return Err(Failure::Message(format!("there is no table '{name}'")));
+                return Err(Failure::Message(format!(
+                    "there is no table or view '{name}'"
+                )));
             }
-            print_schema(output, &tables)?;
+            print_schema(output, &tables, &views)?;
         }
         _ => {
             return Err(Failure::Message(format!(
@@ -387,16 +398,29 @@ fn command(
     Ok(Done::Yes)
 }
 
-fn print_schema(output: &mut impl Write, tables: &[tradewinddb::TableInfo]) -> io::Result<()> {
+/// The tables and views as they are at one time.
+fn definitions(db: &mut Database) -> tradewinddb::Result<(Vec<TableInfo>, Vec<ViewInfo>)> {
+    match db.in_transaction() {
+        true => Ok((db.tables()?, db.views()?)),
+        false => db.transaction(|db| Ok((db.tables()?, db.views()?))),
+    }
+}
+
+fn print_schema(
+    output: &mut impl Write,
+    tables: &[TableInfo],
+    views: &[ViewInfo],
+) -> io::Result<()> {
     // Another program gets it as it is, so that it creates the same again.
     let for_terminal = io::stdout().is_terminal();
-    for table in tables {
+    let tables = tables.iter().flat_map(|table| {
         let indexes = table.indexes.iter().map(|index| &index.sql);
-        for sql in std::iter::once(&table.sql).chain(indexes) {
-            match for_terminal {
-                true => writeln!(output, "{};", escape_lines(sql))?,
-                false => writeln!(output, "{sql};")?,
-            }
+        std::iter::once(&table.sql).chain(indexes)
+    });
+    for sql in tables.chain(views.iter().map(|view| &view.sql)) {
+        match for_terminal {
+            true => writeln!(output, "{};", escape_lines(sql))?,
+            false => writeln!(output, "{sql};")?,
         }
     }
     Ok(())
@@ -464,6 +488,8 @@ fn print(output: &mut impl Write, result: &QueryResult) -> io::Result<()> {
         QueryResult::Dropped => writeln!(output, "Table dropped."),
         QueryResult::IndexCreated => writeln!(output, "Index created."),
         QueryResult::IndexDropped => writeln!(output, "Index dropped."),
+        QueryResult::ViewCreated => writeln!(output, "View created."),
+        QueryResult::ViewDropped => writeln!(output, "View dropped."),
         QueryResult::Inserted(count) => writeln!(output, "Inserted {}.", plural(*count)),
         QueryResult::Updated(count) => writeln!(output, "Updated {}.", plural(*count)),
         QueryResult::Deleted(count) => writeln!(output, "Deleted {}.", plural(*count)),

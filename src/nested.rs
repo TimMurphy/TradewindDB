@@ -520,6 +520,10 @@ pub fn estimate_rows(source: &mut Source, select: &Select) -> Result<f64> {
                 let table = source.catalog.table(table)?;
                 crate::changes::estimate_rows(source, table)? as f64
             }
+            From::Listed(listed) => {
+                let table = source.catalog.listed(listed)?;
+                crate::changes::estimate_rows(source, table)? as f64
+            }
             From::Query(query) => estimate_rows(source, query)?,
             From::Combined(_, queries) => {
                 let mut sum = 0.0;

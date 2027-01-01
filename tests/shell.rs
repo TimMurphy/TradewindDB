@@ -407,15 +407,21 @@ CREATE INDEX by_name ON ports (a, name);
     for (script, message) in [
         (".table\n", "'.table' is not a command; .help lists them"),
         (".mode\n", "'.mode' is not a command; .help lists them"),
-        (".schema c\n", "there is no table 'c'"),
+        (".schema c\n", "there is no table or view 'c'"),
         ("BEGIN;\n.quit\n", "the transaction was rolled back"),
     ] {
         let (output, errors, success) = shell(&file.0, &format!("{script}.tables\n"));
         assert!(errors.contains(message), "{errors}");
         assert!(!output.contains("ports") && !success, "{output}");
     }
+    let script = "CREATE VIEW few AS SELECT 1 AS \"One\" FROM b LIMIT 2;\n.tables\n.schema FEW\nDROP VIEW few;\n";
+    let (output, errors, success) = shell(&file.0, script);
+    assert!(success, "{errors}");
+    let sql = "CREATE VIEW few AS SELECT 1 AS \"One\" FROM b LIMIT 2;";
+    let expected = format!("View created.\nb\nfew\nports\n{sql}\nView dropped.\n");
+    assert_eq!(output, expected);
     let (output, errors, success) = shell(&file.0, ".help\n.quit\nnonsense;\n");
-    assert!(output.contains(".schema [table]") && success, "{errors}");
+    assert!(output.contains(".schema [name]") && success, "{errors}");
 }
 
 #[test]
