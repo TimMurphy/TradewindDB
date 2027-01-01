@@ -33,7 +33,7 @@ To type SQL at a prompt instead, start the shell on its own, and press Ctrl+D to
 cargo run -q --bin tradewind -- ports.tradewind
 ```
 
-`.help` lists its commands. They are also in the [guide](docs/guide.md#the-shell).
+`.help` lists its commands. They are also in the [guide](docs/guide.md#the-shell). Each [release](https://github.com/TimMurphy/TradewindDB/releases) has the shell as a ready-made program.
 
 In a program that depends on the crate `tradewinddb`, it looks like this:
 
@@ -61,7 +61,8 @@ for row in db.query(sql, &[5.into()])? {
 - [The SQL reference](docs/sql.md): all statements, types, expressions and functions
 - [The file format](docs/format.md)
 - `cargo doc --open`: the API
-- [SPEC.md](SPEC.md): what TradewindDB should do, and how it works inside
+- [SPEC.md](https://github.com/TimMurphy/TradewindDB/blob/main/SPEC.md): what TradewindDB should do, and how it works inside
+- [CHANGELOG.md](CHANGELOG.md): what is new in each version
 
 ## What it can do
 

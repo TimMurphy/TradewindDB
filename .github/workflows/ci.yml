@@ -28,6 +28,11 @@ jobs:
       - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
       - run: cargo +stable fmt --check
       - run: cargo +stable clippy --locked --all-targets -- -D warnings
+      - run: cargo +stable doc --locked --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
+      # Builds what would be published, to notice if a file is missing in it.
+      - run: cargo +stable package --locked
 
   # The tests in four parts, which run at the same time.
   shard:

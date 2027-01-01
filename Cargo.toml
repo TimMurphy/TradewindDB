@@ -1,10 +1,16 @@
 [package]
 name = "tradewinddb"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
+rust-version = "1.101"
 description = "An embeddable SQL database engine written from scratch"
 license = "MIT"
-publish = false
+repository = "https://github.com/TimMurphy/TradewindDB"
+readme = "README.md"
+keywords = ["sql", "database", "embedded", "storage", "transactions"]
+categories = ["database-implementations"]
+# What is published on crates.io. The tests need more of the repository than that.
+include = ["/src", "/benches", "/docs", "/CHANGELOG.md", "/LICENSE", "/README.md"]
 
 [dependencies]
 

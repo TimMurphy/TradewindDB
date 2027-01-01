@@ -16,6 +16,7 @@ Creates the database file if it doesn't exist.
 With --csv, rows are printed as CSV, and nothing else is.
 With --read-only, the file has to exist, and nothing can be changed.
 Put -- before a file name that starts with a dash.
+With --version, only the version is printed.
 ";
 
 const HELP: &str = "\
@@ -39,6 +40,10 @@ fn main() -> ExitCode {
         Args::Open(path, mode, options) => (path, mode, options),
         Args::Help => {
             let _ = io::stdout().write_all(USAGE.as_bytes());
+            return ExitCode::SUCCESS;
+        }
+        Args::Version => {
+            let _ = writeln!(io::stdout(), "tradewind {}", env!("CARGO_PKG_VERSION"));
             return ExitCode::SUCCESS;
         }
         Args::Invalid => {
@@ -95,6 +100,7 @@ fn main() -> ExitCode {
 enum Args {
     Open(OsString, Mode, Options),
     Help,
+    Version,
     Invalid,
 }
 
@@ -122,6 +128,7 @@ fn parse_args(args: Vec<OsString>) -> Args {
     match args {
         [flag, path] if flag == "--" => Args::Open(path.clone(), mode, options),
         [flag] if flag == "--help" || flag == "-h" => Args::Help,
+        [flag] if flag == "--version" || flag == "-V" => Args::Version,
         [path] if !path.as_encoded_bytes().starts_with(b"-") => {
             Args::Open(path.clone(), mode, options)
         }
@@ -691,7 +698,9 @@ mod tests {
         }
         assert_eq!(parse(&["--help"]), Args::Help);
         assert_eq!(parse(&["-h"]), Args::Help);
-        for args in [&[][..], &["--version"], &["--"], &["a", "b"]] {
+        assert_eq!(parse(&["--version"]), Args::Version);
+        assert_eq!(parse(&["-V"]), Args::Version);
+        for args in [&[][..], &["--versions"], &["--"], &["a", "b"]] {
             assert_eq!(parse(args), Args::Invalid, "{args:?}");
         }
     }
