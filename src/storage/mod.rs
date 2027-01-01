@@ -2,6 +2,7 @@
 
 pub mod btree;
 pub mod checksum;
+mod claims;
 pub mod disk;
 mod node;
 pub mod pager;

@@ -43,6 +43,7 @@ mod test_util;
 mod value;
 
 use std::path::Path;
+use std::time::Duration;
 
 pub use error::{Error, Result};
 pub use exec::QueryResult;
@@ -50,20 +51,29 @@ pub use value::{DataType, Value};
 
 use catalog::Catalog;
 use changes::Changes;
-use sql::ast::Command;
+use sql::ast::{Command, Statement};
 use storage::disk::{Disk, RealDisk};
 use storage::pager::Pager;
 
-/// An open database file.
+/// How long to wait for other transactions, unless a program changes it.
+const WAIT_LIMIT: Duration = Duration::from_secs(10);
+
+/// A session with an open database file.
 ///
-/// The file is locked until this is dropped, so only one `Database` at a time
-/// can have it open.
+/// Any number of these can have the same file open, in one program or in
+/// several. To use a database from several threads, open it in each of them.
+///
+/// Transactions see the database as it was at their `BEGIN`, plus their own
+/// changes. They only get in each other's way if they change the same row, or
+/// create tables with the same name. Then the second waits until the first has
+/// ended, and if that was committed, fails with [`Error::Conflict`].
 pub struct Database {
     pager: Pager,
     catalog: Catalog,
     /// What the current transaction has changed.
     changes: Changes,
     transaction: Transaction,
+    wait_limit: Option<Duration>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,7 +102,15 @@ impl Database {
             catalog,
             changes: Changes::default(),
             transaction: Transaction::None,
+            wait_limit: Some(WAIT_LIMIT),
         })
+    }
+
+    /// Sets how long a statement may wait for other transactions that have
+    /// changed the same rows, before it fails with [`Error::Timeout`]. `None`
+    /// is for as long as it takes. It is 10 seconds unless this is called.
+    pub fn set_wait_limit(&mut self, limit: Option<Duration>) {
+        self.wait_limit = limit;
     }
 
     /// Runs one SQL statement, which may end with a semicolon.
@@ -108,6 +126,9 @@ impl Database {
     /// Any error during a transaction aborts it, which also undoes them. From
     /// then on every statement but `ROLLBACK` fails with [`Error::Aborted`].
     /// A transaction's changes are held in memory until it ends.
+    ///
+    /// A transaction that fails with [`Error::Conflict`] has to be run again.
+    /// This does that by itself for a statement outside a transaction.
     pub fn execute(&mut self, sql: &str) -> Result<QueryResult> {
         self.pager.check_usable()?;
         if self.transaction == Transaction::Aborted {
@@ -138,6 +159,7 @@ impl Database {
     fn run(&mut self, sql: &str) -> Result<QueryResult> {
         let open = self.transaction == Transaction::Open;
         let command = sql::parse(sql)?;
+        self.pager.set_wait(self.wait_limit);
         match command {
             Command::Begin if open => Err(Error::Semantic("a transaction is already open".into())),
             Command::Begin => {
@@ -159,23 +181,55 @@ impl Database {
                 self.transaction = Transaction::None;
                 Ok(QueryResult::RolledBack)
             }
-            Command::Statement(statement) => {
-                if !open {
-                    self.begin()?;
+            Command::Statement(statement) if open => self.run_statement(statement),
+            Command::Statement(statement) => self.run_alone(statement),
+        }
+    }
+
+    fn run_statement(&mut self, statement: Statement) -> Result<QueryResult> {
+        exec::execute(
+            &mut self.pager,
+            &mut self.catalog,
+            &mut self.changes,
+            statement,
+        )
+    }
+
+    /// Runs a statement as a transaction of its own. If that conflicts with
+    /// another, runs it again, because nobody has seen anything of it yet.
+    fn run_alone(&mut self, statement: Statement) -> Result<QueryResult> {
+        // Others never conflict, and an `INSERT` can be large.
+        let can_conflict = !matches!(
+            statement,
+            Statement::Insert { .. } | Statement::Select { .. }
+        );
+        let copy = can_conflict.then(|| statement.clone());
+        let mut next = Some(statement);
+        while let Some(statement) = next {
+            self.begin()?;
+            match self.run_statement(statement) {
+                Err(Error::Conflict(_)) => {
+                    // The rows stay claimed. Otherwise a statement that
+                    // changes many could conflict again every time.
+                    self.pager.end_snapshot();
+                    self.catalog.rollback();
+                    self.changes.clear();
                 }
-                let result = exec::execute(
-                    &mut self.pager,
-                    &mut self.catalog,
-                    &mut self.changes,
-                    statement,
-                )?;
-                if !open {
+                result => {
+                    let result = result?;
                     self.commit()?;
                     self.pager.end();
+                    return Ok(result);
                 }
-                Ok(result)
             }
+            // If it has the rows, nobody is left to wait for. Otherwise it gave
+            // them up because of a circle.
+            if !self.pager.has_claims() && self.pager.waited_too_long() {
+                break;
+            }
+            next = copy.clone();
         }
+        Err(Error::Timeout)
     }
 
     /// Takes a snapshot of the database as it is now.

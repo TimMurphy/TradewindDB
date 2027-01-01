@@ -11,6 +11,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use crate::interleave::Task;
 use crate::storage::disk::{Disk, FileId, Lock, LockKind};
@@ -29,6 +30,8 @@ pub enum Fault {
     /// then on fails, and its locks are released. Other programs go on, and
     /// the system still has what it wrote.
     Kill,
+    /// The disk is full: the operation fails, and does nothing at all.
+    Full,
 }
 
 /// Which unsynced changes survive a crash.
@@ -82,11 +85,13 @@ struct State {
     locks: HashMap<String, Vec<Holder>>,
     /// The lock folder that is there now, if any.
     folder: Option<u64>,
-    /// What the state file has in each folder there ever was. A folder that
+    /// What the files have in each folder there ever was. A folder that
     /// has been removed still exists for those who have it open.
-    folders: HashMap<u64, Vec<u8>>,
+    folders: HashMap<u64, HashMap<FileId, Vec<u8>>>,
     /// What to do just before a lock is taken.
     interruption: Option<(Lock, Box<dyn FnOnce() + Send>)>,
+    /// The time, if there is no schedule that has one.
+    clock: Duration,
     /// The last number given to a program or a handle.
     last_id: u64,
 }
@@ -97,7 +102,7 @@ impl State {
             FileId::Main => &mut self.main,
             FileId::Log => &mut self.log,
             FileId::Log2 => &mut self.log2,
-            FileId::State => unreachable!("the state file is in a folder"),
+            FileId::State | FileId::Claims(_) => unreachable!("this file is in a folder"),
         }
     }
 
@@ -127,6 +132,7 @@ impl State {
                 match fault {
                     Fault::Crash => self.crashed = true,
                     Fault::Error => {}
+                    Fault::Full => return Err(io::ErrorKind::StorageFull.into()),
                     Fault::Kill => {
                         self.killed.insert(program);
                         for holders in self.locks.values_mut() {
@@ -293,6 +299,9 @@ impl SimDisk {
 
     pub fn exists(&self, file: FileId) -> bool {
         self.step();
+        if in_folder(file) {
+            return self.state().folders[&self.folder.unwrap()].contains_key(&file);
+        }
         self.state().file(file).exists
     }
 
@@ -309,6 +318,9 @@ impl SimDisk {
 
     /// The name of a lock in the folder that is open.
     fn lock_name(&self, lock: Lock) -> String {
+        if lock == Lock::Main {
+            return "main".into();
+        }
         let folder = self.folder.expect("the lock folder isn't open");
         format!("{folder}: {lock:?}")
     }
@@ -455,7 +467,9 @@ impl SimDisk {
         let folders = folder.map(|id| {
             let mut content = state.folders[&id].clone();
             if !survives() {
-                content.truncate(content.len() / 2);
+                for file in content.values_mut() {
+                    file.truncate(file.len() / 2);
+                }
             }
             (id, content)
         });
@@ -471,6 +485,10 @@ impl SimDisk {
             ..State::default()
         })
     }
+}
+
+fn in_folder(file: FileId) -> bool {
+    matches!(file, FileId::State | FileId::Claims(_))
 }
 
 /// Splits a write where it crosses from one sector to the next.
@@ -499,8 +517,8 @@ impl Disk for SimDisk {
         self.step();
         let mut state = self.state();
         state.check_running(self.program)?;
-        if file == FileId::State {
-            return Ok(state.folders[&self.folder.unwrap()].len() as u64);
+        if in_folder(file) {
+            return Ok(state.folders[&self.folder.unwrap()][&file].len() as u64);
         }
         Ok(state.file(file).content.len() as u64)
     }
@@ -510,7 +528,7 @@ impl Disk for SimDisk {
         let mut state = self.state();
         state.check_running(self.program)?;
         let content = match file {
-            FileId::State => &state.folders[&self.folder.unwrap()],
+            file if in_folder(file) => &state.folders[&self.folder.unwrap()][&file],
             _ => &state.file(file).content,
         };
         let start = offset as usize;
@@ -528,18 +546,20 @@ impl Disk for SimDisk {
             return state.operation(self.program);
         }
         assert!(
-            file == FileId::State || state.file(file).exists,
+            in_folder(file) || state.file(file).exists,
             "write to a missing file"
         );
         let result = state.operation(self.program);
         // A write that fails may still have done part of its work.
-        let done = match result {
+        let done = match &result {
             Ok(()) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::StorageFull => &[],
             Err(_) => &bytes[..bytes.len() / 2],
         };
-        if file == FileId::State {
-            let content = state.folders.get_mut(&self.folder.unwrap());
-            write(content.unwrap(), offset, done);
+        if in_folder(file) {
+            let files = state.folders.get_mut(&self.folder.unwrap());
+            let content = files.unwrap().entry(file).or_default();
+            write(content, offset, done);
         } else {
             let file = state.file(file);
             write(&mut file.content, offset, done);
@@ -555,9 +575,10 @@ impl Disk for SimDisk {
     fn truncate(&mut self, file: FileId, length: u64) -> io::Result<()> {
         self.operation()?;
         let mut state = self.state();
-        if file == FileId::State {
-            let content = state.folders.get_mut(&self.folder.unwrap());
-            content.unwrap().resize(length as usize, 0);
+        if in_folder(file) {
+            let files = state.folders.get_mut(&self.folder.unwrap());
+            let content = files.unwrap().entry(file).or_default();
+            content.resize(length as usize, 0);
             return Ok(());
         }
         let file = state.file(file);
@@ -633,7 +654,7 @@ impl Disk for SimDisk {
             FileId::Main => "simulated",
             FileId::Log => "simulated-log",
             FileId::Log2 => "simulated-log2",
-            FileId::State => "simulated-lock",
+            FileId::State | FileId::Claims(_) => "simulated-lock",
         }
         .into()
     }
@@ -646,7 +667,9 @@ impl Disk for SimDisk {
             None => {
                 let id = state.new_id();
                 state.folder = Some(id);
-                state.folders.insert(id, Vec::new());
+                state
+                    .folders
+                    .insert(id, HashMap::from([(FileId::State, Vec::new())]));
                 id
             }
         };
@@ -686,6 +709,22 @@ impl Disk for SimDisk {
 
     fn try_lock(&mut self, lock: Lock, kind: LockKind) -> io::Result<bool> {
         SimDisk::try_lock(self, &self.lock_name(lock), kind)
+    }
+
+    fn close(&mut self, _file: FileId) {}
+
+    fn now(&mut self) -> Duration {
+        match &self.task {
+            Some(task) => task.now(),
+            None => self.state().clock,
+        }
+    }
+
+    fn sleep(&mut self, time: Duration) {
+        match &self.task {
+            Some(task) => task.sleep(time),
+            None => self.state().clock += time,
+        }
     }
 
     fn unlock(&mut self, lock: Lock) {

@@ -59,6 +59,15 @@ pub fn last_key(pager: &mut Pager, root: PageNo) -> Result<Option<u64>> {
     }
 }
 
+/// The value of an entry, if it is in the tree.
+pub fn get(pager: &mut Pager, root: PageNo, key: u64) -> Result<Option<&[u8]>> {
+    let (leaf, index, found) = find(pager, root, key, &mut Vec::new())?;
+    match found {
+        true => Ok(Some(node::cell(pager.page(leaf)?, index)?.1)),
+        false => Ok(None),
+    }
+}
+
 /// Adds an entry. The key must not be in the tree already.
 pub fn insert(pager: &mut Pager, root: PageNo, key: u64, value: &[u8]) -> Result<()> {
     check_size(value)?;

@@ -23,14 +23,7 @@ use super::pager::Header;
 const FIELDS: usize = 24;
 const SLOT: usize = FIELDS * 8 + 4;
 
-const MAGIC: &[u8; 8] = b"TRADEWST";
-
-/// Whether a file that starts with these bytes can be a state file, perhaps
-/// one that was never finished. `start` is the first 8 bytes, if there are
-/// that many.
-pub fn is_state_file(start: &[u8]) -> bool {
-    MAGIC.starts_with(start) || start.iter().all(|&byte| byte == 0)
-}
+pub const MAGIC: &[u8; 8] = b"TRADEWST";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LogStatus {

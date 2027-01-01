@@ -136,8 +136,15 @@ impl Catalog {
             .ok_or_else(|| Error::Semantic(format!("there is no table '{name}'")))
     }
 
-    /// Adds a table. It is written to the file by [`Catalog::apply`].
-    pub fn create_table(&mut self, name: String, columns: Vec<Column>) -> Result<()> {
+    /// Adds a table. It is written to the file by [`Catalog::apply`]. Waits if
+    /// another transaction has created one with the same name, and fails if it
+    /// was committed since the snapshot.
+    pub fn create_table(
+        &mut self,
+        pager: &mut Pager,
+        name: String,
+        columns: Vec<Column>,
+    ) -> Result<()> {
         if self.tables.contains_key(&name) {
             return Err(Error::Semantic(format!("table '{name}' already exists")));
         }
@@ -155,6 +162,23 @@ impl Catalog {
             btree::check_size(&entry)?;
         }
 
+        // The catalog's rows are never claimed for anything else. Two names
+        // with the same hash only make one transaction wait for no reason.
+        pager.claim(pager.catalog_root(), &[hash(&name)])?;
+        if pager.look_for_changes()? {
+            pager.show_newest();
+            let newest = match self.is_current(pager) {
+                true => Ok(None),
+                false => Catalog::load(pager).map(Some),
+            };
+            pager.show_snapshot();
+            if newest?.is_some_and(|newest| newest.tables.contains_key(&name)) {
+                return Err(Error::Conflict(
+                    "another transaction has created a table with the same name".into(),
+                ));
+            }
+        }
+
         let table = Table {
             name: name.clone(),
             id: TableId::New(self.uncommitted.len()),
@@ -164,6 +188,13 @@ impl Catalog {
         self.tables.insert(name, table);
         Ok(())
     }
+}
+
+/// FNV-1a, which every program has to agree on.
+fn hash(name: &str) -> u64 {
+    name.bytes().fold(0xCBF2_9CE4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01B3)
+    })
 }
 
 /// The rows of the catalog that define a table.

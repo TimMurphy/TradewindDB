@@ -7,6 +7,7 @@
 
 use std::io;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use crate::sim_disk::SimDisk;
 use crate::test_util::Random;
@@ -16,13 +17,20 @@ enum Status {
     Ready,
     /// Waiting for somebody to release a lock.
     Blocked,
+    /// Waiting for this time.
+    Sleeping(Duration),
     /// Was waiting when everybody else was too, or had finished.
     Deadlocked,
     Done,
 }
 
+/// How long a step takes on the simulated clock.
+const STEP: Duration = Duration::from_micros(20);
+
 struct Schedule {
     tasks: Vec<Status>,
+    /// The simulated time. It jumps ahead if everybody is asleep.
+    clock: Duration,
     current: usize,
     random: Random,
     /// How often out of 10 to let the current task go on. Some mistakes need
@@ -39,6 +47,19 @@ struct Schedule {
 impl Schedule {
     /// Picks the task to go on.
     fn pick(&mut self) {
+        self.clock += STEP;
+        if !self.tasks.contains(&Status::Ready) {
+            let times = self.tasks.iter().filter_map(|status| match status {
+                Status::Sleeping(until) => Some(*until),
+                _ => None,
+            });
+            self.clock = self.clock.max(times.min().unwrap_or_default());
+        }
+        for status in &mut self.tasks {
+            if matches!(status, Status::Sleeping(until) if *until <= self.clock) {
+                *status = Status::Ready;
+            }
+        }
         if !self.tasks.contains(&Status::Ready) {
             // Nobody is left to release a lock, so waiting would never end.
             for status in &mut self.tasks {
@@ -107,6 +128,19 @@ impl Task {
         drop(self.wait(schedule));
     }
 
+    pub fn now(&self) -> Duration {
+        self.schedule().clock
+    }
+
+    /// Lets others run until the time has passed.
+    pub fn sleep(&self, time: Duration) {
+        let mut schedule = self.schedule();
+        schedule.tasks[self.index] = Status::Sleeping(schedule.clock + time);
+        schedule.pick();
+        self.shared.changed.notify_all();
+        drop(self.wait(schedule));
+    }
+
     /// Lets others run until one calls [`Task::wake_all`]. Fails if that can't
     /// happen any more.
     pub fn block(&self) -> io::Result<()> {
@@ -167,6 +201,7 @@ pub fn interleave<T: Send>(
     let shared = Arc::new(Shared {
         schedule: Mutex::new(Schedule {
             tasks: vec![Status::Ready; programs],
+            clock: Duration::ZERO,
             current: random.below(programs as u64) as usize,
             stickiness: [0, 5, 9][random.below(3) as usize],
             random,

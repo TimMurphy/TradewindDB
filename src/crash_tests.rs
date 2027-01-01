@@ -431,14 +431,13 @@ fn an_unfinished_commit_does_not_mix_with_the_next() {
                 if killed {
                     drop(db);
                     disk.revive();
-                    // Open the lock folder and take two locks (0 to 2). Sync
-                    // the first log, which is empty (3). Trim the second,
-                    // write it again and sync it (4 to 6). Write the state (7
-                    // and 8). For the checkpoint, take two locks, make commits
-                    // go to the other log, release a lock, and take and
-                    // release the one for snapshots (9 to 14). Then write to
-                    // the main file.
-                    disk.set_fault(15, Fault::Error);
+                    // Open the lock folder and take three locks (0 to 3). Write
+                    // the first log again and sync it (4 and 5). Trim the
+                    // second, write it again and sync it (6 to 8). Write the
+                    // state and release a lock (9 to 11). For the checkpoint,
+                    // take two locks and release one (12 to 14), copy the
+                    // first log to the main file (15 and 16), and sync that.
+                    disk.set_fault(17, Fault::Error);
                     db = open(&disk).unwrap();
                     assert!(disk.content(FileId::Log2).len() > PAGE_SIZE);
                 }

@@ -44,7 +44,7 @@ pub fn execute(
 ) -> Result<QueryResult> {
     match statement {
         Statement::CreateTable { name, columns } => {
-            catalog.create_table(name, columns)?;
+            catalog.create_table(pager, name, columns)?;
             Ok(QueryResult::Created)
         }
         Statement::Insert {
@@ -187,6 +187,8 @@ fn update(
         rows.push((id, new));
         Ok(())
     })?;
+    let ids: Vec<_> = rows.iter().map(|(id, _)| *id).collect();
+    changes::claim(pager, table.id, &ids)?;
     let count = rows.len() as u64;
     for (id, row) in rows {
         changes.replace(table.id, id, row);
@@ -205,6 +207,7 @@ fn delete(
         ids.push(id);
         Ok(())
     })?;
+    changes::claim(pager, table.id, &ids)?;
     for &id in &ids {
         changes.remove(table.id, id);
     }
