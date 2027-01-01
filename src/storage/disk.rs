@@ -45,7 +45,10 @@ pub enum Lock {
     Open,
     /// Held while copying a log to the main file.
     Checkpoint,
-    /// Held while committing, and for anything else that changes the state.
+    /// Held while syncing the commits in a log.
+    Sync,
+    /// Held while writing a commit, and for anything else that changes the
+    /// state.
     Commit,
     /// Shared by the snapshots that were taken while commits went to this log.
     Snapshots(usize),
@@ -56,9 +59,10 @@ pub enum Lock {
 }
 
 /// The locks that always have a file, except for the gate.
-const LOCKS: [Lock; 6] = [
+const LOCKS: [Lock; 7] = [
     Lock::Open,
     Lock::Checkpoint,
+    Lock::Sync,
     Lock::Commit,
     Lock::Claims,
     Lock::Snapshots(0),
@@ -73,6 +77,7 @@ impl Lock {
             Lock::Gate => "gate".into(),
             Lock::Open => "open".into(),
             Lock::Checkpoint => "checkpoint".into(),
+            Lock::Sync => "sync".into(),
             Lock::Commit => "commit".into(),
             Lock::Claims => "claims".into(),
             Lock::Snapshots(log) => format!("snapshots-{}", log + 1),

@@ -83,7 +83,7 @@ Rows can be changed and deleted.
 
 ## Milestone 4
 
-Many readers and writers can use a database at once, from threads of one program and from separate programs. This works. What is left is to make commits share a sync, and to test it more; until then, the sections after this one describe how the files work now.
+Many readers and writers can use a database at once, from threads of one program and from separate programs. This works. What is left is to test it more.
 
 ### Behavior
 
@@ -101,7 +101,7 @@ Many readers and writers can use a database at once, from threads of one program
 - Rows get no versions in the file. The log holds whole versions of pages, so a snapshot is a position in the log.
 - A log is only copied to the main file once every snapshot from before its last commit has ended. A transaction that stays open makes the other log grow, but doesn't hold up others.
 - Programs coordinate through files and the standard library's file locks, not through shared memory, so there is still no `unsafe`. The locks are on separate small files, because a lock covers a whole file, and on Windows also prevents reading and writing it. See "Lock folder".
-- Waiting commits share a sync, so several commits can be unfinished after a crash. What each frame in the log says about the last synced commit still tells damage from an unfinished commit.
+- Commits that wait at the same time share a sync, so several commits can be unfinished after a crash. What each frame in the log says about the last synced commit still tells damage from an unfinished commit.
 
 ### Steps
 
@@ -110,7 +110,7 @@ Many readers and writers can use a database at once, from threads of one program
 3. A simulated disk with several programs, locks, kills and repeatable random interleaving. Done.
 4. The lock folder, and opening, closing and cleaning up after a killed program. Done.
 5. Waiting for rows, detecting circles, and `Conflict`. Done. From here on, a database can be opened more than once.
-6. Commits that share a sync.
+6. Commits that share a sync. Done.
 7. Stress tests with real processes on every platform.
 
 ## Storage format
@@ -135,29 +135,33 @@ Many readers and writers can use a database at once, from threads of one program
 - The log format's version is 2. A log of version 1, left behind by an older program, can still be recovered, but isn't added to.
 - Frames follow, one for each page that a commit writes: the page number, whether it is the commit's last frame, the commit's number, the log's generation, the last commit that was known to be synced, a checksum and the page. Commits are numbered from one log to the next.
 - The file grows ahead of its use, filled with zeros, because syncing is about twice as fast when a file's length hasn't changed.
-- A commit appends its changed pages, then syncs the log once. The first commit after opening also syncs the main file and the directory, in case the last program was killed before it did.
-- If a commit can't be written, because the disk is full for example, the log is cut back to where it was and synced. The commit's changes are undone and the database stays usable. If that fails, or any sync does, the database has to be reopened.
+- A commit appends its changed pages to the log, and is done once the log has been synced. Commits that were written before a sync starts share it. Nobody waits in the hope that more will come. The first commit after opening also syncs the main file and the directory, in case the last program was killed before it did.
+- If a commit can't be written, because the disk is full for example, the log is cut back to where it was and synced. The commit's changes are undone and the database stays usable. If cutting it back fails, the next commit does it. If a sync fails, the database has to be reopened.
 - When a log passes 4 MiB, commits go to the other one. A checkpoint then copies the newest version of each page in the first to the main file, syncs it, and empties that log. This also happens to both logs when a database is opened, and when it is closed, which also removes them. If a checkpoint fails, the log is kept and the next commit tries again.
 
 ## Lock folder
 
-- While a database is open, there is a folder named after the database file with `-lock` added, such as `ports.tradewind-lock`. It has the files that sessions lock, and one in which they tell each other the state of the database: how far each log goes, which log commits go to, and the newest header. The last session to close the database removes it. Nothing in it has to survive, and what a killed program leaves is replaced.
+- While a database is open, there is a folder named after the database file with `-lock` added, such as `ports.tradewind-lock`. It has the files that sessions lock, and one in which they tell each other the state of the database: how far each log goes, which log commits go to, how much of it has been synced, and the newest header. The last session to close the database removes it. Nothing in it has to survive, and what a killed program leaves is replaced.
 - Something else with the name of the folder, or a file in it that isn't the engine's, is refused and left alone. So are symbolic links.
 - The directory of the database has to be writable, even for reading, and the disk needs a little free space. On Unix, the folder is as accessible as the database.
 - Opening and closing take turns. The first session to open a database recovers it, and the last to close it does the final checkpoint.
-- Commits take turns too. A session marks the log as busy before it writes to it, and tells the others about the commit once it is synced. If the next session to commit finds the log busy, the one before was killed, and its unfinished commit is removed.
+- Writing commits takes turns too. A session marks the log as busy before it writes to it, and tells the others about the commit once it is written. If the next session to commit finds the log busy, the one before was killed, and its unfinished commit is removed.
+- After writing its commit, a session takes a separate lock for syncing. Whoever gets it syncs all that has been written by then, while others write more. Most of those who wait for the lock then find that their commits have been synced.
+- Snapshots only have commits that have been synced, so nobody sees what a power failure could still undo. Commits build on all that has been written.
+- A sync is announced before it starts. If the next session to sync finds one that never ended, the session that did it was killed or had an error that it couldn't report. The commits that may be missing are then written again first, because the system may take them for written after a failed sync. If it has dropped them instead, all sessions have to close the database.
+- All commits in a log are synced before commits go to the other one.
 - A snapshot holds a shared lock that belongs to the log that commits go to at the time. A log can be copied to the main file once nobody holds its lock. Commits go on during that.
 - A log that has been copied is emptied before commits go to it again, and before the other log can be copied.
 - A session that changes rows gets a number, and two files: one that it keeps locked, and one with its transaction's claims, which are the rows that it has changed. Rows are claimed before they are changed, and stay claimed until the transaction has ended and others can see what it committed. If the lock is free, the session was closed or killed, and its claims don't count.
 - A statement that changes several rows claims those that are free at once, and waits for the rest. If it is run again because of a conflict, it keeps its claims, so that small changes can't hold up a large one for ever.
 - A transaction that has to wait says for which others. Each time that it looks, it follows these entries, and gives up if they lead back to itself. The session then claims nothing for a tenth of a second, so that the others can go on. It looks again whether the rows are free after 1 millisecond, and then at growing intervals of up to 50.
-- Once a transaction has claimed a row, it compares it with the newest version, and fails if that is different from what its snapshot has. A new table claims its name in the same way.
+- Once a transaction has claimed a row, it compares it with the newest version, and fails if that is different from what its snapshot has. A new table claims its name in the same way. The newest version includes commits that haven't been synced, because a session may have been killed before it did that. They are synced before the transaction fails, so that it can be run again.
 - If a sync fails, all sessions have to close the database before it can be used again.
 
 ## Recovery
 
-- Opening a database applies every complete commit in its logs, in order. An unfinished one is dropped. Both logs are checked before any file is changed.
-- Each commit is synced before the next starts, so only the last can be unfinished. If a commit is missing that a later frame says was synced, or that came before the start of the other log, the log is damaged, and opening the database fails rather than losing commits silently. Damage to the last commit can't be told from an unfinished one.
+- Opening a database applies every complete commit in its logs, in order. Unfinished ones are dropped. Both logs are checked before any file is changed.
+- Several commits at the end of the log can be unfinished, because they may have been waiting for the same sync. The first that isn't complete is dropped, and so are all after it, which nobody was told had been saved. If a commit is missing that a later frame says was synced, or that came before the start of the other log, the log is damaged, and opening the database fails rather than losing commits silently. Damage to the last commits, after which no frame says that they were synced, can't be told from unfinished ones.
 - A log without a valid header has to be blank. Anything else is damaged, or another program's file, and is refused and left alone.
 - What the log holds is written again and synced before it is copied to the main file, because the last program may have been killed before its sync, or the sync may have failed.
 - A log with commits that build on anything but this version of the main file is refused. It may be from another database, or from after a backup that has been restored. So is one beside a new, empty database, which would have been left behind by a deleted one.
@@ -196,3 +200,4 @@ Many readers and writers can use a database at once, from threads of one program
 | 2027-01-01 | Added the lock folder, through which sessions coordinate. Opening a database now needs a writable directory. |
 | 2027-01-01 | Something else in place of the lock folder or its files is refused and left alone. Opening a database needs a little free disk space. |
 | 2027-01-01 | A database can be opened more than once. Transactions claim the rows that they change in files in the lock folder, wait for each other, and fail with `Conflict` or `Timeout`. |
+| 2027-01-01 | Commits from several sessions share a sync. Snapshots only have commits that have been synced. |

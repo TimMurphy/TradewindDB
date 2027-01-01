@@ -78,6 +78,8 @@ struct State {
     log2: SimFile,
     /// How many operations that change something there have been.
     operations: u64,
+    /// How many syncs of a log have been tried.
+    log_syncs: u64,
     faults: Vec<(u64, Fault)>,
     crashed: bool,
     killed: HashSet<u64>,
@@ -371,6 +373,10 @@ impl SimDisk {
         self.state().operations
     }
 
+    pub fn log_syncs(&self) -> u64 {
+        self.state().log_syncs
+    }
+
     pub fn crashed(&self) -> bool {
         self.state().crashed
     }
@@ -590,6 +596,7 @@ impl Disk for SimDisk {
     fn sync(&mut self, file: FileId) -> io::Result<()> {
         let result = self.operation();
         let mut state = self.state();
+        state.log_syncs += u64::from(file != FileId::Main);
         let running = state.check_running(self.program).is_ok();
         let file = state.file(file);
         if result.is_err() {

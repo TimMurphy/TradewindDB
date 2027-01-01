@@ -166,13 +166,14 @@ impl Catalog {
         // with the same hash only make one transaction wait for no reason.
         pager.claim(pager.catalog_root(), &[hash(&name)])?;
         if pager.look_for_changes()? {
-            pager.show_newest();
+            pager.show_written();
             let newest = match self.is_current(pager) {
                 true => Ok(None),
                 false => Catalog::load(pager).map(Some),
             };
             pager.show_snapshot();
             if newest?.is_some_and(|newest| newest.tables.contains_key(&name)) {
+                pager.settle()?;
                 return Err(Error::Conflict(
                     "another transaction has created a table with the same name".into(),
                 ));

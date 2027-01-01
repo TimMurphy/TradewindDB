@@ -79,7 +79,7 @@ To back up a database, copy it while no program has it open and there are no log
 - A row can take up at most 1,000 bytes.
 - The changes of a transaction are held in memory until it ends.
 - A database file never gets smaller. The space of deleted rows is used again once a whole page is empty, or for changes to rows on the same page.
-- Commits are made one at a time, and each waits for the disk.
+- Each commit waits for the disk. Sessions that commit at the same time share that wait, but a single one doesn't get faster.
 - The file format can still change. Databases made by the first version have to be recreated. Later ones are upgraded when they are opened, and older versions can't open them after that.
 
 ## Source code

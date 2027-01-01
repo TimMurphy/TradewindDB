@@ -122,6 +122,9 @@ pub fn claim(pager: &mut Pager, table: TableId, ids: &[RowId]) -> Result<()> {
     // From now on nobody else can change them, so one look is enough.
     let result = check_unchanged(pager, root, &new);
     pager.show_snapshot();
+    if let Err(Error::Conflict(_)) = result {
+        pager.settle()?;
+    }
     result
 }
 
@@ -129,7 +132,7 @@ fn check_unchanged(pager: &mut Pager, root: PageNo, keys: &[u64]) -> Result<()> 
     for &key in keys {
         pager.show_snapshot();
         let before = btree::get(pager, root, key)?.map(<[u8]>::to_vec);
-        pager.show_newest();
+        pager.show_written();
         if btree::get(pager, root, key)? != before.as_deref() {
             return Err(Error::Conflict(
                 "another transaction has changed the same row".into(),

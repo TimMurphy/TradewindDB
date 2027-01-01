@@ -1,7 +1,7 @@
 //! Reads and writes the pages of a database.
 //!
 //! Changed pages stay in memory until [`Pager::commit`] writes them to the
-//! log, so [`Pager::rollback`] can undo everything since the last commit. A
+//! log and has that synced, so [`Pager::rollback`] can undo everything since the last commit. A
 //! checkpoint later copies them from the log to the main file. A page is
 //! therefore looked for in memory, then in the log, then in the main file.
 //!
@@ -162,7 +162,7 @@ fn offset(page: PageNo) -> u64 {
 ///
 /// Sessions coordinate through the locks and the state in the lock folder.
 /// They take locks in this order: [`Lock::Gate`], [`Lock::Checkpoint`],
-/// [`Lock::Commit`], [`Lock::Claims`]. Nobody waits for any other lock while
+/// [`Lock::Sync`], [`Lock::Commit`], [`Lock::Claims`]. Nobody waits for any other lock while
 /// holding these, so they can't wait for each other. Waiting for a row isn't
 /// waiting for a lock, and is done without any of them.
 pub struct Pager {
@@ -184,6 +184,8 @@ pub struct Pager {
     failed: bool,
     /// Whether this holds [`Lock::Gate`].
     gate: bool,
+    /// Whether this holds [`Lock::Sync`].
+    syncing: bool,
     /// Whether this holds [`Lock::Commit`].
     writing: bool,
     snapshot: Option<Snapshot>,
@@ -227,6 +229,7 @@ impl Pager {
             new: false,
             failed: false,
             gate: true,
+            syncing: false,
             writing: false,
             snapshot: None,
             claims: Claims::default(),
@@ -348,7 +351,7 @@ impl Pager {
                 .and_then(|state| Ok(state.current == current && self.refresh(state)?));
             match result {
                 Ok(true) => {
-                    self.show_newest();
+                    self.show_synced();
                     self.snapshot = Some(Snapshot {
                         log: current,
                         commit: self.view,
@@ -405,8 +408,11 @@ impl Pager {
     }
 
     /// Finds out whether anything was committed since the snapshot. If so,
-    /// [`Pager::show_newest`] and [`Pager::show_snapshot`] then choose which
+    /// [`Pager::show_written`] and [`Pager::show_snapshot`] then choose which
     /// of the two to read.
+    ///
+    /// This includes commits that haven't been synced. A session that waits
+    /// for that still has its claims, but not if it was killed.
     pub fn look_for_changes(&mut self) -> Result<bool> {
         let Some(commit) = self.snapshot.as_ref().map(|snapshot| snapshot.commit) else {
             return Ok(false);
@@ -421,11 +427,22 @@ impl Pager {
         }
     }
 
-    pub fn show_newest(&mut self) {
+    /// Reads what the last commit left, even if that hasn't been synced. To
+    /// change it, or to find out whether a row has been changed.
+    pub fn show_written(&mut self) {
         let state = self.wal.state();
         self.view = state.last_commit;
         if self.dirty.is_empty() {
             self.header = state.header;
+        }
+    }
+
+    /// Reads the newest version that can't be lost any more.
+    fn show_synced(&mut self) {
+        let state = self.wal.state();
+        self.view = state.synced;
+        if self.dirty.is_empty() {
+            self.header = state.synced_header;
         }
     }
 
@@ -499,10 +516,19 @@ impl Pager {
         if self.writing || self.new {
             return Ok(());
         }
+        if !self.try_start_writing()? {
+            // Another session was killed. Cleaning up needs the other lock too.
+            self.with_sync_lock(|pager| pager.try_start_writing().map(|_| ()))?;
+        }
+        Ok(())
+    }
+
+    /// Returns whether it could be done without [`Lock::Sync`].
+    fn try_start_writing(&mut self) -> Result<bool> {
         self.disk.lock(Lock::Commit, LockKind::Exclusive)?;
         self.writing = true;
         let result = self.catch_up();
-        if result.is_err() {
+        if !matches!(result, Ok(true)) {
             self.stop_writing();
         }
         result
@@ -514,22 +540,120 @@ impl Pager {
         }
     }
 
+    /// Does something while nobody else syncs commits.
+    fn with_sync_lock<T>(&mut self, action: impl FnOnce(&mut Pager) -> Result<T>) -> Result<T> {
+        debug_assert!(!self.syncing && !self.writing);
+        self.disk.lock(Lock::Sync, LockKind::Exclusive)?;
+        self.syncing = true;
+        let result = action(self);
+        self.syncing = false;
+        self.disk.unlock(Lock::Sync);
+        result
+    }
+
     /// Moves on to the newest version of the database, and cleans up after a
-    /// session that was killed while it held the lock for commits.
-    fn catch_up(&mut self) -> Result<()> {
+    /// session that failed or was killed while it held the lock for commits.
+    /// Returns `false` if that is necessary, but needs [`Lock::Sync`].
+    fn catch_up(&mut self) -> Result<bool> {
         let state = State::read(self.disk.as_mut())?.ok_or_else(|| self.state_missing())?;
         if state.failed {
             self.failed = true;
-            return self.check_usable();
+            self.check_usable()?;
         }
         if !self.refresh(state)? {
             return Err(Error::corrupt("a log is damaged"));
         }
         if state.busy {
+            if !self.syncing {
+                return Ok(false);
+            }
             let result = self.wal.clean_up(self.disk.as_mut());
             result.map_err(|e| self.append_failed(e))?;
         }
-        self.show_newest();
+        self.show_written();
+        Ok(true)
+    }
+
+    /// Waits until everything up to this commit is on the disk. Whoever gets
+    /// the lock first syncs all that has been written by then, so most of those
+    /// who wait for it have nothing left to do.
+    fn sync_up_to(&mut self, commit: u64) -> Result<()> {
+        self.with_sync_lock(|pager| {
+            let mut state = pager.read_state()?;
+            if state.synced < commit {
+                return pager.sync_log(commit);
+            }
+            // The commit is safe, even if this finds that something is wrong.
+            // Whatever that is, it also gets in the way of the next snapshot.
+            while let Ok(false) = pager.refresh(state) {
+                state = pager.read_state()?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Syncs the current log. Others can commit during that. Needs
+    /// [`Lock::Sync`].
+    fn sync_log(&mut self, commit: u64) -> Result<()> {
+        self.start_writing()?;
+        if self.wal.state().synced >= commit {
+            // Cleaning up has done it.
+            self.stop_writing();
+            return Ok(());
+        }
+        let started = self.wal.start_sync(self.disk.as_mut());
+        let started = started.map_err(|e| self.append_failed(e));
+        let target = *self.wal.state();
+        self.stop_writing();
+        started?;
+
+        let synced = self.disk.sync(LOGS[target.current]);
+        self.disk.lock(Lock::Commit, LockKind::Exclusive)?;
+        self.writing = true;
+        let result = self.finish_sync(target, synced);
+        self.stop_writing();
+        result
+    }
+
+    /// Tells every session how the sync of what was there at `target` went.
+    /// Nobody else can have switched logs since.
+    fn finish_sync(&mut self, target: State, synced: std::io::Result<()>) -> Result<()> {
+        // Others have committed since. This session then learns of that and of
+        // the sync like any other.
+        let state = State::read(self.disk.as_mut())?;
+        let mut state = state.ok_or_else(|| self.state_missing())?;
+        state.sequence += 1;
+        if synced.is_ok() {
+            state.syncing = false;
+            state.synced = target.last_commit;
+            state.synced_header = Header {
+                id: state.header.id,
+                ..target.header
+            };
+            state.synced_length = target.logs[target.current].length;
+        } else {
+            self.failed = true;
+            state.failed = true;
+        }
+        // If this fails, the next to sync finds that this one didn't finish.
+        let written = state.write(self.disk.as_mut());
+        synced?;
+        written?;
+        let _ = self.refresh(state);
+        Ok(())
+    }
+
+    /// Waits until what [`Pager::look_for_changes`] found is on the disk, so
+    /// that the next snapshot has it. It may be from a session that was killed
+    /// before it could do that.
+    pub fn settle(&mut self) -> Result<()> {
+        let state = self.wal.state();
+        let (written, synced) = (state.last_commit, state.synced);
+        if synced < written {
+            let result = self.sync_up_to(written);
+            self.show_snapshot();
+            result?;
+        }
         Ok(())
     }
 
@@ -671,14 +795,33 @@ impl Pager {
         };
         if let Err(e) = result {
             self.rollback();
+            if !self.new && !self.failed && self.wal.state().busy {
+                // Removes what was written of the commit. If this doesn't
+                // work, the next commit does it.
+                let _ = self.start_writing();
+                self.stop_writing();
+                self.show_synced();
+            }
             return Err(e);
         }
         let last = self.wal.last_commit();
         for (no, page) in std::mem::take(&mut self.dirty) {
             self.cache((no, self.wal.version(no, last)), page);
         }
-        self.show_newest();
         self.stop_writing();
+        // The rows stay claimed until others can see the commit.
+        self.end_snapshot();
+        if self.wal.state().synced < last
+            && let Err(e) = self.sync_up_to(last)
+        {
+            self.failed = true;
+            self.rollback();
+            return Err(Error::Uncertain(match e {
+                Error::Io(e) | Error::Uncertain(e) => e,
+                e => std::io::Error::other(e),
+            }));
+        }
+        self.show_synced();
         self.end();
         // The commit is safe in the log whether or not this works. If it
         // doesn't, the next commit tries again.
@@ -690,7 +833,7 @@ impl Pager {
     pub fn rollback(&mut self) {
         self.dirty.clear();
         if !self.new {
-            self.show_newest();
+            self.show_synced();
         }
         self.stop_writing();
         self.end();
@@ -776,9 +919,10 @@ impl Pager {
         self.new = false;
         self.disk.unlock(Lock::Main);
         let header = self.header;
-        let published = self
-            .wal
-            .publish(self.disk.as_mut(), |state| state.header = header);
+        let published = self.wal.publish(self.disk.as_mut(), |state| {
+            state.header = header;
+            state.all_synced();
+        });
         if published.is_err() {
             // The database is there, but others would take it for a new one.
             self.failed = true;
@@ -816,12 +960,14 @@ impl Pager {
         if !self.refresh(state)? {
             return Ok(false);
         }
-        self.show_newest();
+        self.show_synced();
         if self.wal.older().is_none() {
-            self.start_writing()?;
-            let switched = self.switch_logs(limit);
-            self.stop_writing();
-            switched?;
+            self.with_sync_lock(|pager| {
+                pager.start_writing()?;
+                let switched = pager.switch_logs(limit);
+                pager.stop_writing();
+                switched
+            })?;
         }
         let Some(older) = self.wal.older() else {
             return Ok(true);
@@ -840,10 +986,12 @@ impl Pager {
         state.sequence += 1;
         state.logs[older].status = LogStatus::Retired;
         state.header.id = id;
+        state.synced_header.id = id;
         state.main_synced = true;
         // This session then learns of it like any other.
         let result = state.write(self.disk.as_mut()).map_err(Error::from);
         let result = result.and_then(|()| self.catch_up());
+        debug_assert!(!self.wal.state().busy);
         self.stop_writing();
         result?;
         Ok(true)
@@ -1109,7 +1257,7 @@ mod tests {
                     } else {
                         pager.clean.clear();
                         pager.begin().unwrap();
-                        let commit = pager.wal.last_commit();
+                        let commit = pager.view;
                         let expected = history.lock().unwrap()[&commit];
                         for no in 1..=PAGES {
                             let found = pager.page(no).unwrap()[7];
@@ -1277,10 +1425,12 @@ mod tests {
 
     #[test]
     fn a_failed_append_is_harmless_but_a_failed_sync_is_not() {
-        // The operations are: take the lock, set the log to busy, create it,
-        // sync the main file, sync the directory, make the log longer (which
-        // may fail), write its header, sync it, write a frame, sync it, tell
-        // other sessions.
+        // The operations are: take the lock for commits, set the log to busy,
+        // create it, sync the main file, sync the directory, make the log
+        // longer (which may fail), write its header, sync it, write a frame,
+        // tell other sessions, and release the lock. Then: take the lock for
+        // syncing and the one for commits, announce the sync, release the
+        // second lock, sync the log, take the lock again, and tell others.
         for (operation, usable, uncertain) in [
             (0, true, false),
             (1, true, false),
@@ -1291,7 +1441,12 @@ mod tests {
             (7, false, false),
             (8, true, false),
             (9, false, true),
-            (10, false, true),
+            (11, false, true),
+            (12, false, true),
+            (13, false, true),
+            (15, false, true),
+            (16, false, true),
+            (17, false, true),
         ] {
             let disk = SimDisk::new();
             let mut pager = open(&disk);
