@@ -161,6 +161,8 @@ fn compare(args: &Args) -> Result<()> {
     };
 
     let mut kinds = vec![Kind::Tradewind, Kind::Sqlite];
+    // Whether commits wait until the disk has them. All three do the same.
+    let mut waits = true;
     println!("TradewindDB {}", tradewind_version());
     println!("SQLite {}", rusqlite::version());
     if let Some(config) = &config {
@@ -169,7 +171,14 @@ fn compare(args: &Args) -> Result<()> {
         }
         let about =
             about_postgres(config).map_err(|error| format!("PostgreSQL: {}", explain(&*error)))?;
-        println!("PostgreSQL {about}");
+        println!("PostgreSQL {}", about.0);
+        waits = about.1;
+        if !waits {
+            println!(
+                "This PostgreSQL server doesn't wait for the disk when it commits, so the others \
+                 don't either."
+            );
+        }
         kinds.push(Kind::Postgres);
     }
     println!(
@@ -187,8 +196,8 @@ fn compare(args: &Args) -> Result<()> {
             eprintln!("Round {} of {}: {}", round + 1, args.rounds, kind.name());
             let files = Scratch::new(scratch.0.join("files"))?;
             let engine: Box<dyn Engine> = match (kind, &config) {
-                (Kind::Tradewind, _) => Box::new(engines::Tradewind::new(&files.0)),
-                (Kind::Sqlite, _) => Box::new(engines::Sqlite::new(&files.0)),
+                (Kind::Tradewind, _) => Box::new(engines::Tradewind::new(&files.0, waits)),
+                (Kind::Sqlite, _) => Box::new(engines::Sqlite::new(&files.0, waits)),
                 (Kind::Postgres, Some(config)) => Box::new(engines::Postgres::new(config)?),
                 (Kind::Postgres, None) => unreachable!("it is only in the list with a server"),
             };
@@ -258,17 +267,21 @@ fn offer_database(config: &postgres::Config) -> Result<()> {
     Ok(())
 }
 
-fn about_postgres(config: &postgres::Config) -> Result<String> {
+/// Describes the server, and says whether its commits wait until the disk has them.
+fn about_postgres(config: &postgres::Config) -> Result<(String, bool)> {
     let mut client = config.connect(NoTls)?;
     let mut setting = |name: &str| -> Result<String> {
         Ok(client.query_one(&format!("SHOW {name}"), &[])?.try_get(0)?)
     };
     let version = setting("server_version")?;
     let mut settings = Vec::new();
+    let mut waits = true;
     for name in ["shared_buffers", "work_mem", "fsync", "synchronous_commit"] {
-        settings.push(format!("{name} = {}", setting(name)?));
+        let value = setting(name)?;
+        waits &= !(matches!(name, "fsync" | "synchronous_commit") && value == "off");
+        settings.push(format!("{name} = {value}"));
     }
-    Ok(format!("{version} ({})", settings.join(", ")))
+    Ok((format!("{version} ({})", settings.join(", ")), waits))
 }
 
 /// The times only mean something if all engines did the same.

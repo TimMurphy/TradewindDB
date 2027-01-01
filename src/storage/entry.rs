@@ -22,7 +22,7 @@
 //! key. If one of the values is `NULL`, they can, and the id is in the key there
 //! too.
 
-use super::node::{Key, MAX_INDEX_VALUE};
+use super::node::{Key, MAX_INDEX_VALUE, MAX_KEY};
 use crate::error::{Error, Result};
 use crate::value::Value;
 
@@ -41,6 +41,12 @@ const TIMESTAMP: u8 = 9;
 /// the first columns of an index. Keys with these values start with it.
 pub fn encode(values: &[Value]) -> Vec<u8> {
     let mut bytes = Vec::new();
+    encode_into(values, &mut bytes);
+    bytes
+}
+
+/// Adds the part of a key that stands for these values to `bytes`.
+pub fn encode_into<'v>(values: impl IntoIterator<Item = &'v Value>, bytes: &mut Vec<u8>) {
     for value in values {
         match value {
             Value::Null => bytes.push(NULL),
@@ -71,17 +77,16 @@ pub fn encode(values: &[Value]) -> Vec<u8> {
             }
             Value::Text(text) => {
                 bytes.push(TEXT);
-                encode_content(text.as_bytes(), &mut bytes);
+                encode_content(text.as_bytes(), bytes);
             }
             Value::Blob(content) => {
                 bytes.push(BLOB);
-                encode_content(content, &mut bytes);
+                encode_content(content, bytes);
             }
             Value::Boolean(false) => bytes.push(FALSE),
             Value::Boolean(true) => bytes.push(TRUE),
         }
     }
-    bytes
 }
 
 fn encode_content(content: &[u8], bytes: &mut Vec<u8>) {
@@ -106,6 +111,29 @@ pub fn entry(values: &[Value], unique: bool, row: u64) -> Result<(Vec<u8>, Vec<u
     }
     key.check_size(&value)?;
     Ok((key, value))
+}
+
+/// Adds the key of a row's entry in an index to `bytes`, followed by its value, and
+/// returns the length of the key. Fails if they are too large.
+pub fn entry_into<'v>(
+    values: impl Iterator<Item = &'v Value> + Clone,
+    unique: bool,
+    row: u64,
+    bytes: &mut Vec<u8>,
+) -> Result<usize> {
+    let start = bytes.len();
+    let has_null = values.clone().any(|value| *value == Value::Null);
+    encode_into(values, bytes);
+    let mut length = bytes.len() - start;
+    // In a unique index, the id is the value.
+    if !unique || has_null {
+        length += size_of::<u64>();
+    }
+    bytes.extend(row.to_be_bytes());
+    if length > MAX_KEY {
+        bytes[start..start + length].to_vec().check_size(&[])?;
+    }
+    Ok(length)
 }
 
 /// The least key that is greater than all that start with `prefix`, if there is

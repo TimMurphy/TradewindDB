@@ -316,25 +316,72 @@ pub fn decode(mut bytes: &[u8]) -> Result<Vec<Value>> {
     Ok(values)
 }
 
+/// Where to find the values of a row that aren't in it, with their places.
+pub type Moved = Vec<(usize, Reference)>;
+
 /// The values of a row, and where to find those that aren't in it.
-pub type Decoded = (Vec<Value>, Vec<(usize, Reference)>);
+pub type Decoded = (Vec<Value>, Moved);
 
 /// Decodes the values of these columns. The others, and those that aren't in the
 /// row, are `NULL` at first. Returns where to find the latter.
-pub fn decode_some(mut bytes: &[u8], columns: &[bool]) -> Result<Decoded> {
+pub fn decode_some(bytes: &[u8], columns: &[bool]) -> Result<Decoded> {
     let (mut values, mut moved) = (Vec::with_capacity(columns.len()), Vec::new());
-    while !bytes.is_empty() {
-        let field = take_field(&mut bytes)?;
-        let place = values.len();
-        values.push(match columns.get(place) {
-            Some(false) => Value::Null,
-            _ => field.value()?.unwrap_or_else(|reference| {
-                moved.push((place, reference));
-                Value::Null
-            }),
-        });
-    }
+    decode_some_into(bytes, columns, &mut values, &mut moved)?;
     Ok((values, moved))
+}
+
+/// Like [`decode_some`], but puts the values into `values`, in place of what that had, and
+/// adds to `moved`. If `values` had a row of the same table and columns before, as little
+/// of it is written as possible.
+pub fn decode_some_into(
+    mut bytes: &[u8],
+    columns: &[bool],
+    values: &mut Vec<Value>,
+    moved: &mut Moved,
+) -> Result<()> {
+    let mut place = 0;
+    while let [tag, rest @ ..] = bytes {
+        let is_wanted = columns.get(place) != Some(&false);
+        // The most common ones, without the steps between that the others take.
+        let value = match *tag {
+            INTEGER => {
+                let (number, rest) = rest.split_first_chunk().ok_or_else(damaged)?;
+                bytes = rest;
+                match is_wanted {
+                    true => Value::Integer(i64::from_le_bytes(*number)),
+                    false => Value::Null,
+                }
+            }
+            NULL => {
+                bytes = rest;
+                Value::Null
+            }
+            TEXT if !is_wanted => {
+                bytes = rest;
+                take_content(&mut bytes)?;
+                Value::Null
+            }
+            _ => {
+                let field = take_field(&mut bytes)?;
+                match is_wanted {
+                    false => Value::Null,
+                    true => field.value()?.unwrap_or_else(|reference| {
+                        moved.push((place, reference));
+                        Value::Null
+                    }),
+                }
+            }
+        };
+        match values.get_mut(place) {
+            // Most of the time, this is a column that isn't wanted.
+            Some(Value::Null) if matches!(value, Value::Null) => {}
+            Some(old) => *old = value,
+            None => values.push(value),
+        }
+        place += 1;
+    }
+    values.truncate(place);
+    Ok(())
 }
 
 /// The values of a row, each as it is encoded.

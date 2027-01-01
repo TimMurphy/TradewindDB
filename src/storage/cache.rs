@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
+use std::sync::Arc;
 
 use super::pager::{Page, PageNo};
 
@@ -9,7 +10,7 @@ use super::pager::{Page, PageNo};
 /// from the main file.
 pub type PageKey = (PageNo, u64);
 
-type Pages = HashMap<PageKey, Box<Page>, BuildHasherDefault<PageHasher>>;
+type Pages = HashMap<PageKey, Arc<Page>, BuildHasherDefault<PageHasher>>;
 
 /// The pages that have been used recently, up to a certain number.
 ///
@@ -37,25 +38,16 @@ impl Cache {
         self.half = (pages / 2).max(1);
     }
 
-    /// Whether the page is here. If so, this counts as using it, and it is in
-    /// [`Cache::get`] until another one is used.
-    pub fn find(&mut self, key: &PageKey) -> bool {
-        if self.young.contains_key(key) {
-            return true;
+    /// The page, if it is here, which counts as using it.
+    pub fn use_page(&mut self, key: &PageKey) -> Option<&Arc<Page>> {
+        if !self.young.contains_key(key) {
+            let page = self.old.remove(key)?;
+            self.insert(*key, page);
         }
-        let Some(page) = self.old.remove(key) else {
-            return false;
-        };
-        self.insert(*key, page);
-        true
+        self.young.get(key)
     }
 
-    /// A page that was just found or inserted.
-    pub fn get(&self, key: &PageKey) -> &Page {
-        &self.young[key]
-    }
-
-    pub fn insert(&mut self, key: PageKey, page: Box<Page>) {
+    pub fn insert(&mut self, key: PageKey, page: Arc<Page>) {
         if self.young.len() >= self.half {
             self.old = std::mem::take(&mut self.young);
         }
@@ -63,7 +55,7 @@ impl Cache {
         self.young.insert(key, page);
     }
 
-    pub fn remove(&mut self, key: &PageKey) -> Option<Box<Page>> {
+    pub fn remove(&mut self, key: &PageKey) -> Option<Arc<Page>> {
         self.young.remove(key).or_else(|| self.old.remove(key))
     }
 
@@ -111,8 +103,12 @@ mod tests {
     use super::super::pager::PAGE_SIZE;
     use super::*;
 
-    fn page(content: u8) -> Box<Page> {
-        Box::new([content; PAGE_SIZE])
+    fn found(cache: &mut Cache, key: &PageKey) -> bool {
+        cache.use_page(key).is_some()
+    }
+
+    fn page(content: u8) -> Arc<Page> {
+        Arc::new([content; PAGE_SIZE])
     }
 
     #[test]
@@ -121,11 +117,10 @@ mod tests {
         cache.insert((1, 0), page(1));
         for no in 2..100 {
             cache.insert((no, 0), page(no as u8));
-            assert!(cache.find(&(1, 0)));
-            assert_eq!(cache.get(&(1, 0))[0], 1);
+            assert_eq!(cache.use_page(&(1, 0)).unwrap()[0], 1);
             assert!(cache.young.len() + cache.old.len() <= 10);
         }
-        assert!(cache.find(&(99, 0)) && !cache.find(&(50, 0)));
+        assert!(found(&mut cache, &(99, 0)) && !found(&mut cache, &(50, 0)));
     }
 
     #[test]
@@ -140,9 +135,13 @@ mod tests {
         assert!(cache.remove(&(1, 1)).is_none());
         cache.insert((1, 1), page(5));
         cache.forget_main();
-        assert!(!cache.find(&(2, 0)) && !cache.find(&(4, 0)) && cache.find(&(1, 1)));
+        assert!(
+            !found(&mut cache, &(2, 0))
+                && !found(&mut cache, &(4, 0))
+                && found(&mut cache, &(1, 1))
+        );
         cache.clear();
-        assert!(!cache.find(&(1, 1)));
+        assert!(!found(&mut cache, &(1, 1)));
     }
 
     /// The old content mustn't come back after the new one has been forgotten.
@@ -154,6 +153,6 @@ mod tests {
         }
         cache.insert((1, 0), page(1));
         cache.remove(&(1, 0));
-        assert!(!cache.find(&(1, 0)));
+        assert!(!found(&mut cache, &(1, 0)));
     }
 }

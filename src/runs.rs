@@ -211,8 +211,44 @@ impl Sorter {
 
     /// Sorts the rows in memory, and drops those that can't be needed.
     fn sort(&mut self) {
-        self.rows.sort_by(|a, b| compare(&self.order, a, b));
+        if !self.sort_by_whole_numbers() {
+            self.rows.sort_by(|a, b| compare(&self.order, a, b));
+        }
         self.rows.truncate(self.keep);
+    }
+
+    /// Sorts the rows by the numbers of the first column to sort by, if all of its values
+    /// are whole numbers, and says whether it did. The numbers are next to each other in
+    /// memory, and comparing them takes much less time than comparing rows. The other
+    /// columns are only looked at for rows that have the same number.
+    fn sort_by_whole_numbers(&mut self) -> bool {
+        let Some((&(column, descending), rest)) = self.order.split_first() else {
+            return false;
+        };
+        let mut keys = Vec::with_capacity(self.rows.len());
+        for (place, row) in self.rows.iter().enumerate() {
+            match row[column] {
+                Value::Integer(number) => keys.push((number, place)),
+                _ => return false,
+            }
+        }
+        let rows = &self.rows;
+        // The place is the last to decide, which keeps rows that are the same in the
+        // order in which they were added.
+        keys.sort_unstable_by(|a, b| {
+            let ordering = match descending {
+                true => b.0.cmp(&a.0),
+                false => a.0.cmp(&b.0),
+            };
+            ordering
+                .then_with(|| compare(rest, &rows[a.1], &rows[b.1]))
+                .then(a.1.cmp(&b.1))
+        });
+        let sorted = keys
+            .iter()
+            .map(|&(_, place)| std::mem::take(&mut self.rows[place]));
+        self.rows = sorted.collect();
+        true
     }
 
     /// Finds out which rows aren't needed any more once those in memory have
@@ -410,5 +446,55 @@ impl Parts {
             self.level = level;
             run
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::Random;
+    use crate::testing::sim_disk::SimDisk;
+
+    fn sorted(order: &[SortKey], keep: Option<u64>, rows: &[Row]) -> Vec<Row> {
+        let mut pager = Pager::open(Box::new(SimDisk::new())).unwrap();
+        let mut sorter = Sorter::new(order.to_vec(), keep);
+        for row in rows {
+            sorter.push(&mut pager, row.clone()).unwrap();
+        }
+        let mut rows = sorter.finish(&mut pager).unwrap();
+        std::iter::from_fn(|| rows.next(&mut pager).unwrap()).collect()
+    }
+
+    /// Whole numbers in the first column are sorted in another way than the rest, with the
+    /// same result: rows that are the same in the order stay as they were added.
+    #[test]
+    fn whole_numbers_are_sorted_like_anything_else() {
+        let mut random = Random::new(1);
+        for round in 0..40 {
+            let count = random.below(3000) as i64;
+            let mut rows: Vec<Row> = Vec::new();
+            for place in 0..count {
+                let first = Value::Integer(random.below(50) as i64 - 25);
+                let second = match random.below(4) {
+                    0 => Value::Null,
+                    _ => Value::Integer(random.below(5) as i64),
+                };
+                rows.push(vec![first, second, Value::Integer(place)]);
+            }
+            let order = [(0, round % 2 == 1), (1, round % 4 > 1)];
+            let keep = (round % 5 == 0).then_some(random.below(100));
+            let found = sorted(&order, keep, &rows);
+            // One that isn't a whole number makes it sort in the usual way.
+            let mut others = rows.clone();
+            others.push(vec![Value::Null, Value::Null, Value::Integer(count)]);
+            let mut expected = sorted(&order, None, &others);
+            expected.retain(|row| row[0] != Value::Null);
+            expected.truncate(keep.map_or(usize::MAX, |keep| keep as usize));
+            assert!(found == expected, "round {round}");
+            let mut by_hand = rows;
+            by_hand.sort_by(|a, b| compare(&order, a, b));
+            by_hand.truncate(expected.len());
+            assert!(found == by_hand, "round {round}");
+        }
     }
 }

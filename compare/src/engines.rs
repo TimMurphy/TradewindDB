@@ -69,12 +69,15 @@ fn unexpected(what: impl std::fmt::Debug) -> crate::Error {
 
 pub struct Tradewind {
     path: PathBuf,
+    /// Whether a commit waits until the disk has it.
+    waits: bool,
 }
 
 impl Tradewind {
-    pub fn new(directory: &Path) -> Tradewind {
+    pub fn new(directory: &Path, waits: bool) -> Tradewind {
         Tradewind {
             path: directory.join("speed.tradewind"),
+            waits,
         }
     }
 }
@@ -83,7 +86,8 @@ impl Engine for Tradewind {
     fn connect(&self) -> Result<Box<dyn Session>> {
         let options = Options::new()
             .cache_size(CACHE_MIB << 20)
-            .statement_memory(STATEMENT_MIB << 20);
+            .statement_memory(STATEMENT_MIB << 20)
+            .wait_for_disk(self.waits);
         Ok(Box::new(options.open(&self.path)?))
     }
 }
@@ -121,12 +125,15 @@ impl Session for tradewinddb::Database {
 
 pub struct Sqlite {
     path: PathBuf,
+    /// Whether a commit waits until the disk has it.
+    waits: bool,
 }
 
 impl Sqlite {
-    pub fn new(directory: &Path) -> Sqlite {
+    pub fn new(directory: &Path, waits: bool) -> Sqlite {
         Sqlite {
             path: directory.join("speed.sqlite"),
+            waits,
         }
     }
 }
@@ -137,10 +144,14 @@ impl Engine for Sqlite {
         connection.busy_timeout(Duration::from_secs(60))?;
         // With a log, and a sync for each commit, as in the other two. Without
         // `fullfsync`, a commit on macOS doesn't wait until the disk has it.
+        let syncs = match self.waits {
+            true => {
+                "PRAGMA synchronous = FULL; PRAGMA fullfsync = ON; PRAGMA checkpoint_fullfsync = ON;"
+            }
+            false => "PRAGMA synchronous = OFF;",
+        };
         connection.execute_batch(&format!(
-            "PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;
-             PRAGMA fullfsync = ON; PRAGMA checkpoint_fullfsync = ON;
-             PRAGMA cache_size = -{};",
+            "PRAGMA journal_mode = WAL; {syncs} PRAGMA cache_size = -{};",
             CACHE_MIB << 10
         ))?;
         Ok(Box::new(connection))
