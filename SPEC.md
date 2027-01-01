@@ -22,9 +22,13 @@ TradewindDB is a database engine that supports SQL. It is written from scratch i
 
 "From scratch" means no third-party crates at all, including for tests and the shell. Only the Rust standard library is used. The code contains no `unsafe`.
 
+SQLite is only used to check results, and never by the engine, its Rust tests or the shell. The comparison is a Python script, `tests/compare_with_sqlite.py`, that runs the shell. It uses the SQLite that comes with Python, so there is still no crate.
+
 ## Platforms
 
 TradewindDB runs on Linux, macOS and Windows. Every pull request, and every push to `main`, is tested on all three with the current stable Rust, and has to pass `cargo fmt --check` and `cargo clippy` without warnings. The stress tests, in which real programs share databases and some are killed, also run there for a minute. The tests are split into four parts that run at the same time.
+
+On Linux, 150,000 random queries are also compared with SQLite, with new ones in every run. They cover joins, subqueries, grouping, sorting and combined queries on small tables with and without indexes, and some large texts. SQL that SQLite understands differently, such as division by zero and `BOOLEAN`, is left out. A difference fails the run.
 
 ## Components
 
@@ -620,6 +624,7 @@ None at the moment.
 | 2027-01-01 | Plain queries in `FROM` become a part of the query around them. Milestone 8 is done. |
 | 2027-01-01 | Format version 6. Texts can have up to 1 GB, rows 8,160 bytes without their large values, and tables 1,600 columns. |
 | 2027-01-01 | Large values are compressed. |
+| 2027-01-01 | Random queries are compared with SQLite for every pull request, by a Python script that needs no crate. |
 | 2027-01-01 | Added `REAL` and `CAST`. Numbers of different types can be compared and calculated with. |
 | 2027-01-01 | Added `DECIMAL`, `AVG` and `ROUND`. A number with a point is a `DECIMAL`. |
 | 2027-01-01 | Added `BLOB`, `DATE` and `TIMESTAMP`, with the current time, `EXTRACT` and calculations with days. |

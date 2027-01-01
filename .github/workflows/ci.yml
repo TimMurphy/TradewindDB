@@ -66,12 +66,30 @@ jobs:
         # Stops at the first error on every platform, Windows included.
         shell: bash
 
+  # Random queries, whose results have to be the same in SQLite. Every run has
+  # new ones. Running a job again repeats them, and so does the command that is
+  # printed when something differs. Python brings SQLite along.
+  sqlite:
+    name: Compare with SQLite
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo +stable build --locked --release
+      - run: python3 tests/compare_with_sqlite.py target/release/tradewind --first-seed "$((RUN * 1000))" --seeds 1000
+        env:
+          RUN: ${{ github.run_number }}
+
   # The rules for `main` require checks with these names. Each stands for the
-  # shards of all platforms. Without `always()`, GitHub would skip them if a
-  # shard failed, and count that as a success.
+  # shards of all platforms, and for the comparison with SQLite. Without
+  # `always()`, GitHub would skip them if one of these failed, and count that as
+  # a success.
   test:
     name: Test on ${{ matrix.os }}
-    needs: shard
+    needs: [shard, sqlite]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -79,6 +97,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
-      - run: test "$RESULT" = success
+      - run: test "$SHARDS" = success && test "$SQLITE" = success
         env:
-          RESULT: ${{ needs.shard.result }}
+          SHARDS: ${{ needs.shard.result }}
+          SQLITE: ${{ needs.sqlite.result }}

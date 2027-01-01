@@ -92,6 +92,7 @@ for row in db.query(sql, &[5.into()])? {
 - `src/testing/`: a simulated disk, and tests in which programs crash or run at the same time
 - `benches/`: measurements of typical work, which `cargo bench` runs
 - `tests/`: tests of the public API and of the shell, and stress tests in which several programs use a database and some are killed
+- `tests/compare_with_sqlite.py`: runs random queries in TradewindDB and in SQLite, and compares the results. It needs Python: `python3 tests/compare_with_sqlite.py target/release/tradewind`, after `cargo build --release`
 
 ## License
 
