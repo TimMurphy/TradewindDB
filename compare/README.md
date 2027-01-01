@@ -20,7 +20,7 @@ To use a server that is running, for example on Windows or in a container:
 cargo run --release -- --postgres postgres://user:password@localhost/database
 ```
 
-This makes a schema named `tradewind_compare_` and a number, and drops it at the end. The server keeps its own settings, and has to accept connections without TLS.
+If the database doesn't exist, the program asks whether to create it. Pressing Enter means yes. The database isn't removed afterwards. It only asks in a terminal, and otherwise fails. The program makes a schema named `tradewind_compare_` and a number, and drops it at the end. The server keeps its own settings, and has to accept connections without TLS.
 
 `cargo run --release -- --help` lists the other options, such as the number of rows. With the usual 100,000 rows and three rounds, it takes about half a minute.
 
