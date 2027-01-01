@@ -199,7 +199,7 @@ Queries on one table can calculate, sort, limit and summarize.
 - `ORDER BY` with a small `LIMIT` only keeps the rows that can still be in the result, and doesn't sort all others.
 - With `ORDER BY` and a `LIMIT`, only the first rows are read if an index has the order. Otherwise sorting is faster, because reading rows in another order than the table's is slow. If the condition has terms for which another index fits as well or better, that one is used instead, because it may lead to few rows. Rows are then read in the order of the index until there are enough. This stops if it finds too few rows that meet the condition, before it would take longer than reading the whole table, which is then done instead. Rows that the transaction has changed are sorted along with those that were found.
 - Ids of rows that are found through indexes are sorted, in batches that fit in memory. A condition with long lists uses an index only for as many combinations of values as help, and for 100,000 at most.
-- Sorting, grouping and `DISTINCT` use memory up to a limit, and temporary files for what doesn't fit. The limit is about 16 MiB for each of these steps. Sorted parts are written to files and then merged. Groups, and the rows that `DISTINCT` has seen, are in hash tables. Rows for which there is no space are divided by the hash of their keys into 16 parts, which are then done one after the other, and divided again if necessary. A result can therefore be larger than memory once rows can be read one at a time, in milestone 7.
+- Sorting, grouping and `DISTINCT` use memory up to a limit, and temporary files for what doesn't fit. The limit is about 16 MiB for each of these steps, unless the [settings](#settings) change it. Sorted parts are written to files and then merged. Groups, and the rows that `DISTINCT` has seen, are in hash tables. Rows for which there is no space are divided by the hash of their keys into 16 parts, which are then done one after the other, and divided again if necessary. A result can therefore be larger than memory once rows can be read one at a time, in milestone 7.
 - Each session has at most one temporary file, which is made of blocks that are used again once they have been read. A checksum of each block is kept in memory, so damage is noticed. An error with the file, such as a full disk, only makes the statement fail.
 - Temporary files are in the lock folder, so they are as private as the database, and need space on the same disk. They are removed when the statement ends. What a killed program leaves could fill the disk, so it doesn't stay until the last session closes: whoever opens the database next removes the temporary files of sessions that are gone.
 - `MIN` and `MAX` of the first column of an index only read its ends, if the query has no other aggregates and no groups. The same goes for a later column if the condition gives those before it a certain value. `IN` and `IS NULL` use indexes, and so does `OR` if an index fits each side. If these are different ones, each side has to give certain values, not only a range, because several ranges could lead to most of the table more than once.
@@ -445,12 +445,20 @@ Measured with the same million rows: a backup took 0.2 seconds. After three quar
 
 Measured with 250,000 rows of three columns and two indexes: writing 13 MB of SQL took 0.1 seconds, and running it 4.7 seconds.
 
+### Settings
+
+- `Options` opens a database with other settings than `Database::open`: `Options::new().cache_size(bytes).open(path)`. They are only for that session, and not saved in the file. Any size is accepted, also 0.
+- `cache_size` is how much of the file is kept in memory once it has been read, 4 MiB by default. `log_size` is how large a log gets before it is copied to the file, also 4 MiB. Each session goes by its own after its commits. `statement_memory` is how much a step of a query uses before it needs a temporary file, 16 MiB.
+- `read_only` makes everything that would change the database fail with the error `ReadOnly`, or abort the transaction that it is in. The shell has `--read-only` for it. The database has to exist. The session still takes part in everything that sessions do together: it can recover the database, upgrade an old file, copy a log, and remove the files at the end.
+- If the program can't write to the file or its directory, which also is the case on a read-only file system or a full disk, `read_only` still works, in another way: there is no lock folder, and the session keeps the main file locked as the oldest versions did. Any number of these sessions can have the database open, but whoever wants to write gets the error `Locked` meanwhile. Others who open it with `read_only` then do it in this way too, even if they could write. Nothing is changed, and an old file isn't upgraded. What would be in temporary files is in memory.
+- This needs a database that was closed properly. If there is a log or a lock folder, somebody may be writing, or the logs have to be recovered first, so opening it fails and says why.
+
 ### Steps
 
 1. Checking, and building indexes again. Done.
 2. Backup and compacting. Done.
 3. Dump. Done.
-4. Settings.
+4. Settings. Done.
 5. Speed.
 6. Documentation, and a review of the whole public API.
 7. Release.
@@ -477,21 +485,21 @@ These aren't planned in detail, and may never come: a server, recursive `WITH`, 
 
 ## Write-ahead log
 
-- There are two logs, used in turn, so that commits can go on while one is waiting to be copied to the main file. They are files named after the database file with `-log` and `-log2` added, such as `ports.tradewind-log` and `ports.tradewind-log2`. They are beside the real file when the database is opened through a symbolic link. Each is created by the first commit that needs it, so the directory has to be writable, and on Unix readable, because it has to be synced. On Unix, a log gets the same owner, group and permissions as the database. If it can't get the same group, only its owner can use it.
+- There are two logs, used in turn, so that commits can go on while one is waiting to be copied to the main file. They are files named after the database file with `-log` and `-log2` added, such as `ports.tradewind-log` and `ports.tradewind-log2`. They are beside the real file when the database is opened through a symbolic link. Each is created by the first commit that needs it, so the directory has to be writable, and on Unix readable, because it has to be synced. On Unix, a log gets the same owner, group and permissions as the database. If it can't get the same group, only its owner can use it. Its owner can always read and write it, even if the database has been made read-only since it was opened, because other sessions may have to open the log after that.
 - A log starts with a header: magic bytes, format version, page size, the id of the main file that it builds on, a random generation number, the number of the last commit before it and a checksum. Copying the log makes its generation number the main file's new id. A log that follows one that hasn't been copied yet builds on that one's generation number. The header is synced before any frame is written.
 - The log format's version is 2. A log of version 1, left behind by an older program, can still be recovered, but isn't added to.
 - Frames follow, one for each page that a commit writes: the page number, whether it is the commit's last frame, the commit's number, the log's generation, the last commit that was known to be synced, a checksum and the page. Commits are numbered from one log to the next.
 - The file grows ahead of its use, filled with zeros, because syncing is about twice as fast when a file's length hasn't changed.
 - A commit appends its changed pages to the log, and is done once the log has been synced. Commits that were written before a sync starts share it. Nobody waits in the hope that more will come. The first commit after opening also syncs the main file and the directory, in case the last program was killed before it did.
 - If a commit can't be written, because the disk is full for example, the log is cut back to where it was and synced. The commit's changes are undone and the database stays usable. If cutting it back fails, the next commit does it. If a sync fails, the database has to be reopened.
-- When a log passes 4 MiB, commits go to the other one. A checkpoint then copies the newest version of each page in the first to the main file, syncs it, and empties that log. This also happens to both logs when a database is opened, and when it is closed, which also removes them. If a checkpoint fails, the log is kept and the next commit tries again.
+- When a log passes 4 MiB, or what the [settings](#settings) say, commits go to the other one. A checkpoint then copies the newest version of each page in the first to the main file, syncs it, and empties that log. This also happens to both logs when a database is opened, and when it is closed, which also removes them. If a checkpoint fails, the log is kept and the next commit tries again.
 
 ## Lock folder
 
 - While a database is open, there is a folder named after the database file with `-lock` added, such as `ports.tradewind-lock`. It has the files that sessions lock, and one in which they tell each other the state of the database: how far each log goes, which log commits go to, how much of it has been synced, and the newest header. The last session to close the database removes it. Nothing in it has to survive, and what a killed program leaves is replaced.
 - The file with the state starts with a version number, which changes with anything that sessions have to agree on: the files in the folder, the use of the locks, the formats of the logs and the database, and what a commit has to keep up to date. A session that finds another number while somebody has the database open fails with the error `Locked`, and touches nothing. Versions from before there was a number refuse a folder that has one. What another version left when it was killed is replaced like anything else.
 - Something else with the name of the folder, or a file in it that isn't the engine's, is refused and left alone. So are symbolic links.
-- The directory of the database has to be writable, even for reading, and the disk needs a little free space. On Unix, the folder is as accessible as the database.
+- The directory of the database has to be writable, unless it is [opened only for reading](#settings), and the disk needs a little free space. On Unix, the folder is as accessible as the database.
 - Opening and closing take turns. The first session to open a database recovers it, and the last to close it does the final checkpoint.
 - Writing commits takes turns too. A session marks the log as busy before it writes to it, and tells the others about the commit once it is written. If the next session to commit finds the log busy, the one before was killed, and its unfinished commit is removed.
 - After writing its commit, a session takes a separate lock for syncing. Whoever gets it syncs all that has been written by then, while others write more. Most of those who wait for the lock then find that their commits have been synced.
@@ -596,3 +604,4 @@ None at the moment.
 | 2027-01-02 | Added `Database::check`, `.check` and `REINDEX`. Damaged indexes and tables can be dropped. The steps of milestone 12 are smaller. |
 | 2027-01-02 | Added `Database::back_up` and `Database::compact`, `.backup` and `.compact`, and the error `InUse`. |
 | 2027-01-02 | Added `Database::dump` and `.dump`, and `START WITH` for numbers that are assigned automatically. |
+| 2027-01-02 | Added `Options`, with the size of the cache, of the logs and of the memory for a statement, and opening only for reading, also without the permission to write. The error `ReadOnly`. |

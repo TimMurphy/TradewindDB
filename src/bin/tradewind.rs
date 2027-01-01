@@ -6,14 +6,15 @@ use std::ffi::OsString;
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::process::ExitCode;
 
-use tradewinddb::{Database, Prepared, QueryResult, TableInfo, Value, ViewInfo};
+use tradewinddb::{Database, Options, Prepared, QueryResult, TableInfo, Value, ViewInfo};
 
 const USAGE: &str = "\
-usage: tradewind [--csv] [--] <database file>
+usage: tradewind [--csv] [--read-only] [--] <database file>
 
 Runs SQL statements, each ending with a semicolon, from standard input.
 Creates the database file if it doesn't exist.
 With --csv, rows are printed as CSV, and nothing else is.
+With --read-only, the file has to exist, and nothing can be changed.
 Put -- before a file name that starts with a dash.
 ";
 
@@ -34,8 +35,8 @@ These are on a line of their own, without a semicolon:
 ";
 
 fn main() -> ExitCode {
-    let (path, mode) = match parse_args(std::env::args_os().skip(1).collect()) {
-        Args::Open(path, mode) => (path, mode),
+    let (path, mode, options) = match parse_args(std::env::args_os().skip(1).collect()) {
+        Args::Open(path, mode, options) => (path, mode, options),
         Args::Help => {
             let _ = io::stdout().write_all(USAGE.as_bytes());
             return ExitCode::SUCCESS;
@@ -46,7 +47,7 @@ fn main() -> ExitCode {
         }
     };
     let mut errors = io::stderr();
-    let mut db = match Database::open(&path) {
+    let mut db = match options.open(&path) {
         Ok(db) => db,
         Err(e) => {
             let _ = writeln!(errors, "can't open {}: {e}", path.display());
@@ -92,7 +93,7 @@ fn main() -> ExitCode {
 
 #[derive(Debug, PartialEq)]
 enum Args {
-    Open(OsString, Mode),
+    Open(OsString, Mode, Options),
     Help,
     Invalid,
 }
@@ -106,14 +107,24 @@ enum Mode {
 }
 
 fn parse_args(args: Vec<OsString>) -> Args {
-    let (mode, args) = match args.as_slice() {
-        [flag, rest @ ..] if flag == "--csv" => (Mode::Csv, rest),
-        args => (Mode::Table, args),
-    };
+    let (mut mode, mut options) = (Mode::Table, Options::new());
+    let mut args = args.as_slice();
+    while let [flag, rest @ ..] = args {
+        if flag == "--csv" {
+            mode = Mode::Csv;
+        } else if flag == "--read-only" {
+            options = options.read_only(true);
+        } else {
+            break;
+        }
+        args = rest;
+    }
     match args {
-        [flag, path] if flag == "--" => Args::Open(path.clone(), mode),
+        [flag, path] if flag == "--" => Args::Open(path.clone(), mode, options),
         [flag] if flag == "--help" || flag == "-h" => Args::Help,
-        [path] if !path.as_encoded_bytes().starts_with(b"-") => Args::Open(path.clone(), mode),
+        [path] if !path.as_encoded_bytes().starts_with(b"-") => {
+            Args::Open(path.clone(), mode, options)
+        }
         _ => Args::Invalid,
     }
 }
@@ -667,19 +678,16 @@ mod tests {
     #[test]
     fn arguments() {
         let parse = |args: &[&str]| parse_args(args.iter().map(OsString::from).collect());
-        assert_eq!(parse(&["a.db"]), Args::Open("a.db".into(), Mode::Table));
-        assert_eq!(
-            parse(&["--csv", "a.db"]),
-            Args::Open("a.db".into(), Mode::Csv)
-        );
-        assert_eq!(
-            parse(&["--csv", "--", "--csv"]),
-            Args::Open("--csv".into(), Mode::Csv)
-        );
-        assert_eq!(
-            parse(&["--", "--help"]),
-            Args::Open("--help".into(), Mode::Table)
-        );
+        let open = |path: &str, mode| Args::Open(path.into(), mode, Options::new());
+        assert_eq!(parse(&["a.db"]), open("a.db", Mode::Table));
+        assert_eq!(parse(&["--csv", "a.db"]), open("a.db", Mode::Csv));
+        assert_eq!(parse(&["--csv", "--", "--csv"]), open("--csv", Mode::Csv));
+        assert_eq!(parse(&["--", "--help"]), open("--help", Mode::Table));
+        let read_only = Options::new().read_only(true);
+        for args in [["--csv", "--read-only", "a"], ["--read-only", "--csv", "a"]] {
+            let expected = Args::Open("a".into(), Mode::Csv, read_only.clone());
+            assert_eq!(parse(&args), expected);
+        }
         assert_eq!(parse(&["--help"]), Args::Help);
         assert_eq!(parse(&["-h"]), Args::Help);
         for args in [&[][..], &["--version"], &["--"], &["a", "b"]] {

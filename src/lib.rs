@@ -42,6 +42,7 @@ mod join;
 mod lookup;
 mod nested;
 mod number;
+mod options;
 mod order;
 mod prepared;
 mod query;
@@ -68,6 +69,7 @@ pub use decimal::Decimal;
 pub use error::{Error, Result};
 pub use exec::QueryResult;
 pub use interrupt::Interrupter;
+pub use options::Options;
 pub use prepared::{Prepared, Sql};
 pub use rows::{Column, Row, Rows};
 pub use time::{Date, Timestamp};
@@ -77,7 +79,8 @@ use catalog::Catalog;
 use changes::Changes;
 use query::{Query, Source, Step};
 use sql::ast::{Command, Statement};
-use storage::disk::{Disk, RealDisk};
+#[cfg(test)]
+use storage::disk::Disk;
 use storage::pager::Pager;
 
 /// How long to wait for other transactions, unless a program changes it.
@@ -106,6 +109,7 @@ pub struct Database {
     transaction: Transaction,
     /// Whether a query has begun and not ended.
     reading: bool,
+    read_only: bool,
     /// Whether the transaction belongs to a closure, which can't end it.
     in_closure: bool,
     /// Whether statements are part of something that an interruption stops as a
@@ -210,11 +214,18 @@ impl Database {
     /// Opens a database file, creating it if it doesn't exist. If the last
     /// program to use it crashed, this recovers all that was committed.
     pub fn open(path: impl AsRef<Path>) -> Result<Database> {
-        Database::open_on(Box::new(RealDisk::open(path.as_ref())?))
+        Options::new().open(path)
     }
 
+    #[cfg(test)]
     fn open_on(disk: Box<dyn Disk>) -> Result<Database> {
-        let mut pager = Pager::open(disk)?;
+        Options::new().open_on(disk)
+    }
+
+    fn on(mut pager: Pager, read_only: bool) -> Result<Database> {
+        if read_only && pager.catalog_root() == 0 {
+            return Err(Error::corrupt("there is no database in this file"));
+        }
         pager.begin()?;
         let catalog = Catalog::load(&mut pager)?;
         pager.end();
@@ -224,13 +235,16 @@ impl Database {
             changes: Changes::default(),
             transaction: Transaction::None,
             reading: false,
+            read_only,
             in_closure: false,
             in_sequence: false,
             conflicted: false,
             wait_limit: Some(WAIT_LIMIT),
             build_rows: build::ROWS,
         };
-        db.remove_abandoned_indexes();
+        if !read_only {
+            db.remove_abandoned_indexes();
+        }
         Ok(db)
     }
 
@@ -620,6 +634,9 @@ impl Database {
             Command::Commit | Command::Rollback if self.in_closure => Err(Error::Semantic(
                 "this transaction ends when the closure returns".into(),
             )),
+            Command::Statement(statement) if self.read_only && !statement.is_query() => {
+                Err(Error::ReadOnly)
+            }
             Command::Begin if open => Err(Error::Semantic("a transaction is already open".into())),
             Command::Begin => {
                 self.begin()?;
@@ -818,6 +835,9 @@ impl Database {
     /// it is damaged.
     pub fn compact(&mut self) -> Result<()> {
         self.prepare_outside("a database can't be compacted in a transaction")?;
+        if self.read_only {
+            return Err(Error::ReadOnly);
+        }
         self.pager.compact(|pager| {
             let catalog = Catalog::load(pager)?;
             catalog::copy(pager, &catalog)

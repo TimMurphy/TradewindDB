@@ -77,6 +77,15 @@ db.transaction(|db| {
 
 `Database::execute_script` runs several statements with semicolons between them.
 
+`Options` opens a database with other settings: how much memory to use, and whether only to read. With `read_only`, nothing can be changed, and the program doesn't need the permission to write. In the shell, that is `--read-only`.
+
+```rust
+use tradewinddb::Options;
+
+let mut db = Options::new().cache_size(64 << 20).open("ports.tradewind")?;
+let mut reader = Options::new().read_only(true).open("ports.tradewind")?;
+```
+
 To stop a statement that takes too long, call `interrupt` from another thread, on what `Database::interrupter` returns. The statement then fails with `Error::Interrupted`, and has changed nothing.
 
 ## Several programs and threads
@@ -146,7 +155,7 @@ Without `ORDER BY`, the order of the rows in a result isn't specified. `NULL` co
 
 ## Files
 
-A database is one file. Give it a name that ends in `.tradewind`: any name works, but this is the convention. While it is in use, there can be two more beside it with `-log` and `-log2` added to its name, such as `ports.tradewind-log` and `ports.tradewind-log2`, which hold recent changes. They go away when the database is closed. So does the folder `ports.tradewind-lock`, which has no data, and can be deleted if it is left over and no program has the database open. Even to read a database, its directory has to be writable, and the disk needs a little free space. Queries that sort or group more than fits in about 16 MiB put the rest into a temporary file there, which is removed when the statement ends.
+A database is one file. Give it a name that ends in `.tradewind`: any name works, but this is the convention. While it is in use, there can be two more beside it with `-log` and `-log2` added to its name, such as `ports.tradewind-log` and `ports.tradewind-log2`, which hold recent changes. They go away when the database is closed. So does the folder `ports.tradewind-lock`, which has no data, and can be deleted if it is left over and no program has the database open. The directory has to be writable, and the disk needs a little free space, unless the database is opened only for reading. Queries that sort or group more than fits in about 16 MiB, or what `Options` say, put the rest into a temporary file there, which is removed when the statement ends.
 
 If one is still there afterwards, the last program didn't close the database properly. Open the database again to recover the changes, and **don't delete these log files or move the database without them**, or you will lose the changes.
 

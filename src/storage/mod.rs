@@ -7,6 +7,7 @@ pub mod checksum;
 pub mod claims;
 pub mod disk;
 pub mod entry;
+pub mod fixed;
 pub mod large;
 mod lz;
 pub mod node;

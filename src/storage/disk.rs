@@ -104,6 +104,11 @@ pub enum LockKind {
 /// Nothing is certain to survive a crash until it has been synced: a file's
 /// content by [`Disk::sync`], and its existence by [`Disk::sync_directory`].
 pub trait Disk: Send + Sync {
+    /// Whether the main file can be changed, and there can be logs.
+    fn can_write(&self) -> bool {
+        true
+    }
+
     /// The length of a file, or 0 for a log that doesn't exist.
     fn length(&mut self, file: FileId) -> io::Result<u64>;
     fn read(&mut self, file: FileId, offset: u64, buffer: &mut [u8]) -> io::Result<()>;
@@ -173,6 +178,8 @@ pub struct RealDisk {
     /// The main file's path, with symbolic links resolved, so that they lead
     /// to the same logs. Files with several hard links are refused.
     path: PathBuf,
+    /// Whether to create the main file if it is missing.
+    creates: bool,
     log: LogFile,
     log2: LogFile,
     folder: PathBuf,
@@ -205,28 +212,46 @@ impl LogFile {
     }
 }
 
-fn open_main(path: &Path) -> io::Result<File> {
+fn open_main(path: &Path, creates: bool) -> io::Result<File> {
     let main = OpenOptions::new()
         .read(true)
         .write(true)
-        .create(true)
+        .create(creates)
         .truncate(false)
         .open(path)?;
     check_links(&main)?;
     Ok(main)
 }
 
+pub fn read_at(file: &mut File, offset: u64, buffer: &mut [u8]) -> io::Result<()> {
+    file.seek(SeekFrom::Start(offset))?;
+    file.read_exact(buffer)
+}
+
+/// Lets the same people use a new file as the main one.
+pub fn share(file: &File, main: &File) {
+    #[cfg(unix)]
+    share_like(file, main, 0);
+    #[cfg(not(unix))]
+    let _ = (file, main);
+}
+
 /// The path of a file that belongs to the database at `path`.
-fn with_ending(path: &Path, ending: &str) -> PathBuf {
+pub fn with_ending(path: &Path, ending: &str) -> PathBuf {
     let mut path = OsString::from(path);
     path.push(ending);
     path.into()
 }
 
 impl RealDisk {
-    /// Opens a database's files, creating the main one if needed.
+    #[cfg(test)]
     pub fn open(path: &Path) -> Result<RealDisk> {
-        let main = open_main(path)?;
+        RealDisk::open_or_create(path, true)
+    }
+
+    /// Opens a database's files. The main one has to exist, unless this `creates` it.
+    pub fn open_or_create(path: &Path, creates: bool) -> Result<RealDisk> {
+        let main = open_main(path, creates)?;
         let path = path.canonicalize()?;
         let log = |ending| LogFile {
             file: None,
@@ -241,6 +266,7 @@ impl RealDisk {
             locks: Vec::new(),
             opened: Instant::now(),
             path,
+            creates,
         })
     }
 
@@ -313,7 +339,11 @@ impl RealDisk {
         match new.open(&path) {
             Ok(file) => {
                 #[cfg(unix)]
-                share_like(&file, &self.main, false);
+                {
+                    // The compact copy takes the place of the main file.
+                    let is_copy = name == folder_file(FileId::Compact).0;
+                    share_like(&file, &self.main, if is_copy { 0 } else { 0o600 });
+                }
                 Ok(file)
             }
             // Another session was faster, or this is a link to nowhere.
@@ -458,8 +488,11 @@ fn retry(mut call: impl FnMut() -> io::Result<()>) -> io::Result<()> {
 ///
 /// The lock folder and the files in it are treated in the same way. Whoever
 /// may read the main file has to be able to enter the folder.
+///
+/// These get at least the permissions `least`. The main file can have been made read-only
+/// since it was opened, and its owner may still have to open the others again.
 #[cfg(unix)]
-fn share_like(log: &File, main: &File, is_folder: bool) {
+fn share_like(log: &File, main: &File, least: u32) {
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::fs::{MetadataExt, fchown};
     let (Ok(ours), Ok(theirs)) = (log.metadata(), main.metadata()) else {
@@ -471,8 +504,8 @@ fn share_like(log: &File, main: &File, is_folder: bool) {
     }
     if group_matches || fchown(log, None, Some(theirs.gid())).is_ok() {
         // If this fails, the log just stays private.
-        let mut mode = theirs.permissions().mode() & 0o777;
-        if is_folder {
+        let mut mode = (theirs.permissions().mode() & 0o777) | least;
+        if ours.is_dir() {
             mode |= (mode & 0o444) >> 2;
         }
         let _ = log.set_permissions(PermissionsExt::from_mode(mode));
@@ -482,7 +515,7 @@ fn share_like(log: &File, main: &File, is_folder: bool) {
 /// Refuses a file that has several names through hard links. Each name would
 /// lead to a different log, so changes in one of them could be missed.
 #[cfg(unix)]
-fn check_links(main: &File) -> io::Result<()> {
+pub fn check_links(main: &File) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt;
     if main.metadata()?.nlink() > 1 {
         return Err(io::Error::other(
@@ -494,7 +527,7 @@ fn check_links(main: &File) -> io::Result<()> {
 
 /// The standard library only tells the number of hard links on Unix.
 #[cfg(not(unix))]
-fn check_links(_: &File) -> io::Result<()> {
+pub fn check_links(_: &File) -> io::Result<()> {
     Ok(())
 }
 
@@ -507,9 +540,7 @@ impl Disk for RealDisk {
     }
 
     fn read(&mut self, file: FileId, offset: u64, buffer: &mut [u8]) -> io::Result<()> {
-        let file = self.file(file)?;
-        file.seek(SeekFrom::Start(offset))?;
-        file.read_exact(buffer)
+        read_at(self.file(file)?, offset, buffer)
     }
 
     fn write(&mut self, file: FileId, offset: u64, bytes: &[u8]) -> io::Result<()> {
@@ -581,7 +612,7 @@ impl Disk for RealDisk {
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
         let file = options.open(&self.log_file(log)?.path)?;
         #[cfg(unix)]
-        share_like(&file, &self.main, false);
+        share_like(&file, &self.main, 0o600);
         self.log_file(log)?.file = Some(file);
         Ok(())
     }
@@ -594,7 +625,7 @@ impl Disk for RealDisk {
     }
 
     fn open_main(&mut self) -> io::Result<()> {
-        self.main = open_main(&self.path)?;
+        self.main = open_main(&self.path, self.creates)?;
         Ok(())
     }
 
@@ -631,13 +662,9 @@ impl Disk for RealDisk {
         self.remove_data(FileId::Compact);
     }
 
-    #[cfg(unix)]
     fn share(&mut self, file: &File) {
-        share_like(file, &self.main, false);
+        share(file, &self.main);
     }
-
-    #[cfg(not(unix))]
-    fn share(&mut self, _: &File) {}
 
     fn name(&self, file: FileId) -> String {
         let path = match file {
@@ -687,7 +714,7 @@ impl Disk for RealDisk {
                     if let Ok(folder) = File::open(&self.folder)
                         && is_at(&folder, &self.folder)
                     {
-                        share_like(&folder, &self.main, true);
+                        share_like(&folder, &self.main, 0o700);
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
@@ -845,6 +872,33 @@ mod tests {
     use super::*;
     use crate::interrupt::Interrupter;
     use crate::storage::claims::{Claims, Kind};
+
+    /// The others that have the database open could still need them.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_becomes_read_only_does_not_lock_its_owner_out() {
+        use std::os::unix::fs::PermissionsExt;
+        let name = format!("tradewind-fixed-{}.tradewind", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        let _ = fs::remove_file(&path);
+        let mut disk = RealDisk::open(&path).unwrap();
+        fs::set_permissions(&path, PermissionsExt::from_mode(0o444)).unwrap();
+        disk.open_folder().unwrap();
+        disk.lock(Lock::Gate, LockKind::Exclusive).unwrap();
+        disk.create_log(FileId::Log).unwrap();
+        disk.write(FileId::Compact, 0, b"a").unwrap();
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let found = [
+            mode(&disk.folder),
+            mode(&disk.folder.join(Lock::Gate.name())),
+            mode(&disk.log.path),
+            mode(&disk.folder.join(folder_file(FileId::Compact).0)),
+        ];
+        disk.remove_log(FileId::Log).unwrap();
+        fs::remove_dir_all(&disk.folder).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert_eq!(found, [0o755, 0o644, 0o644, 0o444]);
+    }
 
     /// Otherwise a session could overlook what others have claimed.
     #[cfg(unix)]

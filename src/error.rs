@@ -11,12 +11,14 @@ pub enum Error {
     /// The operating system reported a failure at the very end of a commit, so
     /// the changes may have been saved or not. Reopen the database to find out.
     Uncertain(io::Error),
-    /// Another version of TradewindDB, which can't share it with this one, has
-    /// the file open.
+    /// The database is open in a way that can't be shared with this: in another version of
+    /// TradewindDB, or for reading by a program that can't write to it.
     Locked,
     /// Something else has the database open, in this program or another one, and the
     /// request needs it alone.
     InUse,
+    /// The database was opened only for reading, and this would change it.
+    ReadOnly,
     /// Another transaction changed the same row or one with the same key,
     /// created or dropped something with the same name, or created an index
     /// that a row doesn't fit, so this one was undone. It has to be run again
@@ -70,12 +72,14 @@ impl fmt::Display for Error {
             ),
             Error::Locked => write!(
                 f,
-                "the database is open in another version of TradewindDB, which can't share it"
+                "the database is open somewhere else in a way that can't be shared: in another \
+                 version of TradewindDB, or for reading without the permission to write"
             ),
             Error::InUse => write!(
                 f,
                 "the database is open somewhere else, which has to be closed for this"
             ),
+            Error::ReadOnly => write!(f, "the database was opened only for reading"),
             Error::Conflict(m) => write!(f, "{m}; run the transaction again"),
             Error::Timeout => write!(
                 f,
