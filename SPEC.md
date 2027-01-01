@@ -198,7 +198,8 @@ Queries on one table can calculate, sort, limit and summarize.
 - A query becomes a chain of steps that hand on one row at a time: reading, filtering, grouping, sorting and limiting. Later milestones add steps to it.
 - `ORDER BY` with a small `LIMIT` only keeps the rows that can still be in the result, and doesn't sort all others.
 - Rows are read in the order of an index if that saves sorting, and there is a `LIMIT` or the rows are found through that index anyway. Otherwise sorting is faster, because reading rows in another order than the table's is slow. Rows that the transaction has changed are merged in.
-- Sorting, grouping and `DISTINCT` use memory up to a limit, and temporary files for what doesn't fit. Sorted parts are written to files and then merged, and groups are made by sorting. A result can therefore be larger than memory once rows can be read one at a time, in milestone 7.
+- Sorting, grouping and `DISTINCT` use memory up to a limit, and temporary files for what doesn't fit. The limit is about 16 MiB for each of these steps. Sorted parts are written to files and then merged. Groups, and the rows that `DISTINCT` has seen, are in hash tables. Rows for which there is no space are divided by the hash of their keys into 16 parts, which are then done one after the other, and divided again if necessary. A result can therefore be larger than memory once rows can be read one at a time, in milestone 7.
+- Each session has at most one temporary file, which is made of blocks that are used again once they have been read. A checksum of each block is kept in memory, so damage is noticed. An error with the file, such as a full disk, only makes the statement fail.
 - Temporary files are in the lock folder, so they are as private as the database, and need space on the same disk. They are removed when the statement ends. What a killed program leaves could fill the disk, so it doesn't stay until the last session closes: whoever opens the database next removes the temporary files of sessions that are gone.
 - `MIN` and `MAX` of the first column of an index only read its ends. `IN` and `IS NULL` use indexes, and so does `OR` if an index fits each side.
 
@@ -207,7 +208,7 @@ Queries on one table can calculate, sort, limit and summarize.
 1. The chain of steps, arithmetic, functions and names for result columns. Done.
 2. `ORDER BY`, `LIMIT`, `OFFSET` and `DISTINCT`. Done.
 3. Aggregates, `GROUP BY` and `HAVING`. Done.
-4. Temporary files.
+4. Temporary files. Done.
 5. Indexes for sorting, `IN`, `IS NULL` and `OR`.
 6. Tests that compare random queries with a simple model, disk errors and killed programs with temporary files, and measurements.
 
@@ -406,7 +407,7 @@ These aren't planned in detail, and may never come: a server, recursive `WITH`, 
 - All commits in a log are synced before commits go to the other one.
 - A snapshot holds a shared lock that belongs to the log that commits go to at the time. A log can be copied to the main file once nobody holds its lock. Commits go on during that.
 - A log that has been copied is emptied before commits go to it again, and before the other log can be copied.
-- A session that changes rows gets a number, and two files: one that it keeps locked, and one with its transaction's claims, which are the rows that it has changed. Rows are claimed before they are changed, and stay claimed until the transaction has ended and others can see what it committed. If the lock is free, the session was closed or killed, and its claims don't count.
+- A session that changes rows, or needs a temporary file, gets a number, and two files: one that it keeps locked, and one with its transaction's claims, which are the rows that it has changed. Rows are claimed before they are changed, and stay claimed until the transaction has ended and others can see what it committed. If the lock is free, the session was closed or killed, and its claims don't count. Whoever opens the database next then removes its temporary file, which has the same number.
 - A statement that changes several rows claims those that are free at once, and waits for the rest. If it is run again because of a conflict, it keeps its claims, so that small changes can't hold up a large one for ever.
 - A transaction that has to wait says for which others. Each time that it looks, it follows these entries, and gives up if they lead back to itself. The session then claims nothing for a tenth of a second, so that the others can go on. It looks again whether the rows are free after 1 millisecond, and then at growing intervals of up to 50.
 - Once a transaction has claimed a row, it compares it with the newest version, and fails if that is different from what its snapshot has. New tables, and indexes that are created or dropped, claim their names in the same way, and a value in a unique index is claimed under the index's root page. Both are claimed by a 64-bit hash, so two that share one may wait for each other for no reason. The newest version includes commits that haven't been synced, because a session may have been killed before it did that. They are synced before the transaction fails, so that it can be run again.
@@ -470,3 +471,4 @@ None at the moment.
 | 2027-01-01 | Added arithmetic, functions, `CASE`, `IN`, `BETWEEN`, `LIKE`, names for result columns, and `SELECT` without a table. |
 | 2027-01-01 | Added `ORDER BY`, `LIMIT`, `OFFSET` and `DISTINCT`. |
 | 2027-01-01 | Added aggregates, `GROUP BY` and `HAVING`. `GROUP BY` can use names and numbers of result columns. |
+| 2027-01-01 | Sorting, grouping and `DISTINCT` use temporary files for what doesn't fit in 16 MiB. What doesn't fit in a hash table is divided by its hash, rather than sorted. The lock folder has a new version number. |

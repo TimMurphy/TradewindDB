@@ -199,6 +199,18 @@ impl Claims {
         Ok(circle)
     }
 
+    /// This session's number. Nobody else has it until the session ends, or
+    /// gives up its claims.
+    pub fn session(&mut self, disk: &mut dyn Disk) -> io::Result<usize> {
+        if let Some(session) = self.session {
+            return Ok(session);
+        }
+        disk.lock(Lock::Claims, LockKind::Exclusive)?;
+        let result = self.join(disk);
+        disk.unlock(Lock::Claims);
+        result
+    }
+
     /// Finds a number for this session, if it has none yet.
     fn join(&mut self, disk: &mut dyn Disk) -> io::Result<usize> {
         if let Some(session) = self.session {
@@ -208,6 +220,9 @@ impl Claims {
         while !disk.try_lock(Lock::Session(session), LockKind::Exclusive)? {
             session += 1;
         }
+        // Others take it for this session's from now on. It is of no use, if the
+        // last one to have this number was killed.
+        disk.remove_temporary(session);
         if let Err(e) = self.start(disk, session) {
             // What the last one to have this number claimed must not seem to
             // be valid again.

@@ -86,7 +86,7 @@ Without `ORDER BY`, the order of the rows in a result isn't specified. `NULL` co
 
 ## Files
 
-A database is one file. Give it a name that ends in `.tradewind`: any name works, but this is the convention. While it is in use, there can be two more beside it with `-log` and `-log2` added to its name, such as `ports.tradewind-log` and `ports.tradewind-log2`, which hold recent changes. They go away when the database is closed. So does the folder `ports.tradewind-lock`, which has no data, and can be deleted if it is left over and no program has the database open. Even to read a database, its directory has to be writable, and the disk needs a little free space.
+A database is one file. Give it a name that ends in `.tradewind`: any name works, but this is the convention. While it is in use, there can be two more beside it with `-log` and `-log2` added to its name, such as `ports.tradewind-log` and `ports.tradewind-log2`, which hold recent changes. They go away when the database is closed. So does the folder `ports.tradewind-lock`, which has no data, and can be deleted if it is left over and no program has the database open. Even to read a database, its directory has to be writable, and the disk needs a little free space. Queries that sort or group more than fits in about 16 MiB put the rest into a temporary file there, which is removed when the statement ends.
 
 If one is still there afterwards, the last program didn't close the database properly. Open the database again to recover the changes, and **don't delete these log files or move the database without them**, or you will lose the changes.
 

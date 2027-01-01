@@ -18,6 +18,7 @@ use super::claims::Claims;
 use super::disk::{Disk, FileId, LOGS, Lock, LockKind};
 use super::node;
 use super::state::{LogState, LogStatus, State};
+use super::temporary::{self, Block, Temporary};
 use super::wal::{AppendError, MainFile, Outcome, Place, Wal, damaged};
 use crate::error::{Error, Result};
 
@@ -33,6 +34,9 @@ const VERSION: u32 = 5;
 /// fields that were added in version 3. Version 4 added the second log, and
 /// version 5 indexes.
 const OLDEST_VERSION: u32 = 2;
+
+/// How much memory each step of a query can use before it uses a file.
+const MEMORY: usize = 16 << 20;
 
 /// How long a log can get before commits go to the other one.
 const CHECKPOINT_SIZE: u64 = 4 * 1024 * 1024;
@@ -191,6 +195,10 @@ pub struct Pager {
     writing: bool,
     snapshot: Option<Snapshot>,
     claims: Claims,
+    /// Data of the current statement that doesn't fit in memory.
+    temporary: Option<Temporary>,
+    /// How much memory a step of a query may use before it uses a file.
+    memory: usize,
     /// When to give up waiting for a row.
     deadline: Option<Duration>,
     /// Whether there is nothing to do any more when this is dropped.
@@ -234,6 +242,8 @@ impl Pager {
             writing: false,
             snapshot: None,
             claims: Claims::default(),
+            temporary: None,
+            memory: MEMORY,
             deadline: None,
             // Until the database has been recovered, or somebody else turns
             // out to have it open, the state file can't be trusted. Closing
@@ -273,6 +283,7 @@ impl Pager {
         // Nobody can take it exclusively now, because that needs the gate.
         pager.disk.lock(Lock::Open, LockKind::Shared)?;
         pager.closed = false;
+        temporary::remove_abandoned(pager.disk.as_mut());
         if !pager.new {
             pager.open_gate();
             pager.begin()?;
@@ -374,6 +385,8 @@ impl Pager {
 
     /// Gives up the snapshot, if there is one, and all claims to rows.
     pub fn end(&mut self) {
+        // First, because the session can lose its number along with the claims.
+        self.remove_temporary();
         self.end_snapshot();
         self.claims.release(self.disk.as_mut());
     }
@@ -383,6 +396,48 @@ impl Pager {
     pub fn end_snapshot(&mut self) {
         if let Some(snapshot) = self.snapshot.take() {
             self.disk.unlock(Lock::Snapshots(snapshot.log));
+        }
+    }
+
+    /// How much memory a step of a query may use, about, before it puts rows
+    /// into blocks.
+    pub fn memory(&self) -> usize {
+        self.memory
+    }
+
+    #[cfg(test)]
+    pub fn set_memory(&mut self, memory: usize) {
+        self.memory = memory;
+    }
+
+    /// How much fits in a block of the temporary file.
+    pub fn block_size(&self) -> usize {
+        (self.memory / 256).clamp(64, 1 << 16)
+    }
+
+    /// Writes a block to the temporary file, and starts that if necessary.
+    pub fn write_block(&mut self, bytes: &[u8]) -> Result<Block> {
+        let block_size = self.block_size();
+        let disk = self.disk.as_mut();
+        if self.temporary.is_none() {
+            self.temporary = Some(Temporary::new(disk, &mut self.claims, block_size)?);
+        }
+        let file = self.temporary.as_mut();
+        file.expect("it has just been started").write(disk, bytes)
+    }
+
+    /// Adds what is in a block to `bytes`, and frees the block.
+    pub fn read_block(&mut self, block: Block, bytes: &mut Vec<u8>) -> Result<()> {
+        let file = self.temporary.as_mut();
+        let file = file.ok_or_else(|| Error::corrupt("a temporary file has gone missing"))?;
+        file.read(self.disk.as_mut(), block, bytes)
+    }
+
+    /// Removes the temporary file, if there is one. To be called at the end of
+    /// each statement that could have used it.
+    pub fn remove_temporary(&mut self) {
+        if let Some(file) = self.temporary.take() {
+            file.remove(self.disk.as_mut());
         }
     }
 

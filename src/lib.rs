@@ -29,8 +29,10 @@ mod changes;
 mod error;
 mod exec;
 mod expr;
+mod group;
 mod lookup;
 mod query;
+mod runs;
 mod sql;
 mod storage;
 #[cfg(test)]
