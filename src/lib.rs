@@ -24,6 +24,7 @@
 #![forbid(unsafe_code)]
 
 mod catalog;
+mod changes;
 #[cfg(test)]
 mod crash_tests;
 mod error;
@@ -44,6 +45,7 @@ pub use exec::QueryResult;
 pub use value::{DataType, Value};
 
 use catalog::Catalog;
+use changes::Changes;
 use sql::ast::Command;
 use storage::disk::{Disk, RealDisk};
 use storage::pager::Pager;
@@ -55,6 +57,8 @@ use storage::pager::Pager;
 pub struct Database {
     pager: Pager,
     catalog: Catalog,
+    /// What the current transaction has changed.
+    changes: Changes,
     transaction: Transaction,
 }
 
@@ -80,6 +84,7 @@ impl Database {
         Ok(Database {
             pager,
             catalog,
+            changes: Changes::default(),
             transaction: Transaction::None,
         })
     }
@@ -147,7 +152,12 @@ impl Database {
                 Ok(QueryResult::RolledBack)
             }
             Command::Statement(statement) => {
-                let result = exec::execute(&mut self.pager, &mut self.catalog, statement)?;
+                let result = exec::execute(
+                    &mut self.pager,
+                    &mut self.catalog,
+                    &mut self.changes,
+                    statement,
+                )?;
                 if !open {
                     self.commit()?;
                 }
@@ -157,14 +167,18 @@ impl Database {
     }
 
     fn commit(&mut self) -> Result<()> {
+        let roots = self.catalog.apply(&mut self.pager)?;
+        self.changes.apply(&mut self.pager, &roots)?;
         self.pager.commit()?;
-        self.catalog.commit();
+        self.catalog.commit(&roots);
+        self.changes.clear();
         Ok(())
     }
 
     fn rollback(&mut self) {
         self.pager.rollback();
         self.catalog.rollback();
+        self.changes.clear();
     }
 
     /// Closes the database, and reports any problem in doing so. A transaction

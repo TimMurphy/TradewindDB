@@ -71,7 +71,7 @@ Changes survive a crash, through a write-ahead log, and can be grouped into tran
 - Any error during a transaction aborts it, syntax errors and a second `BEGIN` included. Its changes are undone at once, and every statement but `ROLLBACK` is refused until then, `COMMIT` included.
 - `COMMIT` and `ROLLBACK` are errors when there is no transaction.
 - A transaction that is open when the database is closed is rolled back.
-- The pages that a transaction changes are held in memory until it ends.
+- The rows that a transaction changes are held in memory until it ends.
 
 ## Milestone 3
 
@@ -108,7 +108,7 @@ Many readers and writers can use a database at once, from threads of one program
 
 ### Steps
 
-1. Transactions hold rows, and replay them at commit.
+1. Transactions hold rows, and replay them at commit. Done.
 2. The new log format, with two logs, snapshots and recovery.
 3. A simulated disk with several programs, locks, kills and repeatable random interleaving.
 4. The lock folder, and opening, closing and cleaning up after a killed program.
