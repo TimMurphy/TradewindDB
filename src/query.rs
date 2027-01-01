@@ -1013,7 +1013,8 @@ mod tests {
         for memory in [1, 3000, 30_000] {
             let (mut found, blocks) =
                 run_with(&mut db, &disk, memory, "SELECT DISTINCT a, b FROM t");
-            assert!(blocks > 0);
+            // Parts that are too large are divided, not read again and again.
+            assert!(blocks > 0 && blocks < 10_000, "{blocks}");
             found.sort_by(|a, b| a[0].sort_cmp(&b[0]));
             let numbers: Vec<_> = found.iter().map(|row| row[0].clone()).collect();
             assert_eq!(numbers, (0..1000).map(Value::Integer).collect::<Vec<_>>());

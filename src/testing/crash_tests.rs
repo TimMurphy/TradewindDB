@@ -1042,3 +1042,124 @@ fn damaged_indexes_with_valid_checksums_never_panic() {
     });
     assert!(refused > 100, "{refused}");
 }
+
+/// A transaction with a change, and queries that need a temporary file. Returns
+/// the results.
+fn query_with_little_memory(db: &mut Database) -> Result<Vec<QueryResult>> {
+    db.pager.set_memory(1);
+    db.execute("BEGIN")?;
+    db.execute("INSERT INTO t VALUES (100, 'later')")?;
+    let results = [
+        "SELECT a % 7, b FROM t ORDER BY b DESC, a",
+        "SELECT b, COUNT(DISTINCT a % 3), MAX(a) FROM t GROUP BY b ORDER BY b",
+        "SELECT DISTINCT a % 20 AS n FROM t ORDER BY n LIMIT 5",
+    ]
+    .map(|sql| db.execute(sql));
+    let results = results.into_iter().collect::<Result<_>>()?;
+    db.execute("COMMIT")?;
+    Ok(results)
+}
+
+/// Makes something go wrong at each operation of queries with a temporary file.
+/// Another session has the database open all the time, and the one that opens it
+/// next cleans up.
+#[test]
+fn queries_survive_anything_that_goes_wrong_with_temporary_files() {
+    let disk = SimDisk::new();
+    let mut db = open(&disk).unwrap();
+    db.execute("CREATE TABLE t (a INTEGER PRIMARY KEY, b TEXT)")
+        .unwrap();
+    let rows: Vec<_> = (0..25)
+        .map(|i| format!("({i}, 'text {}')", i * 5 % 8))
+        .collect();
+    db.execute(&format!("INSERT INTO t VALUES {}", rows.join(", ")))
+        .unwrap();
+    db.close().unwrap();
+    let start = |disk: &SimDisk| {
+        let other = open(disk).unwrap();
+        (
+            other,
+            Database::open_on(Box::new(disk.program(None))).unwrap(),
+        )
+    };
+    let count = |db: &mut Database| match db.execute("SELECT COUNT(*) FROM t").unwrap() {
+        QueryResult::Rows { rows, .. } => match rows[0][0] {
+            Value::Integer(count) => count,
+            _ => unreachable!(),
+        },
+        other => panic!("{other:?}"),
+    };
+
+    let whole = disk.fork();
+    let (other, mut db) = start(&whole);
+    let first = whole.operations();
+    let expected = query_with_little_memory(&mut db).unwrap();
+    let operations = whole.operations() - first;
+    assert!(
+        whole.temporary_blocks() > 200,
+        "{}",
+        whole.temporary_blocks()
+    );
+    drop((db, other));
+
+    let (left_behind, failed) = (AtomicU32::new(0), AtomicU32::new(0));
+    for_each_operation(operations * 4, |number| {
+        let fault = [Fault::Error, Fault::Full, Fault::Kill, Fault::Crash][(number % 4) as usize];
+        let case = format!("operation {}: {fault:?}", number / 4);
+        let disk = disk.fork();
+        let (mut other, mut db) = start(&disk);
+        disk.set_fault(disk.operations() + number / 4, fault);
+        let result = query_with_little_memory(&mut db);
+        failed.fetch_add(u32::from(result.is_err()), Ordering::Relaxed);
+        match fault {
+            Fault::Crash => {
+                drop((db, other));
+                for survival in [Survival::None, Survival::All, Survival::Sectors(number)] {
+                    let disk = disk.restart(survival);
+                    let mut db = open(&disk).unwrap();
+                    assert!(disk.sessions_with_temporary_files().is_empty(), "{case}");
+                    assert!([25, 26].contains(&count(&mut db)), "{case}");
+                }
+                return;
+            }
+            Fault::Kill => {
+                let files = disk.sessions_with_temporary_files().len();
+                left_behind.fetch_add(files as u32, Ordering::Relaxed);
+                drop(db);
+                db = Database::open_on(Box::new(disk.program(None))).unwrap();
+                assert!(disk.sessions_with_temporary_files().is_empty(), "{case}");
+            }
+            Fault::Error | Fault::Full => {
+                if let Ok(results) = &result {
+                    assert_eq!(*results, expected, "{case}");
+                }
+                // The session goes on, unless it was the commit that failed.
+                if db.pager.check_usable().is_err() {
+                    drop((db, other));
+                    other = open(&disk).unwrap();
+                    db = open(&disk).unwrap();
+                } else if db.in_transaction() {
+                    db.execute("ROLLBACK").unwrap();
+                }
+            }
+        }
+        // Everything works as before. The change may be there, but snapshots
+        // only have it once it has been synced, which the next commit does.
+        db.execute("INSERT INTO t VALUES (101, NULL)").unwrap();
+        db.execute("DELETE FROM t WHERE a >= 100").unwrap();
+        assert_eq!(count(&mut other), 25, "{case}");
+        assert_eq!(
+            query_with_little_memory(&mut db).unwrap(),
+            expected,
+            "{case}"
+        );
+        assert!(disk.sessions_with_temporary_files().is_empty(), "{case}");
+        drop((db, other));
+        assert!(!disk.has_folder(), "{case}");
+    });
+    let (left_behind, failed) = (left_behind.into_inner(), failed.into_inner());
+    assert!(
+        left_behind > 200 && u64::from(failed) > operations * 3,
+        "{left_behind}, {failed} of {operations}"
+    );
+}
