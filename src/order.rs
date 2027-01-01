@@ -611,7 +611,10 @@ pub fn can_fail<C>(expr: &Expr<C>) -> bool {
     let mut can_fail = match expr {
         Expr::Calculate(..) | Expr::Negate(_) | Expr::Cast(_) | Expr::Subquery(_) => true,
         Expr::Call(function, _) => {
-            matches!(function, Function::Abs | Function::Round | Function::Substr)
+            matches!(
+                function,
+                Function::Abs | Function::Round | Function::Substr | Function::ToTimestamp
+            )
         }
         Expr::Like { escape, .. } => escape.is_some(),
         _ => false,

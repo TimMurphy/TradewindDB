@@ -54,7 +54,10 @@ pub fn fits(value: &Value, data_type: DataType) -> bool {
             (Value::Integer(_), DataType::Integer)
                 | (Value::Real(_), DataType::Real)
                 | (Value::Text(_), DataType::Text)
+                | (Value::Blob(_), DataType::Blob)
                 | (Value::Boolean(_), DataType::Boolean)
+                | (Value::Date(_), DataType::Date)
+                | (Value::Timestamp(_), DataType::Timestamp)
         ),
     }
 }
@@ -200,7 +203,10 @@ pub fn can_cast(from: DataType, to: DataType) -> bool {
         || is_number(from) && is_number(to)
         || matches!(
             (from, to),
-            (DataType::Integer, DataType::Boolean) | (DataType::Boolean, DataType::Integer)
+            (DataType::Integer, DataType::Boolean)
+                | (DataType::Boolean, DataType::Integer)
+                | (DataType::Date, DataType::Timestamp)
+                | (DataType::Timestamp, DataType::Date)
         )
 }
 
@@ -208,6 +214,17 @@ pub fn cast(value: Value, data_type: DataType) -> Result<Value> {
     Ok(match (value, data_type) {
         (Value::Null, _) => Value::Null,
         (Value::Text(text), DataType::Text) => Value::Text(text),
+        // These have the same content.
+        (Value::Text(text), DataType::Blob) => Value::Blob(text.into_bytes().into()),
+        (Value::Blob(bytes), DataType::Text) => match String::from_utf8(bytes.into()) {
+            Ok(text) => Value::Text(text),
+            Err(_) => {
+                let message = "a BLOB that isn't UTF-8 can't be converted to TEXT";
+                return Err(Error::Arithmetic(message.into()));
+            }
+        },
+        (Value::Date(date), DataType::Timestamp) => Value::Timestamp(date.into()),
+        (Value::Timestamp(time), DataType::Date) => Value::Date(time.date()),
         (Value::Text(text), _) => parse(&text, data_type)?,
         (value, DataType::Text) => Value::Text(value.to_string()),
         (Value::Integer(integer), DataType::Real) => Value::Real(integer as f64),
@@ -257,7 +274,9 @@ fn parse(text: &str, data_type: DataType) -> Result<Value> {
         DataType::Real => parse_real(trimmed),
         DataType::Boolean if trimmed.eq_ignore_ascii_case("true") => Some(Value::Boolean(true)),
         DataType::Boolean if trimmed.eq_ignore_ascii_case("false") => Some(Value::Boolean(false)),
-        DataType::Boolean | DataType::Text => None,
+        DataType::Date => trimmed.parse().ok().map(Value::Date),
+        DataType::Timestamp => trimmed.parse().ok().map(Value::Timestamp),
+        DataType::Blob | DataType::Boolean | DataType::Text => None,
     };
     value.ok_or_else(|| {
         // It can be long.

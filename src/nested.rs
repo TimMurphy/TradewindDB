@@ -20,6 +20,7 @@ use crate::query::{self, Plan, Query, Row, Source};
 use crate::runs;
 use crate::scope::Scope;
 use crate::sql::ast::{Expr, From, Item, Kind, Name, OrderBy, Select, Subquery};
+use crate::time::{Date, Timestamp};
 use crate::value::{DataType, Exact, Value};
 
 /// A query in an expression, and what it has found so far.
@@ -94,6 +95,9 @@ impl PartialEq for Nested {
 pub fn sample(data_type: ExprType) -> Value {
     match data_type {
         Some(DataType::Text) => Value::Text(String::new()),
+        Some(DataType::Blob) => Value::Blob([].into()),
+        Some(DataType::Date) => Value::Date(Date::from_days(0).expect("it is in 1970")),
+        Some(DataType::Timestamp) => Value::Timestamp(Timestamp::EPOCH),
         Some(DataType::Boolean) => Value::Boolean(false),
         Some(DataType::Integer) => Value::Integer(0),
         Some(DataType::Real) => Value::Real(0.0),

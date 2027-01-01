@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use tradewinddb::{
-    Database, Error, FromValue, Interrupter, Prepared, QueryResult, Row, Rows, Value,
+    Database, Date, Error, FromValue, Interrupter, Prepared, QueryResult, Row, Rows, Timestamp,
+    Value,
 };
 
 /// A path for a test's database, deleted when dropped.
@@ -3582,4 +3583,235 @@ fn exact_numbers() {
         rows(&mut db, "SELECT price FROM t WHERE id = 7"),
         [[decimal("12.50")]]
     );
+}
+
+#[test]
+fn blobs_dates_and_times() {
+    let file = TempFile::new("times");
+    let mut db = file.open();
+    for (expr, expected) in [
+        ("X'00fF'", "X'00FF'"),
+        ("x''", "X''"),
+        ("X'01' || X'02' || X'0304'", "X'01020304'"),
+        ("LENGTH(X'0102')", "2"),
+        ("SUBSTR(X'010203', 2)", "X'0203'"),
+        ("SUBSTR(X'010203', 0, 2)", "X'01'"),
+        ("CAST('aé' AS BLOB)", "X'61C3A9'"),
+        ("CAST(' ' AS BLOB)", "X'20'"),
+        ("CAST(X'61C3A9' AS TEXT)", "aé"),
+        ("DATE '2027-01-31'", "2027-01-31"),
+        ("timestamp '2027-01-31'", "2027-01-31 00:00:00"),
+        (
+            "TIMESTAMP '2027-01-31T01:02:03.450Z'",
+            "2027-01-31 01:02:03.45",
+        ),
+        ("CAST(' 2027-01-31 ' AS DATE)", "2027-01-31"),
+        (
+            "CAST(DATE '2027-01-31' AS TIMESTAMP)",
+            "2027-01-31 00:00:00",
+        ),
+        ("CAST(TIMESTAMP '1969-12-31 23:59' AS DATE)", "1969-12-31"),
+        (
+            "CAST(TIMESTAMP '1969-12-31 23:59' AS TEXT)",
+            "1969-12-31 23:59:00",
+        ),
+        ("DATE '2027-02-28' + 1", "2027-03-01"),
+        ("1 + DATE '2028-02-28'", "2028-02-29"),
+        ("DATE '2027-01-01' - 1 - 1", "2026-12-30"),
+        ("DATE '2027-01-01' - DATE '2026-01-01' + 1", "366"),
+        ("2 * (DATE '2027-01-01' - DATE '2026-12-31')", "2"),
+        ("DATE '2027-01-01' + NULL", "NULL"),
+        ("NULL - DATE '2027-01-01'", "NULL"),
+        ("COALESCE(NULL - 1, DATE '2027-01-01')", "2027-01-01"),
+        ("COALESCE(DATE '2027-01-01' - NULL, 5)", "5"),
+        ("NULL || NULL || X'00'", "NULL"),
+        ("SUBSTR(NULL, 1, -1)", "NULL"),
+        ("CASE 'a' WHEN 'a' THEN X'00' END", "X'00'"),
+        ("EXTRACT(YEAR FROM DATE '2027-08-31')", "2027"),
+        ("EXTRACT(quarter FROM DATE '2027-08-31')", "3"),
+        ("EXTRACT(MONTH FROM DATE '2027-08-31')", "8"),
+        ("EXTRACT(DAY FROM DATE '2027-08-31')", "31"),
+        ("EXTRACT(DOW FROM DATE '2027-08-31')", "2"),
+        ("EXTRACT(DOY FROM DATE '2027-12-31')", "365"),
+        ("EXTRACT(HOUR FROM TIMESTAMP '1960-08-31 23:58:59.5')", "23"),
+        (
+            "EXTRACT(MINUTE FROM TIMESTAMP '1960-08-31 23:58:59.5')",
+            "58",
+        ),
+        (
+            "EXTRACT(SECOND FROM TIMESTAMP '1960-08-31 23:58:59.5')",
+            "59.500000",
+        ),
+        (
+            "EXTRACT(EPOCH FROM TIMESTAMP '1969-12-31 23:59:59.5')",
+            "-0.500000",
+        ),
+        ("EXTRACT(EPOCH FROM DATE '1970-01-02')", "86400.000000"),
+        ("EXTRACT(EPOCH FROM NULL)", "NULL"),
+        ("TO_TIMESTAMP(86400)", "1970-01-02 00:00:00"),
+        ("TO_TIMESTAMP(-0.5)", "1969-12-31 23:59:59.5"),
+        ("TO_TIMESTAMP(NULL)", "NULL"),
+        ("COALESCE(NULL, DATE '2027-01-01')", "2027-01-01"),
+    ] {
+        let found = value_of(&mut db, expr).unwrap_or_else(|e| panic!("{expr}: {e}"));
+        assert_eq!(found.to_string(), expected, "{expr}");
+    }
+    for condition in [
+        "X'01' < X'0100' AND X'FF' > X'01' AND X'01' = X'01'",
+        "DATE '2027-01-01' < DATE '2027-01-02'",
+        "TIMESTAMP '2027-01-01' = TIMESTAMP '2027-01-01 00:00'",
+        "DATE '2027-01-05' BETWEEN DATE '2027-01-01' AND DATE '2027-01-05'",
+        "CURRENT_TIMESTAMP = current_timestamp",
+        "CURRENT_DATE = CAST(CURRENT_TIMESTAMP AS DATE)",
+        "CURRENT_TIMESTAMP = (SELECT MAX(x.t) FROM (SELECT CURRENT_TIMESTAMP AS t) x)",
+    ] {
+        let found = value_of(&mut db, condition).unwrap();
+        assert_eq!(found, Value::Boolean(true), "{condition}");
+    }
+    for (expr, expected) in [
+        ("X'0'", "two digits for each byte"),
+        ("X'0g'", "two digits for each byte"),
+        ("X'00", "BLOB is not closed"),
+        ("DATE '2027-02-29'", "a DATE is written as"),
+        ("TIMESTAMP '2027-02-28 24:00'", "a TIMESTAMP is written as"),
+        ("CAST(X'FF' AS TEXT)", "isn't UTF-8"),
+        (
+            "CAST('2027-1-1' AS DATE)",
+            "'2027-1-1' can't be converted to DATE",
+        ),
+        ("CAST(1 AS DATE)", "INTEGER can't be converted to DATE"),
+        ("CAST(1 AS BLOB)", "INTEGER can't be converted to BLOB"),
+        ("X'00' || 'a'", "'||' needs BLOB, but was given TEXT"),
+        ("X'00' = 'a'", "BLOB can't be compared with TEXT"),
+        (
+            "DATE '2027-01-01' = '2027-01-01'",
+            "DATE can't be compared with TEXT",
+        ),
+        (
+            "DATE '2027-01-01' = TIMESTAMP '2027-01-01'",
+            "DATE can't be compared with TIMESTAMP",
+        ),
+        (
+            "DATE '2027-01-01' + 1.5",
+            "'+' needs a number, but was given DATE",
+        ),
+        (
+            "DATE '2027-01-01' * 2",
+            "'*' needs a number, but was given DATE",
+        ),
+        (
+            "1 - DATE '2027-01-01'",
+            "'-' needs a number, but was given DATE",
+        ),
+        ("DATE '9999-12-31' + 1", "9999-12-31 + 1 is out of range"),
+        ("DATE '2027-01-01' - 9223372036854775807", "is out of range"),
+        ("TO_TIMESTAMP(1000000000000)", "is out of range"),
+        (
+            "TO_TIMESTAMP(1e0)",
+            "TO_TIMESTAMP needs DECIMAL, but was given REAL",
+        ),
+        ("EXTRACT(HOUR FROM DATE '2027-01-01')", "a DATE has no HOUR"),
+        ("EXTRACT(HOUR FROM 5)", "EXTRACT needs DATE or TIMESTAMP"),
+        ("EXTRACT(WEEK FROM 5)", "expected one of YEAR, QUARTER"),
+        (
+            "LENGTH(5)",
+            "LENGTH needs TEXT or BLOB, but was given INTEGER",
+        ),
+    ] {
+        let error = value_of(&mut db, expr).unwrap_err().to_string();
+        assert!(error.contains(expected), "{expr}: {error}");
+    }
+
+    let QueryResult::Rows { columns, .. } = db
+        .execute("SELECT x'0aFF' , Date  '2027-01-31', CURRENT_date, EXTRACT(year from DATE '2027-01-31')")
+        .unwrap()
+    else {
+        panic!("no rows");
+    };
+    let expected = [
+        "x'0aFF'",
+        "Date '2027-01-31'",
+        "CURRENT_date",
+        "EXTRACT(year from DATE '2027-01-31')",
+    ];
+    assert_eq!(columns, expected);
+
+    // These are still names, unlike CURRENT_DATE.
+    db.execute_script(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, date DATE, timestamp TIMESTAMP, blob BLOB);
+         CREATE INDEX by_date ON t (date);
+         CREATE UNIQUE INDEX by_blob ON t (blob)",
+    )
+    .unwrap();
+    assert!(db.execute("CREATE TABLE u (current_date DATE)").is_err());
+    let insert = Prepared::new("INSERT INTO t VALUES (?, ?, ?, ?)").unwrap();
+    let time: Timestamp = "2027-01-02 03:04:05.678901".parse().unwrap();
+    for id in 0..30 {
+        let date = Date::from_days(20_000 - id).unwrap();
+        let bytes: Vec<u8> = vec![id as u8; 1 + 300 * id as usize % 900];
+        let values = [id.into(), date.into(), time.into(), bytes.into()];
+        db.execute_with(&insert, &values).unwrap();
+    }
+    for bad in ["'2027-01-01'", "1", "TIMESTAMP '2027-01-01'", "X'00'"] {
+        let result = db.execute(&format!("INSERT INTO t (id, date) VALUES (99, {bad})"));
+        assert!(matches!(result, Err(Error::Type(_))), "{bad}: {result:?}");
+    }
+    let result = db.execute("INSERT INTO t (id, blob) VALUES (99, X'00')");
+    assert!(matches!(result, Err(Error::Constraint(_))), "{result:?}");
+    drop(db);
+    let mut db = file.open();
+    let sql =
+        "SELECT id, blob, timestamp, date FROM t WHERE date BETWEEN ? - 1 AND ? ORDER BY date";
+    let date = Date::from_days(19_995).unwrap();
+    for row in db.query(sql, &[date.into(), date.into()]).unwrap() {
+        let row = row.unwrap();
+        let id: i64 = row.get(0).unwrap();
+        let found: Date = row.get("date").unwrap();
+        assert_eq!(i64::from(found.days()), 20_000 - id);
+        assert_eq!(row.get::<Timestamp>("timestamp").unwrap(), time);
+        assert_eq!(row.get::<Vec<u8>>("blob").unwrap()[0], id as u8);
+        assert!(row.get::<String>("blob").is_err() && row.get::<Date>("blob").is_err());
+    }
+    let plan = rows(
+        &mut db,
+        "EXPLAIN SELECT id FROM t WHERE date > DATE '2024-10-01' + 1",
+    );
+    assert!(format!("{plan:?}").contains("by_date"), "{plan:?}");
+    let found = rows(
+        &mut db,
+        "SELECT id FROM t WHERE blob = X'00' OR date = DATE '2024-10-03'",
+    );
+    assert_eq!(found, [[int(0)], [int(1)]]);
+    let sql = "SELECT MIN(date), MAX(blob), COUNT(DISTINCT timestamp) FROM t WHERE id < 3";
+    let expected = [
+        Date::from_days(19_998).unwrap().into(),
+        vec![2u8; 601].into(),
+        int(1),
+    ];
+    assert_eq!(rows(&mut db, sql), [expected]);
+
+    // The time is that of each run, not of when the statement was parsed.
+    let before = Timestamp::now();
+    let now = Prepared::new("SELECT CURRENT_TIMESTAMP, id FROM t WHERE id < ?").unwrap();
+    std::thread::sleep(Duration::from_millis(2));
+    let mut times = Vec::new();
+    for _ in 0..2 {
+        let QueryResult::Rows { rows, .. } = db.execute_with(&now, &[int(2)]).unwrap() else {
+            panic!("no rows");
+        };
+        assert_eq!(rows[0][0], rows[1][0]);
+        times.push(Timestamp::from_value(&rows[0][0]).unwrap());
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(before < times[0] && times[0] < times[1] && times[1] < Timestamp::now());
+    db.execute_script(
+        "INSERT INTO t (id, timestamp) VALUES (40, CURRENT_TIMESTAMP);
+         UPDATE t SET date = CURRENT_DATE WHERE id = 40",
+    )
+    .unwrap();
+    let sql = "SELECT id FROM t WHERE date = CURRENT_DATE AND timestamp <= CURRENT_TIMESTAMP";
+    // Unless midnight was between the two.
+    assert!(rows(&mut db, sql).len() <= 1);
+    let found = db.query("SELECT CURRENT_DATE", &[]).unwrap().next();
+    assert!(found.unwrap().unwrap().get::<Date>(0).unwrap() >= times[0].date());
 }

@@ -9,7 +9,8 @@ use crate::sql;
 use crate::sql::ast::{
     Cast, Command, Expr, NewRows, Select, Statement, Subquery, map_items, map_list,
 };
-use crate::value::{Exact, Value};
+use crate::time::Timestamp;
+use crate::value::{DataType, Exact, Value};
 
 /// An SQL statement that has been parsed, to be run any number of times with
 /// [`Database::execute_with`](crate::Database::execute_with).
@@ -66,7 +67,7 @@ impl Prepared {
 }
 
 pub(crate) fn has_rows(command: &Command) -> bool {
-    let Command::Statement(statement) = command else {
+    let (Command::Statement(statement) | Command::Timed(statement)) = command else {
         return false;
     };
     match statement {
@@ -116,7 +117,7 @@ impl private::Sql for &Prepared {
         // Also without parameters, because subqueries keep what they have found,
         // which is only right for one run.
         match self.command.clone() {
-            Command::Statement(statement) => {
+            Command::Statement(statement) | Command::Timed(statement) => {
                 insert_into_statement(statement, values).map(Command::Statement)
             }
             command => Ok(command),
@@ -148,6 +149,17 @@ fn insert_values(command: Command, parameters: usize, values: &[Value]) -> Resul
         Command::Statement(statement) if parameters > 0 => {
             insert_into_statement(statement, values).map(Command::Statement)
         }
+        command => insert_time(command, values),
+    }
+}
+
+/// Puts the current time where the command uses it, and the values where it has
+/// parameters. To be called right before it runs.
+pub(crate) fn insert_time(command: Command, values: &[Value]) -> Result<Command> {
+    match command {
+        Command::Timed(statement) => {
+            insert_into_statement(statement, values).map(Command::Statement)
+        }
         command => Ok(command),
     }
 }
@@ -163,6 +175,7 @@ pub(crate) fn insert_into_query(
     Inserter {
         values,
         types,
+        now: Timestamp::EPOCH,
         count: 0,
         keep: true,
     }
@@ -173,6 +186,8 @@ struct Inserter<'v> {
     values: &'v [Value],
     /// Empty if they aren't known.
     types: &'v [ExprType],
+    /// The same for the whole statement.
+    now: Timestamp,
     /// How many parameters have been replaced.
     count: usize,
     /// Whether subqueries without parameters stay the same, rather than start again.
@@ -200,6 +215,10 @@ impl Inserter<'_> {
                     (value, _) => Expr::Literal(Exact(value.clone())),
                 })
             }
+            Expr::Now(data_type) => Ok(Expr::Literal(Exact(match data_type {
+                DataType::Date => Value::Date(self.now.date()),
+                _ => Value::Timestamp(self.now),
+            }))),
             Expr::Subquery(subquery) => self.subquery(subquery),
             expr => expr.map_children(&mut Ok, &mut |operand| self.expr(operand)),
         }
@@ -223,6 +242,7 @@ fn insert_into_statement(statement: Statement, values: &[Value]) -> Result<State
     let mut inserter = Inserter {
         values,
         types: &[],
+        now: Timestamp::now(),
         count: 0,
         keep: false,
     };

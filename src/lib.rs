@@ -47,6 +47,7 @@ mod sql;
 mod storage;
 #[cfg(test)]
 mod testing;
+mod time;
 mod value;
 
 use std::path::Path;
@@ -58,6 +59,7 @@ pub use exec::QueryResult;
 pub use interrupt::Interrupter;
 pub use prepared::{Prepared, Sql};
 pub use rows::{Column, Row, Rows};
+pub use time::{Date, Timestamp};
 pub use value::{DataType, Digits, FromValue, Value};
 
 use catalog::Catalog;
@@ -411,9 +413,12 @@ impl Database {
         let sequence = Sequence::new(self);
         commands.into_iter().try_for_each(|(command, part)| {
             let first = std::cell::Cell::new(Some(command));
-            let result = sequence.db.execute_command(&|| match first.take() {
-                Some(command) => Ok(command),
-                None => sql::parse(&sql[part.clone()]).map(|(command, _)| command),
+            let result = sequence.db.execute_command(&|| {
+                let command = match first.take() {
+                    Some(command) => command,
+                    None => sql::parse(&sql[part.clone()])?.0,
+                };
+                prepared::insert_time(command, &[])
             });
             result.map(|_| ())
         })
@@ -600,6 +605,7 @@ impl Database {
             )),
             Command::Statement(statement) if open => self.run_statement(statement),
             Command::Statement(statement) => self.run_alone(statement, again),
+            Command::Timed(_) => unreachable!("the time has been inserted"),
         }
     }
 

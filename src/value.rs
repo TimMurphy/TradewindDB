@@ -5,6 +5,7 @@ use std::hash::{Hash, Hasher};
 use crate::decimal::Decimal;
 use crate::error::{Error, Result};
 use crate::number;
+use crate::time::{Date, Timestamp};
 
 /// The type of a column.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16,7 +17,12 @@ pub enum DataType {
     /// don't, other than that no number can have more than 38.
     Decimal(Option<Digits>),
     Text,
+    /// Any bytes.
+    Blob,
     Boolean,
+    Date,
+    /// A point in time, in UTC and with microseconds.
+    Timestamp,
 }
 
 /// How many digits a `DECIMAL` can have.
@@ -38,7 +44,10 @@ impl fmt::Display for DataType {
                 return write!(f, "DECIMAL({precision}, {scale})");
             }
             DataType::Text => "TEXT",
+            DataType::Blob => "BLOB",
             DataType::Boolean => "BOOLEAN",
+            DataType::Date => "DATE",
+            DataType::Timestamp => "TIMESTAMP",
         })
     }
 }
@@ -56,7 +65,10 @@ pub enum Value {
     Real(f64),
     Decimal(Decimal),
     Text(String),
+    Blob(Box<[u8]>),
     Boolean(bool),
+    Date(Date),
+    Timestamp(Timestamp),
 }
 
 impl PartialEq for Value {
@@ -67,7 +79,10 @@ impl PartialEq for Value {
             (Value::Real(a), Value::Real(b)) => a.total_cmp(b).is_eq() || a == b,
             (Value::Decimal(a), Value::Decimal(b)) => a == b,
             (Value::Text(a), Value::Text(b)) => a == b,
+            (Value::Blob(a), Value::Blob(b)) => a == b,
             (Value::Boolean(a), Value::Boolean(b)) => a == b,
+            (Value::Date(a), Value::Date(b)) => a == b,
+            (Value::Timestamp(a), Value::Timestamp(b)) => a == b,
             _ => false,
         }
     }
@@ -85,7 +100,10 @@ impl Hash for Value {
             Value::Real(r) => (r + 0.0).to_bits().hash(state),
             Value::Decimal(d) => d.hash(state),
             Value::Text(s) => s.hash(state),
+            Value::Blob(bytes) => bytes.hash(state),
             Value::Boolean(b) => b.hash(state),
+            Value::Date(date) => date.hash(state),
+            Value::Timestamp(time) => time.hash(state),
         }
     }
 }
@@ -123,7 +141,10 @@ impl Value {
             Value::Real(_) => Some(DataType::Real),
             Value::Decimal(_) => Some(DataType::Decimal(None)),
             Value::Text(_) => Some(DataType::Text),
+            Value::Blob(_) => Some(DataType::Blob),
             Value::Boolean(_) => Some(DataType::Boolean),
+            Value::Date(_) => Some(DataType::Date),
+            Value::Timestamp(_) => Some(DataType::Timestamp),
         }
     }
 
@@ -139,7 +160,10 @@ impl Value {
             (Value::Decimal(a), b) => compare_decimal(a, b),
             (a, Value::Decimal(b)) => compare_decimal(b, a).map(Ordering::reverse),
             (Value::Text(a), Value::Text(b)) => Some(a.cmp(b)),
+            (Value::Blob(a), Value::Blob(b)) => Some(a.cmp(b)),
             (Value::Boolean(a), Value::Boolean(b)) => Some(a.cmp(b)),
+            (Value::Date(a), Value::Date(b)) => Some(a.cmp(b)),
+            (Value::Timestamp(a), Value::Timestamp(b)) => Some(a.cmp(b)),
             _ => None,
         }
     }
@@ -168,6 +192,13 @@ impl fmt::Display for Value {
             Value::Real(r) => write!(f, "{r:?}"),
             Value::Decimal(d) => write!(f, "{d}"),
             Value::Text(s) => f.write_str(s),
+            Value::Blob(bytes) => {
+                f.write_str("X'")?;
+                bytes.iter().try_for_each(|byte| write!(f, "{byte:02X}"))?;
+                f.write_str("'")
+            }
+            Value::Date(date) => write!(f, "{date}"),
+            Value::Timestamp(time) => write!(f, "{time}"),
             Value::Boolean(true) => f.write_str("TRUE"),
             Value::Boolean(false) => f.write_str("FALSE"),
         }
@@ -183,6 +214,30 @@ impl From<&str> for Value {
 impl From<String> for Value {
     fn from(text: String) -> Value {
         Value::Text(text)
+    }
+}
+
+impl From<&[u8]> for Value {
+    fn from(bytes: &[u8]) -> Value {
+        Value::Blob(bytes.into())
+    }
+}
+
+impl From<Vec<u8>> for Value {
+    fn from(bytes: Vec<u8>) -> Value {
+        Value::Blob(bytes.into())
+    }
+}
+
+impl From<Date> for Value {
+    fn from(date: Date) -> Value {
+        Value::Date(date)
+    }
+}
+
+impl From<Timestamp> for Value {
+    fn from(time: Timestamp) -> Value {
+        Value::Timestamp(time)
     }
 }
 
@@ -284,6 +339,39 @@ impl FromValue<'_> for f64 {
                 _ => Err(Error::Type(format!("{i} doesn't fit f64"))),
             },
             _ => Err(wrong_type(value, "a number")),
+        }
+    }
+}
+
+impl<'v> FromValue<'v> for &'v [u8] {
+    fn from_value(value: &'v Value) -> Result<&'v [u8]> {
+        match value {
+            Value::Blob(bytes) => Ok(bytes),
+            _ => Err(wrong_type(value, "a BLOB")),
+        }
+    }
+}
+
+impl FromValue<'_> for Vec<u8> {
+    fn from_value(value: &Value) -> Result<Vec<u8>> {
+        <&[u8]>::from_value(value).map(<[u8]>::to_vec)
+    }
+}
+
+impl FromValue<'_> for Date {
+    fn from_value(value: &Value) -> Result<Date> {
+        match value {
+            Value::Date(date) => Ok(*date),
+            _ => Err(wrong_type(value, "a date")),
+        }
+    }
+}
+
+impl FromValue<'_> for Timestamp {
+    fn from_value(value: &Value) -> Result<Timestamp> {
+        match value {
+            Value::Timestamp(time) => Ok(*time),
+            _ => Err(wrong_type(value, "a timestamp")),
         }
     }
 }
