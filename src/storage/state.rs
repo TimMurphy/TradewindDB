@@ -12,7 +12,13 @@
 //! first session to open a database writes it from what is in the logs.
 //!
 //! Before the slots, the file has magic bytes, so that another program's file
-//! isn't taken for it.
+//! isn't taken for it, and the version of the rules by which sessions share the
+//! database. Those with different ones can't have it open at the same time.
+//! For them to find that out, this start of the file, [`Lock::Gate`] and
+//! [`Lock::Open`] have to stay as they are in every version.
+//!
+//! [`Lock::Gate`]: super::disk::Lock::Gate
+//! [`Lock::Open`]: super::disk::Lock::Open
 
 use std::io;
 
@@ -25,6 +31,15 @@ const FIELDS: usize = 26;
 const SLOT: usize = FIELDS * 8 + 4;
 
 pub const MAGIC: &[u8; 8] = b"TRADEWST";
+
+/// Has to change with anything that sessions have to agree on: the files in the
+/// lock folder, when which lock is taken, the formats of the logs and of the
+/// main file, and what a commit has to keep up to date. The first version
+/// had its slots right after the magic bytes, and no number.
+const VERSION: u32 = 2;
+
+/// The magic bytes, the version, and a checksum of both.
+const START: usize = MAGIC.len() + 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LogStatus {
@@ -98,6 +113,16 @@ pub struct State {
     /// How much of the current log is known to be synced, at least.
     pub synced_length: u64,
     pub logs: [LogState; 2],
+}
+
+/// What the file starts with.
+fn start() -> [u8; START] {
+    let mut start = [0; START];
+    start[..8].copy_from_slice(MAGIC);
+    start[8..12].copy_from_slice(&VERSION.to_le_bytes());
+    let checksum = crc32c(&[&start[..12]]);
+    start[12..].copy_from_slice(&checksum.to_le_bytes());
+    start
 }
 
 impl State {
@@ -195,28 +220,43 @@ impl State {
         (state.sequence > 0).then_some(state)
     }
 
+    /// Whether the sessions that have the database open share it in the same
+    /// way as this version. To be called with [`Lock::Gate`] while somebody has
+    /// [`Lock::Open`], because the file then has its start.
+    ///
+    /// [`Lock::Gate`]: super::disk::Lock::Gate
+    /// [`Lock::Open`]: super::disk::Lock::Open
+    pub fn is_shared_by_this_version(disk: &mut dyn Disk) -> io::Result<bool> {
+        let mut found = [0; START];
+        if disk.length(FileId::State)? < START as u64 {
+            return Ok(false);
+        }
+        disk.read(FileId::State, 0, &mut found)?;
+        Ok(found == start())
+    }
+
     /// Reads the newest state. Returns `None` if there is none, or, unless
     /// the caller holds the lock for commits, if it was being changed.
     pub fn read(disk: &mut dyn Disk) -> io::Result<Option<State>> {
-        let mut file = [0; MAGIC.len() + 2 * SLOT];
+        let mut file = [0; START + 2 * SLOT];
         let length = disk.length(FileId::State)?.min(file.len() as u64) as usize;
         disk.read(FileId::State, 0, &mut file[..length])?;
-        let states = file[MAGIC.len()..].chunks(SLOT).filter_map(State::decode);
+        let states = file[START..].chunks(SLOT).filter_map(State::decode);
         Ok(states.max_by_key(|state| state.sequence))
     }
 
     /// Writes the state over the older of the two slots.
     pub fn write(&self, disk: &mut dyn Disk) -> io::Result<()> {
-        let slot = MAGIC.len() as u64 + self.sequence % 2 * SLOT as u64;
+        let slot = START as u64 + self.sequence % 2 * SLOT as u64;
         disk.write(FileId::State, slot, &self.encode())
     }
 
     /// Replaces the whole file, whatever it has. Nobody else may be using it.
     pub fn write_first(&self, disk: &mut dyn Disk) -> io::Result<()> {
         disk.truncate(FileId::State, 0)?;
-        let mut file = MAGIC.to_vec();
-        file.resize(MAGIC.len() + 2 * SLOT, 0);
-        let slot = MAGIC.len() + (self.sequence % 2) as usize * SLOT;
+        let mut file = start().to_vec();
+        file.resize(START + 2 * SLOT, 0);
+        let slot = START + (self.sequence % 2) as usize * SLOT;
         file[slot..slot + SLOT].copy_from_slice(&self.encode());
         disk.write(FileId::State, 0, &file)
     }

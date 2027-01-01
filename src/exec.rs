@@ -74,6 +74,7 @@ fn insert(
     columns: Option<Vec<String>>,
     rows: Vec<Vec<Expr>>,
 ) -> Result<QueryResult> {
+    table.check_writable()?;
     // The index in the table of each value in VALUES.
     let targets = match columns {
         None => (0..table.columns.len()).collect(),
@@ -161,6 +162,7 @@ fn update(
     assignments: Vec<(String, Expr)>,
     filter: Option<Expr>,
 ) -> Result<QueryResult> {
+    table.check_writable()?;
     let mut bound: Vec<(usize, Expr<usize>)> = Vec::with_capacity(assignments.len());
     for (name, value) in assignments {
         let index = table.column_index(&name)?;
@@ -202,6 +204,7 @@ fn delete(
     table: &Table,
     filter: Option<Expr>,
 ) -> Result<QueryResult> {
+    table.check_writable()?;
     let mut ids = Vec::new();
     scan(pager, changes, table, filter, |id, _| {
         ids.push(id);

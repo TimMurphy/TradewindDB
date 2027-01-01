@@ -775,9 +775,14 @@ fn a_version_1_log_is_recovered() {
         }
     }
 
-    // Whatever goes wrong during the upgrade, and whenever the program is then
-    // killed, nothing is lost, and what is committed after it doesn't end up
-    // in the old log.
+    check_interrupted_upgrades(old, &states[3]);
+}
+
+/// Whatever goes wrong during the upgrade, and whenever the program is then
+/// killed, nothing is lost, and an older program can't open the file any more
+/// once there is something that it would miss. `old` makes a disk with an older
+/// database, which has a log and the table `a`.
+fn check_interrupted_upgrades(old: impl Fn() -> SimDisk, expected: &Contents) {
     let mut random = Random::new(17);
     let mut second_log = 0;
     for operation in 0..28 {
@@ -786,14 +791,14 @@ fn a_version_1_log_is_recovered() {
             disk.set_fault(operation, Fault::Error);
             let mut committed = false;
             if let Ok(mut db) = open(&disk) {
-                assert_eq!(contents(&mut db), states[3]);
+                assert_eq!(contents(&mut db), *expected);
+                // By now an older program has to refuse the database.
+                assert_eq!(disk.content(FileId::Main)[8], 5);
                 disk.set_fault(disk.operations() + crash, Fault::Crash);
                 committed = db.execute("CREATE TABLE b (id INTEGER)").is_ok();
             }
             if in_use(&disk, FileId::Log2) {
-                // An older program would miss this log, so it has to refuse
-                // the database by now.
-                assert_eq!(disk.content(FileId::Main)[8], 4);
+                assert_eq!(disk.content(FileId::Main)[8], 5);
                 second_log += 1;
             }
             for _ in 0..6 {
@@ -802,12 +807,61 @@ fn a_version_1_log_is_recovered() {
                 let disk = disk.restart(Survival::Writes(seed));
                 let mut db = open(&disk).unwrap_or_else(|e| panic!("{case}: {e}"));
                 let found = contents(&mut db);
-                assert_eq!(found[0], states[3][0], "{case}");
+                assert_eq!(found[0], expected[0], "{case}");
                 assert!(found[1].is_some() || !committed, "{case}");
             }
         }
     }
     assert!(second_log > 0);
+}
+
+/// Version 4 differs only in its number, which is also in the log, in every
+/// copy of page 0.
+#[test]
+fn version_4_files_are_upgraded() {
+    let disk = SimDisk::new();
+    let mut db = open(&disk).unwrap();
+    db.execute("CREATE TABLE a (id INTEGER NOT NULL, name TEXT)")
+        .unwrap();
+    db.close().unwrap();
+    let mut db = open(&disk).unwrap();
+    // Enough for new pages, whose number is in page 0.
+    let Step::Commit(statements) = insert("a", 0..10, 900) else {
+        unreachable!()
+    };
+    db.execute(&statements[0]).unwrap();
+    let expected = contents(&mut db);
+    disk.set_fault(disk.operations(), Fault::Crash);
+    drop(db);
+    disk.revive();
+    let mut main = disk.content(FileId::Main);
+    let mut log = disk.content(FileId::Log);
+    main[8] = 4;
+    seal(0, main.first_chunk_mut().unwrap());
+    let mut headers = 0;
+    for frame in log[44..].as_chunks_mut::<{ 36 + PAGE_SIZE }>().0 {
+        let (header, page) = frame.split_at_mut(36);
+        if header[..4] == [0; 4] && page[..8] == *b"TRADEWND" {
+            assert_eq!(page[8], 5);
+            page[8] = 4;
+            seal(0, page.first_chunk_mut().unwrap());
+            let checksum = crc32c(&[&header[..32], page]);
+            header[32..].copy_from_slice(&checksum.to_le_bytes());
+            headers += 1;
+        }
+    }
+    assert!(headers > 0);
+    let old = || SimDisk::with_content(main.clone(), log.clone(), Vec::new());
+
+    let disk = old();
+    let mut db = open(&disk).unwrap();
+    assert_eq!(contents(&mut db), expected);
+    db.close().unwrap();
+    // The log's copy of the header must not bring the old number back.
+    assert_eq!(disk.content(FileId::Main)[8], 5);
+    assert_eq!(contents(&mut open(&disk).unwrap()), expected);
+
+    check_interrupted_upgrades(old, &expected);
 }
 
 /// Version 2 differs only in lacking the last fields of the header.
@@ -830,7 +884,7 @@ fn version_2_files_are_upgraded() {
     db.execute("CREATE TABLE b (id INTEGER NOT NULL, name TEXT)")
         .unwrap();
     db.close().unwrap();
-    assert_eq!(disk.content(FileId::Main)[8], 4);
+    assert_eq!(disk.content(FileId::Main)[8], 5);
     assert_eq!(
         contents(&mut open(&disk).unwrap()),
         [Some(vec![1]), Some(vec![])]

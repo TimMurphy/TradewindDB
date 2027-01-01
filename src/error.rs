@@ -11,8 +11,8 @@ pub enum Error {
     /// The operating system reported a failure at the very end of a commit, so
     /// the changes may have been saved or not. Reopen the database to find out.
     Uncertain(io::Error),
-    /// An older version of TradewindDB, which can't share it, has the file
-    /// open.
+    /// Another version of TradewindDB, which can't share it with this one, has
+    /// the file open.
     Locked,
     /// Another transaction changed the same row, or created a table with the
     /// same name, so this one was undone. It has to be run again from its
@@ -60,7 +60,7 @@ impl fmt::Display for Error {
             ),
             Error::Locked => write!(
                 f,
-                "the database is open in an older version of TradewindDB, which can't share it"
+                "the database is open in another version of TradewindDB, which can't share it"
             ),
             Error::Conflict(m) => write!(f, "{m}; run the transaction again"),
             Error::Timeout => write!(

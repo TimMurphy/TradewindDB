@@ -3,8 +3,13 @@
 //! The catalog is a B+tree of rows. A table is a row with its name and root
 //! page, followed by a row for each column with its name, type and whether it
 //! is `NOT NULL`. Being spread over rows, a definition can be any size.
+//!
+//! An index is a row somewhere after its table, with its name or `NULL`, the
+//! root pages of the table and of the index, whether it is unique, and how far
+//! it has been built. A row for each of its columns follows, with the column's
+//! position in the table.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::changes::{self, TableId};
 use crate::error::{Error, Result};
@@ -18,9 +23,34 @@ pub struct Table {
     pub name: String,
     pub id: TableId,
     pub columns: Vec<Column>,
+    pub indexes: Vec<Index>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Index {
+    /// `None` if it belongs to a primary key or a `UNIQUE` of its table.
+    pub name: Option<String>,
+    pub root: PageNo,
+    /// The positions of its columns in the table.
+    pub columns: Vec<usize>,
+    pub unique: bool,
+    /// While it is being built, the id of the last row that was looked at.
+    /// Those after it aren't in the index yet. `None` if it is finished.
+    pub built_to: Option<u64>,
 }
 
 impl Table {
+    /// Fails if changing the rows would leave an index out of date.
+    pub fn check_writable(&self) -> Result<()> {
+        if !self.indexes.is_empty() {
+            return Err(Error::Semantic(format!(
+                "table '{}' has an index, which this version can't keep up to date",
+                self.name
+            )));
+        }
+        Ok(())
+    }
+
     pub fn column_index(&self, name: &str) -> Result<usize> {
         self.columns
             .iter()
@@ -52,15 +82,18 @@ impl Catalog {
             pager.commit()?;
         }
 
-        let mut tables = Vec::new();
+        let mut tables: Vec<Table> = Vec::new();
+        // Each with the root page of its table.
+        let mut indexes: Vec<(TableId, Index)> = Vec::new();
         let root = pager.catalog_root();
         let mut cursor = Cursor::<u64>::new(pager, root)?;
         while let Some((_, entry)) = cursor.next(pager)? {
             match row::decode(entry)?.as_slice() {
                 [Value::Text(name), Value::Integer(root)] => tables.push(Table {
                     name: name.clone(),
-                    id: TableId::Stored(PageNo::try_from(*root).map_err(|_| damaged())?),
+                    id: TableId::Stored(decode_root(*root)?),
                     columns: Vec::new(),
+                    indexes: Vec::new(),
                 }),
                 [
                     Value::Text(name),
@@ -74,8 +107,47 @@ impl Catalog {
                         not_null: *not_null,
                     });
                 }
+                [
+                    name @ (Value::Text(_) | Value::Null),
+                    Value::Integer(table),
+                    Value::Integer(root),
+                    Value::Boolean(unique),
+                    built_to @ (Value::Integer(_) | Value::Null),
+                ] => {
+                    let index = Index {
+                        name: match name {
+                            Value::Text(name) => Some(name.clone()),
+                            _ => None,
+                        },
+                        root: decode_root(*root)?,
+                        columns: Vec::new(),
+                        unique: *unique,
+                        built_to: match built_to {
+                            Value::Integer(row) => Some(row.cast_unsigned()),
+                            _ => None,
+                        },
+                    };
+                    indexes.push((TableId::Stored(decode_root(*table)?), index));
+                }
+                [Value::Integer(column)] => {
+                    let (_, index) = indexes.last_mut().ok_or_else(damaged)?;
+                    let column = usize::try_from(*column).map_err(|_| damaged())?;
+                    index.columns.push(column);
+                }
                 _ => return Err(damaged()),
             }
+        }
+        let mut names = HashSet::new();
+        for (id, index) in indexes {
+            let mut tables = tables.iter_mut();
+            let table = tables.find(|table| table.id == id).ok_or_else(damaged)?;
+            let has_columns =
+                !index.columns.is_empty() && index.columns.iter().all(|&i| i < table.columns.len());
+            let is_new = index.name.iter().all(|name| names.insert(name.clone()));
+            if !has_columns || !is_new {
+                return Err(damaged());
+            }
+            table.indexes.push(index);
         }
         let tables = tables.into_iter().map(|t| (t.name.clone(), t)).collect();
         Ok(Catalog {
@@ -184,6 +256,7 @@ impl Catalog {
             name: name.clone(),
             id: TableId::New(self.uncommitted.len()),
             columns,
+            indexes: Vec::new(),
         };
         self.uncommitted.push(name.clone());
         self.tables.insert(name, table);
@@ -215,6 +288,32 @@ fn encode_table(name: &str, root: PageNo, columns: &[Column]) -> Result<Vec<Vec<
     Ok(entries)
 }
 
+/// The rows of the catalog that define an index. `table` is the root page of
+/// its table.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "for indexes, which can't be created yet")
+)]
+fn encode_index(table: PageNo, index: &Index) -> Result<Vec<Vec<u8>>> {
+    let mut entries = vec![row::encode(&[
+        index.name.clone().map_or(Value::Null, Value::Text),
+        Value::Integer(i64::from(table)),
+        Value::Integer(i64::from(index.root)),
+        Value::Boolean(index.unique),
+        index
+            .built_to
+            .map_or(Value::Null, |row| Value::Integer(row.cast_signed())),
+    ])?];
+    for &column in &index.columns {
+        entries.push(row::encode(&[Value::Integer(column as i64)])?);
+    }
+    Ok(entries)
+}
+
+fn decode_root(root: i64) -> Result<PageNo> {
+    PageNo::try_from(root).map_err(|_| damaged())
+}
+
 fn encode_type(data_type: DataType) -> i64 {
     match data_type {
         DataType::Integer => 1,
@@ -234,4 +333,130 @@ fn decode_type(code: i64) -> Result<DataType> {
 
 fn damaged() -> Error {
     Error::corrupt("the catalog is damaged")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Database;
+    use crate::testing::sim_disk::SimDisk;
+
+    /// A database with the tables `a` and `b`, which have two columns each, and
+    /// their root pages.
+    fn disk_with_tables() -> (SimDisk, [PageNo; 2]) {
+        let disk = SimDisk::new();
+        let mut db = Database::open_on(Box::new(disk.clone())).unwrap();
+        for name in ["a", "b"] {
+            db.execute(&format!("CREATE TABLE {name} (x INTEGER, y TEXT)"))
+                .unwrap();
+        }
+        db.execute("INSERT INTO a VALUES (1, 'one')").unwrap();
+        db.close().unwrap();
+        let mut pager = open(&disk);
+        let catalog = Catalog::load(&mut pager).unwrap();
+        let root = |name| match catalog.tables[name].id {
+            TableId::Stored(root) => root,
+            TableId::New(_) => unreachable!(),
+        };
+        let roots = [root("a"), root("b")];
+        (disk, roots)
+    }
+
+    fn open(disk: &SimDisk) -> Pager {
+        let mut pager = Pager::open(Box::new(disk.clone())).unwrap();
+        pager.begin().unwrap();
+        pager
+    }
+
+    /// Adds these rows to the catalog.
+    fn append(disk: &SimDisk, entries: &[Vec<u8>]) {
+        let mut pager = open(disk);
+        pager.start_writing().unwrap();
+        let root = pager.catalog_root();
+        changes::append(&mut pager, root, entries).unwrap();
+        pager.schema_changed();
+        pager.commit().unwrap();
+        pager.close().unwrap();
+    }
+
+    fn index(name: Option<&str>, root: PageNo, columns: &[usize]) -> Index {
+        Index {
+            name: name.map(String::from),
+            root,
+            columns: columns.to_vec(),
+            unique: false,
+            built_to: None,
+        }
+    }
+
+    #[test]
+    fn indexes_are_found_again() {
+        let (disk, [a, b]) = disk_with_tables();
+        let of_a = || {
+            let primary = Index {
+                unique: true,
+                ..index(None, 20, &[1, 0])
+            };
+            let unfinished = Index {
+                built_to: Some(u64::MAX),
+                ..index(Some("i"), 21, &[0])
+            };
+            [primary, unfinished, index(None, 22, &[1])]
+        };
+        let of_b = || [index(Some("j"), 23, &[1])];
+        // Those of one table don't have to be next to each other.
+        let [first, second, third] = of_a();
+        let [other] = of_b();
+        for (table, index) in [(a, first), (b, other), (a, second), (a, third)] {
+            append(&disk, &encode_index(table, &index).unwrap());
+        }
+
+        let mut pager = open(&disk);
+        let catalog = Catalog::load(&mut pager).unwrap();
+        assert_eq!(catalog.tables["a"].indexes, of_a());
+        assert_eq!(catalog.tables["b"].indexes, of_b());
+        pager.close().unwrap();
+
+        // The table can be read, but not changed without its indexes.
+        let mut db = Database::open_on(Box::new(disk)).unwrap();
+        db.execute("SELECT * FROM a").unwrap();
+        for sql in [
+            "INSERT INTO a VALUES (2, 'two')",
+            "UPDATE a SET x = 2",
+            "DELETE FROM a",
+        ] {
+            let error = db.execute(sql).unwrap_err().to_string();
+            assert!(error.contains("has an index"), "{error}");
+        }
+        db.execute("CREATE TABLE c (x INTEGER)").unwrap();
+        db.execute("INSERT INTO c VALUES (1)").unwrap();
+    }
+
+    #[test]
+    fn damaged_indexes_are_noticed() {
+        let (good, [a, _]) = disk_with_tables();
+        let encode = |table, index| encode_index(table, &index).unwrap();
+        let fine = || encode(a, index(Some("i"), 20, &[0]));
+        let cases = [
+            ("no such table", encode(20, index(None, 20, &[0]))),
+            ("no columns", encode(a, index(None, 20, &[]))),
+            ("no such column", encode(a, index(None, 20, &[0, 2]))),
+            ("the same name twice", [fine(), fine()].concat()),
+            ("only a column", fine().split_off(1)),
+            (
+                "a negative column",
+                vec![
+                    fine().remove(0),
+                    row::encode(&[Value::Integer(-1)]).unwrap(),
+                ],
+            ),
+        ];
+        append(&good.fork(), &fine());
+        for (case, entries) in cases {
+            let disk = good.fork();
+            append(&disk, &entries);
+            let result = Database::open_on(Box::new(disk));
+            assert!(matches!(result, Err(Error::Corrupt(_))), "{case}");
+        }
+    }
 }

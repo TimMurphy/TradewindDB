@@ -28,9 +28,10 @@ pub type Page = [u8; PAGE_SIZE];
 pub type PageNo = u32;
 
 const MAGIC: &[u8; 8] = b"TRADEWND";
-const VERSION: u32 = 4;
+const VERSION: u32 = 5;
 /// The oldest version that can still be opened. It has zeros in place of the
-/// fields that were added in version 3. Version 4 added the second log.
+/// fields that were added in version 3. Version 4 added the second log, and
+/// version 5 indexes.
 const OLDEST_VERSION: u32 = 2;
 
 /// How long a log can get before commits go to the other one.
@@ -265,6 +266,9 @@ impl Pager {
                 return Err(e);
             }
             pager.disk.unlock(Lock::Open);
+        } else if !State::is_shared_by_this_version(pager.disk.as_mut())? {
+            // Nothing in the folder may be touched, not even to close it.
+            return Err(Error::Locked);
         }
         // Nobody can take it exclusively now, because that needs the gate.
         pager.disk.lock(Lock::Open, LockKind::Shared)?;
@@ -301,7 +305,7 @@ impl Pager {
             self.wal = Wal::recover(disk, Some(main.id))?;
             if read_u32(&page, 8) != VERSION {
                 // Before anything else, because an older program wouldn't
-                // notice a second log.
+                // notice a second log, or keep indexes up to date.
                 disk.write(FileId::Main, 0, &main.encode()[..])?;
                 disk.sync(FileId::Main)?;
             }
