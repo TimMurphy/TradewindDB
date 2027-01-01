@@ -33,7 +33,7 @@ pub enum Statement {
         columns: Option<Vec<String>>,
         rows: Vec<Vec<Expr>>,
     },
-    Select(Select),
+    Select(Box<Select>),
     Update {
         table: String,
         /// Columns and their new values.
@@ -48,10 +48,21 @@ pub enum Statement {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Select {
+    pub distinct: bool,
     pub items: Vec<Item>,
     /// Without a table, the result is calculated once.
     pub table: Option<String>,
     pub filter: Option<Expr>,
+    pub order: Vec<OrderBy>,
+    pub limit: Option<Expr>,
+    pub offset: Option<Expr>,
+}
+
+/// One of the things that a result is sorted by.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OrderBy {
+    pub expr: Expr,
+    pub descending: bool,
 }
 
 /// What a `SELECT` lists.

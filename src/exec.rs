@@ -74,7 +74,7 @@ pub fn execute(
             columns,
             rows,
         } => insert(pager, changes, catalog, &table, columns, rows),
-        Statement::Select(statement) => select(pager, changes, catalog, statement),
+        Statement::Select(statement) => select(pager, changes, catalog, *statement),
         Statement::Update {
             table,
             changes: assignments,

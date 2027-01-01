@@ -23,7 +23,7 @@ impl fmt::Display for DataType {
 ///
 /// `==` on this type is plain Rust equality, in which `Null == Null`. SQL
 /// comparison, in which `NULL` equals nothing, is [`Value::sql_cmp`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Value {
     Null,
     Integer(i64),
@@ -50,6 +50,19 @@ impl Value {
             (Value::Text(a), Value::Text(b)) => Some(a.cmp(b)),
             (Value::Boolean(a), Value::Boolean(b)) => Some(a.cmp(b)),
             _ => None,
+        }
+    }
+}
+
+impl Value {
+    /// The order for sorting, in which `NULL` comes first, as in an index. Only
+    /// values of the same type are sorted together.
+    pub(crate) fn sort_cmp(&self, other: &Value) -> Ordering {
+        match (self, other) {
+            (Value::Null, Value::Null) => Ordering::Equal,
+            (Value::Null, _) => Ordering::Less,
+            (_, Value::Null) => Ordering::Greater,
+            _ => self.sql_cmp(other).unwrap_or(Ordering::Equal),
         }
     }
 }

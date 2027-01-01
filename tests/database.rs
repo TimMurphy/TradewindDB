@@ -281,6 +281,74 @@ fn queries_can_calculate() {
 }
 
 #[test]
+fn order_by_finds_its_columns() {
+    let file = TempFile::new("order");
+    let mut db = sample(&file);
+    for (query, expected) in [
+        ("SELECT id FROM t ORDER BY id", [-4, 1, 2, 3]),
+        // NULL comes first, or last if the order is turned around.
+        ("SELECT id FROM t ORDER BY name", [3, -4, 1, 2]),
+        ("SELECT id FROM t ORDER BY ok DESC, id", [-4, 1, 2, 3]),
+        ("SELECT id, name FROM t ORDER BY 2 DESC", [2, 1, -4, 3]),
+        // A name by itself is that of a result first, but not inside of an
+        // expression.
+        (
+            "SELECT id, -id AS id2, id * id AS name FROM t ORDER BY name",
+            [1, 2, 3, -4],
+        ),
+        (
+            "SELECT id, -id AS name FROM t ORDER BY name || ''",
+            [3, -4, 1, 2],
+        ),
+        (
+            "SELECT id FROM t ORDER BY id % 2 = 0, ABS(id) DESC",
+            [3, 1, -4, 2],
+        ),
+        ("SELECT id, * FROM t ORDER BY id", [-4, 1, 2, 3]),
+    ] {
+        let found: Vec<_> = rows(&mut db, query)
+            .into_iter()
+            .map(|mut row| row.remove(0))
+            .collect();
+        assert_eq!(found, expected.map(int), "{query}");
+    }
+    let found = rows(&mut db, "SELECT id FROM t ORDER BY id LIMIT 1 + 1 OFFSET 1");
+    assert_eq!(found, [[int(1)], [int(2)]]);
+    assert_eq!(
+        rows(&mut db, "SELECT id FROM t LIMIT NULL OFFSET NULL").len(),
+        4
+    );
+    assert_eq!(
+        rows(&mut db, "SELECT DISTINCT ok FROM t ORDER BY ok").len(),
+        3
+    );
+    for (query, expected) in [
+        ("SELECT id FROM t ORDER BY 2", "no column 2"),
+        ("SELECT id FROM t ORDER BY 0", "no column 0"),
+        (
+            "SELECT id AS x, name AS x FROM t ORDER BY x",
+            "any of several",
+        ),
+        ("SELECT id FROM t ORDER BY missing", "missing"),
+        ("SELECT DISTINCT id FROM t ORDER BY name", "DISTINCT"),
+        ("SELECT id FROM t LIMIT -1", "LIMIT can't be negative"),
+        (
+            "SELECT id FROM t LIMIT 1 OFFSET -1",
+            "OFFSET can't be negative",
+        ),
+        (
+            "SELECT id FROM t LIMIT id",
+            "LIMIT can't depend on a column",
+        ),
+    ] {
+        match db.execute(query) {
+            Err(Error::Semantic(reason)) => assert!(reason.contains(expected), "{query}: {reason}"),
+            other => panic!("{query}: {other:?}"),
+        }
+    }
+}
+
+#[test]
 fn where_uses_three_valued_logic() {
     let file = TempFile::new("where");
     let mut db = sample(&file);

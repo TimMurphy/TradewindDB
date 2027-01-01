@@ -169,7 +169,7 @@ mod tests {
     use super::*;
     use crate::catalog::Build;
     use crate::changes::TableId;
-    use crate::sql::ast::{Column, Command, Select, Statement};
+    use crate::sql::ast::{Column, Command, Statement};
     use crate::sql::parse;
     use crate::value::DataType;
 
@@ -194,10 +194,10 @@ mod tests {
 
     fn condition(table: &Table, sql: &str) -> Expr<usize> {
         let sql = format!("SELECT * FROM t WHERE {sql}");
-        let Ok(Command::Statement(Statement::Select(Select { filter, .. }))) = parse(&sql) else {
+        let Ok(Command::Statement(Statement::Select(select))) = parse(&sql) else {
             unreachable!()
         };
-        expr::bind(filter.unwrap(), &|name| table.resolve(name))
+        expr::bind(select.filter.unwrap(), &|name| table.resolve(name))
             .unwrap()
             .0
     }
