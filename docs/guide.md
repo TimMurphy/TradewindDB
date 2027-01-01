@@ -285,7 +285,7 @@ tradewind ports.tradewind < script.sql
 tradewind --csv ports.tradewind < query.sql > result.csv
 ```
 
-It is built from this repository with `cargo build --release --bin tradewind`. Each statement ends with a semicolon. Lines that start with a dot are commands of the shell:
+Each [release](https://github.com/TimMurphy/TradewindDB/releases) has it as a ready-made program for Linux, macOS and Windows, and `cargo build --release --bin tradewind` builds it from the repository. Each statement ends with a semicolon. Lines that start with a dot are commands of the shell:
 
 | Command | |
 | --- | --- |

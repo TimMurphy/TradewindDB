@@ -1,6 +1,6 @@
 # TradewindDB specification
 
-This is the record of what TradewindDB should do. It describes intent; work is delivered in milestones. Milestones 1 to 11 are done. Milestone 12 is what is left until version 1.0. Details that only show during the work are settled then, and recorded here.
+This is the record of what TradewindDB should do. It describes intent; work is delivered in milestones. Milestones 1 to 11 are done. Milestone 12 leads to version 1.0, and only publishing that is left of it. Details that only show during the work are settled then, and recorded here.
 
 ## Overview
 
@@ -15,7 +15,7 @@ TradewindDB is a database engine that supports SQL. It is written from scratch i
   - Each result is written out as soon as its statement finishes. If the reader of the output goes away, the remaining statements still run.
   - If the database can't be closed properly, the shell says so and exits with an error, because the log then has to be kept.
   - Control characters in values, and characters that change the direction of text, are shown escaped, except as CSV.
-  - An argument that starts with a dash is an option, unless it follows `--`. The options are `--csv`, `--read-only` and `--help`.
+  - An argument that starts with a dash is an option, unless it follows `--`. The options are `--csv`, `--read-only`, `--help` and `--version`.
 - A server may be added on top of the library after version 1.0. It is not planned in detail.
 
 ## Dependencies
@@ -480,6 +480,12 @@ From version 1.0 on, and as the guide says:
 
 So that more can be added without breaking programs, `Error`, `QueryResult`, `DataType` and `Value` are marked as not exhaustive: a `match` needs an arm for what it doesn't know. The results of changing definitions are called `TableCreated`, `TableAltered` and `TableDropped`, like those for indexes and views. They used to be `Created`, `Altered` and `Dropped`. A `Database` and what it gives out can be moved to another thread.
 
+### Release
+
+- The crate is published as `tradewinddb`, and has the library, the shell, the documentation and the measurements, but not the tests. It needs the version of Rust that was current at its release. The continuous integration builds the documentation and the package each time.
+- A tag such as `v1.0.0` builds the shell for Linux on x86-64 and ARM, macOS on both of its processors, and Windows on x86-64, tries each, and puts them into a draft of a release on GitHub, with checksums and the part of [CHANGELOG.md](CHANGELOG.md) about that version. On Linux, the program needs nothing else of the system. The programs aren't signed.
+- To release a version: change it in `Cargo.toml`, `Cargo.lock` and `CHANGELOG.md` in a pull request, and merge that. Then push the tag, publish the draft, and run `cargo publish`. These last steps are always a person's decision, because a version on crates.io can't be taken back.
+
 ### Steps
 
 1. Checking, and building indexes again. Done.
@@ -488,7 +494,7 @@ So that more can be added without breaking programs, `Error`, `QueryResult`, `Da
 4. Settings. Done.
 5. Speed. Done.
 6. Documentation, and a review of the whole public API. Done.
-7. Release.
+7. Release. Prepared. What is left is to push the tag `v1.0.0`, publish the draft, and run `cargo publish`.
 
 ## After version 1.0
 
@@ -634,3 +640,4 @@ None at the moment.
 | 2027-01-02 | Added `Options`, with the size of the cache, of the logs and of the memory for a statement, and opening only for reading, also without the permission to write. The error `ReadOnly`. |
 | 2027-01-02 | Format version 9, in which whole trees can be free. Indexes are built from sorted rows, and commits of a build are limited by time. The page cache is 16 MiB, and keeps what was used last. Added `cargo bench`. |
 | 2027-01-02 | Added the guide, the reference of the SQL and the description of the format, whose examples are tests. Said what stays the same from version 1.0 on. Renamed `Created`, `Altered` and `Dropped` of `QueryResult` to `TableCreated`, `TableAltered` and `TableDropped`, and marked the public enums as not exhaustive. |
+| 2027-01-02 | Version 1.0.0: how versions are released, `CHANGELOG.md`, and `--version` in the shell. |
