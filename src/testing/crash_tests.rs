@@ -157,6 +157,17 @@ fn large_workload() -> Vec<Step> {
         Step::Release,
         sql("DELETE FROM a"),
         insert("a", 5..7, 3000),
+        sql(
+            "CREATE TABLE d (id INTEGER PRIMARY KEY, data BLOB, amount DECIMAL(30, 5), \
+             size REAL, day DATE, time TIMESTAMP)",
+        ),
+        sql(&format!(
+            "INSERT INTO d VALUES (1, {}, 1234.5, -2e-5, DATE '2027-01-01', NULL), \
+             (2, X'00' || {}, -12345678901234567890.1, 0e0, NULL, TIMESTAMP '1900-01-01 12:00')",
+            format_args!("CAST('{}' AS BLOB)", Random::new(4).noise(2500)),
+            format_args!("CAST('{}' AS BLOB)", "abc".repeat(3000)),
+        )),
+        sql("UPDATE d SET id = 3, amount = -amount, data = data || X'FF' WHERE id = 1"),
     ]
 }
 
@@ -197,8 +208,8 @@ fn commit(db: &mut Database, statements: &[String]) -> Result<()> {
 
 #[derive(Debug, Clone, PartialEq)]
 struct Contents {
-    /// The ids in `a` and `b`, or `None` for a table that doesn't exist.
-    tables: [Option<Vec<i64>>; 2],
+    /// The ids in `a`, `b` and `d`, or `None` for a table that doesn't exist.
+    tables: [Option<Vec<i64>>; 3],
     /// The names of the indexes that statements can use.
     indexes: Vec<String>,
 }
@@ -226,7 +237,7 @@ fn contents(db: &mut Database) -> Contents {
         Err(Error::Semantic(_)) => None,
         other => panic!("table {table}: {other:?}"),
     };
-    let tables = ["a", "b"].map(&mut read);
+    let tables = ["a", "b", "d"].map(&mut read);
     match try_check_indexes(db) {
         Err(Error::Io(_)) => try_check_indexes(db),
         result => result,
@@ -774,7 +785,7 @@ fn a_log_does_not_apply_to_a_restored_backup() {
         Some(vec![])
     );
     disk.revive();
-    let [rows, _] = contents(&mut open(&disk).unwrap()).tables;
+    let [rows, ..] = contents(&mut open(&disk).unwrap()).tables;
     assert_eq!(rows.unwrap().len(), 42);
 }
 
@@ -1000,14 +1011,14 @@ fn version_2_files_are_upgraded() {
 
     let disk = SimDisk::with_content(main, Vec::new(), Vec::new());
     let mut db = open(&disk).unwrap();
-    assert_eq!(contents(&mut db).tables, [Some(vec![1]), None]);
+    assert_eq!(contents(&mut db).tables, [Some(vec![1]), None, None]);
     db.execute("CREATE TABLE b (id INTEGER NOT NULL, name TEXT)")
         .unwrap();
     db.close().unwrap();
     assert_eq!(disk.content(FileId::Main)[8], 6);
     assert_eq!(
         contents(&mut open(&disk).unwrap()).tables,
-        [Some(vec![1]), Some(vec![])]
+        [Some(vec![1]), Some(vec![]), None]
     );
 }
 
@@ -1047,6 +1058,31 @@ fn damage_with_valid_checksums_never_panics() {
         db.execute("UPDATE a SET name = 'a longer name' WHERE id < 35")?;
         db.execute("DELETE FROM b")?;
         db.execute("CREATE TABLE d (a INTEGER)")
+    });
+    assert!(refused > 500, "{refused}");
+}
+
+/// With all types, and large values in all the ways that they are stored.
+#[test]
+fn damaged_large_values_with_valid_checksums_never_panic() {
+    let disk = SimDisk::new();
+    run(&disk, &large_workload());
+    let refused = damage(&disk.content(FileId::Main), |db| {
+        let results = [
+            "SELECT * FROM a",
+            "SELECT * FROM b",
+            "SELECT * FROM d ORDER BY amount, day, time",
+            "SELECT LENGTH(data), EXTRACT(YEAR FROM day), amount * size FROM d WHERE id = 1",
+            "UPDATE b SET c5 = 1",
+            "UPDATE a SET name = name || 'x' WHERE id = 5",
+            "CREATE INDEX days ON d (day, time, amount, size)",
+            "DELETE FROM b",
+            "DELETE FROM d",
+            "INSERT INTO a SELECT id + 10, name FROM a",
+        ]
+        .map(|sql| db.execute(sql));
+        let mut errors = results.into_iter().filter(Result::is_err);
+        errors.next().unwrap_or(Ok(QueryResult::Created))
     });
     assert!(refused > 500, "{refused}");
 }
