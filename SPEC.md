@@ -1,6 +1,6 @@
 # TradewindDB specification
 
-This is the record of what TradewindDB should do. It describes intent; work is delivered in milestones, and the current one is described under "Milestone 3".
+This is the record of what TradewindDB should do. It describes intent; work is delivered in milestones, and the current one is described under "Milestone 4".
 
 ## Overview
 
@@ -81,6 +81,41 @@ Rows can be changed and deleted.
 - `DELETE FROM t [WHERE expr]`
 - Both report how many rows matched, whether or not an update changed their values. If one row fails, the statement changes nothing.
 
+## Milestone 4
+
+Many readers and writers can use a database at once, from threads of one program and from separate programs. This is decided, but not finished: until it is, the sections after this one describe how the files work now, with one `Database` at a time.
+
+### Behavior
+
+- Each thread or program opens the database for itself, and each open `Database` is one session with its own page cache. The same mechanism coordinates threads and programs.
+- A transaction sees a snapshot of the database from its `BEGIN`, plus its own changes. A statement outside a transaction has a snapshot of its own.
+- Transactions only conflict when they change the same row, or create tables with the same name. Two transactions can therefore each read what the other changes, and both commit. Inserted rows never conflict.
+- A transaction that changes a row that another open one has changed waits until that one ends. If it was committed, the waiting transaction fails with an error of its own, `Conflict`, and has to be run again. So does one that changes a row that was changed and committed since its snapshot.
+- Waiting has a time limit of 10 seconds, which a program can change or turn off. When transactions wait for each other in a circle, one of them fails at once.
+- A statement outside a transaction that conflicts is run again by the engine on a new snapshot, within the same time limit.
+- Databases on network drives aren't supported, because file locks are unreliable there.
+
+### Design
+
+- A transaction holds the rows that it changes, not pages. At commit it takes a lock, and replays them on the newest version of the tables. Inserted rows get their ids then.
+- Rows get no versions in the file. The log holds whole versions of pages, so a snapshot is a position in the log.
+- There are two logs, used in turn. When one passes 4 MiB, commits go to the other. The first is copied to the main file once every snapshot from before the switch has ended. A transaction that stays open makes the log grow, but doesn't hold up others.
+- Programs coordinate through files and the standard library's file locks, not through shared memory, so there is still no `unsafe`. The locks are on separate small files, because a lock covers a whole file, and on Windows also prevents reading and writing it. They are in a folder named after the database file with `-lock` added, such as `ports.tradewind-lock`, which the last program to close the database removes.
+- The operating system releases the locks of a program that is killed. The next program to notice finishes or discards its commit.
+- Waiting commits share a sync, so several commits can be unfinished after a crash. Each frame in the log says which commit was the last known to be synced, which still tells damage from an unfinished commit.
+- The format version becomes 4 and the log's becomes 2. A file is upgraded when it is opened, so that older programs refuse it. A log left behind by the version before can still be recovered.
+- A second `Database` can only open a file once all of this is in place, because changes could be lost before then.
+
+### Steps
+
+1. Transactions hold rows, and replay them at commit.
+2. The new log format, with two logs, snapshots and recovery.
+3. A simulated disk with several programs, locks, kills and repeatable random interleaving.
+4. The lock folder, and opening, closing and cleaning up after a killed program.
+5. Waiting for rows, detecting circles, and `Conflict`. From here on, a database can be opened more than once.
+6. Commits that share a sync.
+7. Stress tests with real processes on every platform.
+
 ## Storage format
 
 - By convention, the name of a database file ends in `.tradewind`. This isn't enforced.
@@ -123,21 +158,8 @@ Rows can be changed and deleted.
 - On Unix, a database file with more than one hard link is refused, because each name would have a log of its own.
 - One `Database` at a time can have a file open. This is enforced with an exclusive file lock.
 
-## Planned
-
-Decided, but not finished:
-
-- **Milestone 4** adds concurrency:
-  - Many readers and writers can use a database at once, from threads of one program and from separate programs. They only conflict when they change the same row.
-  - A transaction sees a snapshot of the database from its `BEGIN`, plus its own changes.
-  - A transaction that changes a row that another open one has changed waits until that one ends. If it was committed, the waiting transaction fails and has to be run again.
-  - Writers prepare their changes in parallel, and take turns for a short step at commit. Waiting commits share a sync.
-  - Programs coordinate through files and the standard library's file locks, not through shared memory, so there is still no `unsafe`.
-  - Rows get no versions in the file. The log holds whole versions of pages, so a snapshot is a position in the log.
-
 ## Open questions
 
-- Should waiting for a row that another transaction has changed have a time limit?
 - How are rows larger than the 1,000-byte limit stored?
 
 ## Change log
@@ -156,3 +178,4 @@ Decided, but not finished:
 | 2027-01-01 | Planned milestones 3 and 4. Concurrent transactions get snapshots, wait for each other's rows, and coordinate through files and file locks. |
 | 2027-01-01 | Pages that become empty are used again. Format version 3, which upgrades version 2. |
 | 2027-01-01 | Added `UPDATE` and `DELETE`. |
+| 2027-01-01 | Designed milestone 4: transactions hold rows, two logs, and a folder of lock files. Waiting for a row is limited to 10 seconds, each thread opens the database for itself, and single statements that conflict are run again. |
