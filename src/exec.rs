@@ -86,7 +86,9 @@ pub fn execute(
                 default_value(column, Timestamp::now())?;
             }
             if !if_missing || !catalog.has_table(&name) {
-                catalog.create_table(pager, name, columns, rules)?;
+                let last_number = rules.last_number;
+                catalog.create_table(pager, name.clone(), columns, rules)?;
+                start_numbers(changes, catalog.table(&name)?, last_number);
             }
             Ok(QueryResult::Created)
         }
@@ -386,7 +388,9 @@ fn alter_table(
             }
             let count = catalog.table(table)?.columns.len();
             let has_rules = !rules.checks.is_empty() || !rules.foreign_keys.is_empty();
+            let last_number = rules.last_number;
             catalog.add_column(pager, table, column, rules)?;
+            start_numbers(changes, catalog.table(table)?, last_number);
             match has_rows && has_rules {
                 true => rules::check_rows(pager, changes, catalog, table, count),
                 false => Ok(()),
@@ -399,6 +403,15 @@ fn alter_table(
         }
         Alteration::DropRule(name) => catalog.drop_rule(pager, table, &name),
         Alteration::DropColumn(column) => catalog.drop_column(pager, table, &column),
+    }
+}
+
+/// Makes the numbers that a new column gets automatically begin after this one.
+fn start_numbers(changes: &mut Changes, table: &Table, last: Option<i64>) {
+    if let Some(last) = last {
+        let mut numbers = Numbers::default();
+        numbers.add(last);
+        changes.put_numbers(table, numbers);
     }
 }
 

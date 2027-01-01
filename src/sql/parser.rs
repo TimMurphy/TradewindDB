@@ -821,6 +821,12 @@ impl<'a> Parser<'a> {
                 };
                 self.expect_word("as")?;
                 self.expect_word("identity")?;
+                if self.accept(&Token::LeftParen) {
+                    self.expect_word("start")?;
+                    self.expect_word("with")?;
+                    rules.last_number = Some(self.first_number()?);
+                    self.expect(&Token::RightParen)?;
+                }
                 continue;
             }
             if default.is_none() && identity.is_none() && self.accept_word("default") {
@@ -862,6 +868,18 @@ impl<'a> Parser<'a> {
             identity,
             added: None,
         })
+    }
+
+    /// Parses the first number for the rows of a table, and returns the one before. It can be
+    /// one too large, which says that there are none left.
+    fn first_number(&mut self) -> Result<i64> {
+        if let Token::Integer(first @ 1..) = *self.peek()
+            && let Ok(last) = i64::try_from(first - 1)
+        {
+            self.advance();
+            return Ok(last);
+        }
+        Err(self.expected("a number from 1 on"))
     }
 
     fn data_type(&mut self) -> Result<DataType> {

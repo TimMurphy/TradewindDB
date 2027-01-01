@@ -27,6 +27,7 @@ These are on a line of their own, without a semicolon:
   .mode table      prints rows as a table again
   .backup <file>   copies the database to a new file
   .compact         writes the database again without unused space
+  .dump            prints the database as SQL statements that make the same one again
   .check           goes through the whole database to find damage
   .help            shows this
   .quit            leaves the shell
@@ -377,6 +378,17 @@ fn command(
             db.back_up(argument(line, ".backup"))?;
             writeln!(output, "Database copied.")?;
         }
+        [".dump"] => {
+            // Another program gets it as it is.
+            let problems = match io::stdout().is_terminal() {
+                true => db.dump(Escaped(&mut *output))?,
+                false => db.dump(&mut *output)?,
+            };
+            if !problems.is_empty() {
+                let message = "the database is damaged, and the end of the dump says where";
+                return Err(Failure::Message(message.into()));
+            }
+        }
         [".compact"] => {
             db.compact()?;
             writeln!(output, "Database compacted.")?;
@@ -567,6 +579,22 @@ fn escape(text: &str) -> String {
         }
     }
     escaped
+}
+
+/// Does that with everything that is written to it, except for line breaks.
+struct Escaped<W>(W);
+
+impl<W: Write> Write for Escaped<W> {
+    /// To be called with whole characters.
+    fn write(&mut self, text: &[u8]) -> io::Result<usize> {
+        let escaped = escape_lines(&String::from_utf8_lossy(text));
+        self.0.write_all(escaped.as_bytes())?;
+        Ok(text.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
 }
 
 /// Does that in each line of a longer text.
