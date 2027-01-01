@@ -31,10 +31,11 @@ pub type Page = [u8; PAGE_SIZE];
 pub type PageNo = u32;
 
 const MAGIC: &[u8; 8] = b"TRADEWND";
-const VERSION: u32 = 7;
+const VERSION: u32 = 8;
 /// The oldest version that can still be opened. It has zeros in place of the
 /// fields that were added in version 3. Version 4 added the second log,
-/// version 5 indexes, version 6 large values, and version 7 numbers for tables.
+/// version 5 indexes, version 6 large values, version 7 numbers for tables, and
+/// version 8 rules for rows.
 const OLDEST_VERSION: u32 = 2;
 
 /// How much memory each step of a query can use before it uses a file.

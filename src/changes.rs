@@ -4,7 +4,7 @@
 //! commit. That way, they don't depend on which page a row is in.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::{Bound, ControlFlow};
 
 use crate::catalog::{self, Build, Catalog, Index, Table};
@@ -29,7 +29,7 @@ pub enum TableId {
 }
 
 /// Identifies a row of a table during a transaction.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RowId {
     /// A row in the file, by its key.
     Stored(u64),
@@ -424,6 +424,77 @@ pub fn check_unique(
     Ok(())
 }
 
+/// Finds the rows that have keys of one of a table's unique indexes, as the
+/// transaction sees them. It mustn't change any rows while this is used.
+pub struct KeyFinder<'t> {
+    table: &'t Table,
+    /// The place of the index among those of the table.
+    number: usize,
+    /// The rows that the transaction has changed, by their keys. They are only read
+    /// once one of them is needed.
+    own: Option<HashMap<Vec<u8>, RowId>>,
+}
+
+impl KeyFinder<'_> {
+    pub fn new(table: &Table, number: usize) -> KeyFinder<'_> {
+        KeyFinder {
+            table,
+            number,
+            own: None,
+        }
+    }
+
+    pub fn index(&self) -> &Index {
+        &self.table.indexes[self.number]
+    }
+
+    /// Whether others know the index.
+    fn is_stored(&self) -> bool {
+        matches!(self.table.id, TableId::Stored(_)) && self.index().number != 0
+    }
+
+    pub fn find(&mut self, source: &mut Source, key: &Vec<u8>) -> Result<Option<RowId>> {
+        let changes = source.changes.tables.get(&self.table.id);
+        let own = changes.and_then(|changes| changes.keys.get(self.number));
+        if own.is_some_and(|own| own.contains(key)) {
+            let own = match &self.own {
+                Some(own) => own,
+                None => self.own.insert(self.read_own(source)?),
+            };
+            return own.get(key).copied().map(Some).ok_or_else(disagrees);
+        }
+        if !self.is_stored() {
+            return Ok(None);
+        }
+        let Some(value) = btree::get(source.pager, self.index().root, key)? else {
+            return Ok(None);
+        };
+        let row = entry::row_id(key, value)?;
+        // If the transaction has changed the row, that has another key now.
+        let is_changed = changes.is_some_and(|changes| changes.stored.contains_key(&row));
+        Ok((!is_changed).then_some(RowId::Stored(row)))
+    }
+
+    fn read_own(&self, source: &mut Source) -> Result<HashMap<Vec<u8>, RowId>> {
+        let columns = self
+            .table
+            .columns_in([&self.index().columns[..]].into_iter());
+        let columns = Columns {
+            first: columns.clone(),
+            all: columns,
+        };
+        let mut scan = Scan::new(self.table, columns, None);
+        scan.only_changed();
+        let mut own = HashMap::new();
+        while let Some((id, row)) = scan.next(source.pager, source.changes)? {
+            if let Some(key) = self.index().unique_key(&row)? {
+                own.insert(key, id);
+            }
+        }
+        Ok(own)
+    }
+}
+
 /// Claims keys of a unique index before the transaction changes who has them.
 fn claim_keys(pager: &mut Pager, catalog: &Catalog, index: &Index, keys: &IndexKeys) -> Result<()> {
     let claimed = keys.removed.iter().chain(&keys.added);
@@ -687,6 +758,8 @@ enum Part {
     Changed(Bound<u64>),
     /// The inserted rows after the one with this number.
     New(Bound<u64>),
+    /// Only these rows, which have to be there.
+    Rows(std::vec::IntoIter<RowId>),
 }
 
 impl Scan {
@@ -707,6 +780,14 @@ impl Scan {
             reader: Reader::new(table, columns),
             part,
             count: 0,
+        }
+    }
+
+    /// Only reads these rows, in this order.
+    pub fn of_rows(table: &Table, columns: Columns, ids: Vec<RowId>) -> Scan {
+        Scan {
+            part: Part::Rows(ids.into_iter()),
+            ..Scan::new(table, columns, None)
         }
     }
 
@@ -794,6 +875,23 @@ impl Scan {
                     Some(_) => {}
                     None => self.part = Part::Changed(Bound::Unbounded),
                 },
+                Part::Rows(ids) => {
+                    let Some(id) = ids.next() else {
+                        return Ok(None);
+                    };
+                    let row = match id {
+                        RowId::Stored(id) => match changed(id) {
+                            Some(row) => row.as_deref(),
+                            None => btree::get(pager, root, &id)?,
+                        },
+                        RowId::New(number) => {
+                            let row = changes.and_then(|changes| changes.new.get(&number));
+                            row.map(|row| &row[..])
+                        }
+                    };
+                    let row = reader.take(row.ok_or_else(disagrees)?)?;
+                    return Ok(Some((id, reader.finish(pager, row, large)?)));
+                }
                 Part::Table => self.part = Part::Tree(Cursor::new(pager, root)?),
                 Part::Tree(cursor) => match cursor.next(pager)? {
                     Some((id, row)) => {

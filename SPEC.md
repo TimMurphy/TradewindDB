@@ -373,19 +373,19 @@ Tables can be changed and dropped, and can fill in values by themselves.
 
 The database can keep more rules by itself.
 
-- `CHECK (expr)` for a column or a table. A row is refused if the condition is false, but not if it is `NULL`.
+- `CHECK (expr)` for a column or a table. A row is refused if the condition is false, but not if it is `NULL`. The condition can use all columns of the row, but no queries or parameters. `CURRENT_DATE` is when the row is inserted or changed. Each has a name, which errors say: `CONSTRAINT name CHECK (expr)`, or one that is made up as in PostgreSQL, such as `ships_length_check`. The catalog has the SQL of it. An `UPDATE` only looks at those whose columns it sets.
 - `FOREIGN KEY (col, ...) REFERENCES t (col, ...)`, and `REFERENCES` after a column. The columns referred to have to be a primary key or unique. A foreign key with a `NULL` isn't checked.
 - `ON DELETE` and `ON UPDATE` with `NO ACTION`, which is the default, `RESTRICT`, `CASCADE`, `SET NULL` or `SET DEFAULT`. Changes that these cause are part of the statement.
 - Foreign keys are checked at the end of each statement, like uniqueness.
 - Two transactions must not break a foreign key together, one by deleting a row and the other by referring to it. Whoever refers to a row claims its key. Several can do that at once, so claims get a second kind that can be shared. Whoever deletes or changes a key claims it alone. A claim ends with its transaction, so after claiming, both sides also look at the newest committed version: whether the key is still there, and whether any row refers to it. If that differs from the snapshot in a way that breaks the foreign key, the transaction fails with `Conflict`.
 - A table or column that a foreign key of another table, a view or a `CHECK` uses can't be dropped before that is. Renaming it changes them too.
 - Rules can be added to a table with rows by `ALTER TABLE ... ADD CONSTRAINT`, which checks them, and removed again by `DROP CONSTRAINT`.
-- `INSERT ... ON CONFLICT DO NOTHING` and `DO UPDATE SET ...`, for rows whose key is there already.
+- `INSERT ... ON CONFLICT DO NOTHING` and `DO UPDATE SET ... [WHERE ...]`, for rows whose key is there already. As in PostgreSQL, `ON CONFLICT (columns)` is about one key, which `DO UPDATE` needs, `excluded` has the values of the row that wasn't inserted, and a statement can't change a row twice. Columns of the table need its name in front, because `excluded` has them too. If somebody else has just added a row with the key, that is a conflict, so the statement is run again and finds it.
 - `CREATE VIEW name AS SELECT ...` and `DROP VIEW`. Rows can't be changed through a view.
 
 ### Steps
 
-1. `CHECK`, and `ON CONFLICT`.
+1. `CHECK`, and `ON CONFLICT`. Done.
 2. Claims that can be shared, and foreign keys without actions.
 3. Actions, and adding and removing rules.
 4. Views.
@@ -421,13 +421,13 @@ These aren't planned in detail, and may never come: a server, recursive `WITH`, 
 - By convention, the name of a database file ends in `.tradewind`. This isn't enforced.
 - A database is one file of 4,096-byte pages, with up to two more files for the write-ahead logs while it is in use. Integers are little-endian.
 - Page 0 is the header: magic bytes, format version, page size, page count, the root page of the catalog, a random id that every checkpoint changes, a checksum, the first free page, and a counter that changes with every table definition. A file with the wrong magic, version or page size is refused.
-- The format version is 7. Files of versions 2 to 6 can still be opened, and are upgraded at once, because an older program wouldn't notice the second log, keep indexes up to date, find large values, or know the numbers of tables. Files of version 1 are refused with advice to recreate them.
+- The format version is 8. Files of versions 2 to 7 can still be opened, and are upgraded at once, because an older program wouldn't notice the second log, keep indexes up to date, find large values, know the numbers of tables, or follow the rules for rows. Files of version 1 are refused with advice to recreate them.
 - Every page has a CRC-32C checksum of its number and contents, which is checked whenever the page is read from disk. It is in the last 4 bytes, except in page 0, where it follows the header so that both are in one disk sector.
 - Every table is a B+tree, and so is every index. Leaf pages hold keys with their rows or values, and link to the next leaf. Interior pages hold keys and child page numbers.
 - A table's rows are keyed by hidden, increasing 64-bit ids.
 - A tree's root page never moves.
 - A page that becomes empty is taken out of its tree, except for the root, and put on the list of free pages. New pages are taken from that list first. Pages that are only partly empty aren't merged, and the file never gets shorter.
-- The catalog, which holds the definitions of tables and indexes, is itself a B+tree. Each table and index has a number, and the row with the key 0 has the last one that was given. What is from before version 7 has its root page as its number, and the first new number is larger than any page then. An index refers to its table by the table's number, and to its columns by their positions. The entry of a table has the root page of its tree for large values, if it has one, and that of a key says whether it is the primary one. That of a column has the SQL of its default, if there is one, and what it has in rows from before it was added, which are shorter. Both together can take up about 950 bytes with the name. A dropped column has an empty name. That isn't known for tables from before version 6, whose primary keys are shown as `NOT NULL UNIQUE`.
+- The catalog, which holds the definitions of tables and indexes, is itself a B+tree. Each table and index has a number, and the row with the key 0 has the last one that was given. What is from before version 7 has its root page as its number, and the first new number is larger than any page then. An index refers to its table by the table's number, and to its columns by their positions. The entry of a table has the root page of its tree for large values, if it has one, and that of a key says whether it is the primary one. That of a column has the SQL of its default, if there is one, and what it has in rows from before it was added, which are shorter. Both together can take up about 950 bytes with the name. The `CHECK`s of a table follow its columns, and can have any length. A dropped column has an empty name. That isn't known for tables from before version 6, whose primary keys are shown as `NOT NULL UNIQUE`.
 - An encoded row takes up to 1,000 bytes in the tree of its table. Large values of a longer one are compressed, or moved to the table's tree for them, and a row that is still longer is moved there as a whole, as described under [Large rows](#large-rows). That tree is made by the first commit that needs it.
 - The tree for large values holds pieces of up to 1,000 bytes, with the value's number and the piece's position as the key. It also has the next number, under the number 0. A transaction only gives its values their final numbers when it commits, so sessions don't have to agree on them before that.
 - A damaged file never causes a panic. Damage produces an error when the page it is in is read. A scan also checks that the leaf links agree with the interior pages.
@@ -544,3 +544,4 @@ None at the moment.
 | 2027-01-01 | Added `ALTER TABLE` and `ALTER INDEX`. |
 | 2027-01-01 | Added `GENERATED ... AS IDENTITY`, with `OVERRIDING SYSTEM VALUE`. |
 | 2027-01-01 | Milestone 10 is done. |
+| 2027-01-01 | Format version 8. Added `CHECK` and `ON CONFLICT`. |

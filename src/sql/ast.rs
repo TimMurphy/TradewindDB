@@ -24,7 +24,7 @@ pub enum Statement {
     CreateTable {
         name: String,
         columns: Vec<Column>,
-        keys: Vec<UniqueKey>,
+        rules: Rules,
         /// Whether to do nothing if there is one.
         if_missing: bool,
     },
@@ -53,18 +53,7 @@ pub enum Statement {
         name: String,
         if_exists: bool,
     },
-    Insert {
-        table: String,
-        /// `None` if the statement has no column list.
-        columns: Option<Vec<String>>,
-        rows: NewRows,
-        /// Whether they can have numbers that are otherwise always assigned
-        /// automatically.
-        overriding: bool,
-        /// The time of the statement, if it is known already, for defaults.
-        now: Option<Timestamp>,
-        returning: Vec<Item>,
-    },
+    Insert(Insert),
     Select(Box<Select>),
     Update {
         table: String,
@@ -81,6 +70,39 @@ pub enum Statement {
     },
     /// Is only a query or a change of rows.
     Explain(Box<Statement>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Insert {
+    pub table: String,
+    /// `None` if the statement has no column list.
+    pub columns: Option<Vec<String>>,
+    pub rows: NewRows,
+    /// Whether they can have numbers that are otherwise always assigned
+    /// automatically.
+    pub overriding: bool,
+    pub conflict: Option<Box<OnConflict>>,
+    /// The time of the statement, if it is known already, for defaults.
+    pub now: Option<Timestamp>,
+    pub returning: Vec<Item>,
+}
+
+/// What an `INSERT` does with a row whose key is there already.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OnConflict {
+    /// The columns of the key. Without them, it is any.
+    pub columns: Option<Vec<String>>,
+    /// Nothing if this is `None`.
+    pub update: Option<Assignments>,
+}
+
+/// How to change the row that is there already.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Assignments {
+    /// Columns and their new values.
+    pub changes: Vec<(String, Expr)>,
+    /// Without it, every such row is changed.
+    pub filter: Option<Expr>,
 }
 
 /// Where an `INSERT` gets its rows from.
@@ -312,7 +334,7 @@ pub enum Alteration {
     Rename(String),
     RenameColumn(String, String),
     /// With the key that it is, if any.
-    AddColumn(Column, Vec<UniqueKey>),
+    AddColumn(Column, Rules),
     DropColumn(String),
 }
 
@@ -326,6 +348,30 @@ pub enum Identity {
 /// What a column has in rows that are inserted without it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ColumnDefault {
+    pub expr: Expr,
+    /// The same as it was written.
+    pub sql: String,
+}
+
+/// What the definition of a table or a column asks of the rows.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Rules {
+    pub keys: Vec<UniqueKey>,
+    pub checks: Vec<NewCheck>,
+}
+
+/// A `CHECK` in a statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewCheck {
+    pub name: Option<String>,
+    /// The column that it is written after, if any.
+    pub column: Option<String>,
+    pub condition: Condition,
+}
+
+/// The condition of a `CHECK`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Condition {
     pub expr: Expr,
     /// The same as it was written.
     pub sql: String,
@@ -455,6 +501,16 @@ pub struct Aggregate<C = Name> {
     pub distinct: bool,
     /// `None` is for `COUNT(*)`.
     pub operand: Option<Expr<C>>,
+}
+
+impl Expr {
+    /// Calls `found` with each column, except in subqueries.
+    pub fn for_each_column(&self, found: &mut dyn FnMut(&Name)) {
+        if let Expr::Column(name) = self {
+            found(name);
+        }
+        self.for_each_child(&mut |child| child.for_each_column(found));
+    }
 }
 
 impl<C> Expr<C> {

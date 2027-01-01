@@ -42,6 +42,7 @@ mod order;
 mod prepared;
 mod query;
 mod rows;
+mod rules;
 mod runs;
 mod scope;
 mod sql;

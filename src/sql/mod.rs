@@ -6,4 +6,6 @@ mod parser;
 
 #[cfg(test)]
 pub use parser::parse_command;
-pub use parser::{parse, parse_default, parse_script, quoted};
+pub use parser::{
+    Renamed, parse, parse_condition, parse_default, parse_script, quoted, rename_in_condition,
+};

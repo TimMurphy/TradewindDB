@@ -16,6 +16,10 @@
 //! row with `NULL` and the last number. Commits change that without a new version
 //! of the definitions.
 //!
+//! The rules of the table are next: for each `CHECK`, there is a row with `TRUE`, its
+//! name and the SQL of its condition. If that is long, it goes on in rows that have
+//! `NULL` in place of the name.
+//!
 //! An index is a row somewhere after its table, with its name or `NULL`, the
 //! number of the table, the root page of the index, whether it is unique, how far
 //! it has been built, as [`Build`] says, whether it is the table's primary key,
@@ -32,13 +36,15 @@ use std::sync::Arc;
 
 use crate::changes::{self, TableId};
 use crate::error::{Error, Result};
-use crate::sql::ast::{Column, ColumnDefault, Identity, UniqueKey};
-use crate::sql::{parse_default, quoted};
+use crate::rules::Checks;
+use crate::sql::ast::{Column, ColumnDefault, Condition, Identity, NewCheck, Rules, UniqueKey};
+use crate::sql::{Renamed, parse_condition, parse_default, quoted, rename_in_condition};
 use crate::storage::btree::{self, Cursor};
 use crate::storage::entry;
 use crate::storage::large::Piece;
 use crate::storage::pager::{PageNo, Pager};
 use crate::storage::row;
+use crate::time::Timestamp;
 use crate::value::{DataType, Digits, Value};
 
 #[derive(Clone)]
@@ -52,11 +58,29 @@ pub struct Table {
     pub root: PageNo,
     pub columns: Vec<Column>,
     pub indexes: Vec<Index>,
+    pub checks: Vec<Check>,
     /// The root page of the tree for its large values, or 0 as long as there
     /// haven't been any.
     pub values: PageNo,
     /// The key of its first row in the catalog.
     key: u64,
+}
+
+/// A condition that each row of a table has to meet.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Check {
+    pub name: String,
+    pub condition: Condition,
+}
+
+impl Check {
+    fn has_column(&self, name: &str) -> bool {
+        let mut found = false;
+        self.condition
+            .expr
+            .for_each_column(&mut |column| found |= column.column == name);
+        found
+    }
 }
 
 /// How far an index has been built. Until it is finished, only commits use it.
@@ -177,6 +201,7 @@ impl Table {
             root: 0,
             columns,
             indexes,
+            checks: Vec::new(),
             values: 0,
             key: 0,
         }
@@ -214,9 +239,9 @@ impl Table {
         self.key + 1 + self.columns.len() as u64
     }
 
-    /// Whether another version of this table has the same name and columns.
+    /// Whether another version of this table has the same name, columns and rules.
     fn is_same(&self, other: &Table) -> bool {
-        self.name == other.name && self.columns == other.columns
+        self.name == other.name && self.columns == other.columns && self.checks == other.checks
     }
 
     /// The statement that creates this table, without its indexes that have a
@@ -254,6 +279,10 @@ impl Table {
         lines.extend(keys.iter().map(|key| {
             let kind = if key.primary { "PRIMARY KEY" } else { "UNIQUE" };
             format!("{kind} ({})", self.column_names(key))
+        }));
+        lines.extend(self.checks.iter().map(|check| {
+            let (name, condition) = (quoted(&check.name), &check.condition.sql);
+            format!("CONSTRAINT {name} CHECK ({condition})")
         }));
         format!(
             "CREATE TABLE {} (\n  {}\n)",
@@ -318,6 +347,47 @@ impl Table {
             self.indexes.push(index);
         }
         Ok(())
+    }
+
+    /// Adds rules for each row. Those without a name get one, as in PostgreSQL.
+    fn add_checks(&mut self, checks: Vec<NewCheck>) -> Result<()> {
+        for check in checks {
+            let is_free = |name: &str| self.checks.iter().all(|check| check.name != name);
+            let name = match check.name {
+                Some(name) if is_free(&name) => name,
+                Some(name) => {
+                    return Err(Error::Semantic(format!(
+                        "table '{}' already has a rule '{name}'",
+                        self.name
+                    )));
+                }
+                None => {
+                    let column = check.column.map_or(String::new(), |name| name + "_");
+                    let base = format!("{}_{column}check", self.name);
+                    let others = (1..).map(|number| format!("{base}{number}"));
+                    let mut names = std::iter::once(base.clone()).chain(others);
+                    names.find(|name| is_free(name)).unwrap_or_default()
+                }
+            };
+            self.checks.push(Check {
+                name,
+                condition: check.condition,
+            });
+        }
+        // This finds mistakes in them.
+        Checks::new(self, Timestamp::now(), |_| true).map(|_| ())
+    }
+
+    /// The table with one more column.
+    pub fn with_column(&self, column: Column, rules: Rules) -> Result<Table> {
+        self.check_new_column(&column.name)?;
+        check_count(&self.name, self.columns.len() + 1)?;
+        let mut altered = self.clone();
+        altered.columns.push(column);
+        check_identity(&altered.columns)?;
+        altered.add_keys(rules.keys)?;
+        altered.add_checks(rules.checks)?;
+        Ok(altered)
     }
 
     /// Checks that no column has this name.
@@ -397,6 +467,10 @@ impl Catalog {
         let mut tables: Vec<Table> = Vec::new();
         // Each with the root page of its table.
         let mut indexes: Vec<(TableId, Index)> = Vec::new();
+        // Each with the place of its table, and its name.
+        let mut checks: Vec<(usize, String, String)> = Vec::new();
+        // The key after the last row that belongs to a table.
+        let mut end = 0;
         let root = pager.catalog_root();
         let mut cursor = Cursor::<u64>::new(pager, root)?;
         while let Some((key, entry)) = cursor.next(pager)? {
@@ -415,9 +489,11 @@ impl Catalog {
                         root,
                         columns: Vec::new(),
                         indexes: Vec::new(),
+                        checks: Vec::new(),
                         values: (roots >> 32) as PageNo,
                         key,
                     });
+                    end = key + 1;
                 }
                 [
                     Value::Text(name),
@@ -436,15 +512,30 @@ impl Catalog {
                         added,
                     });
                     // Removing the table relies on this.
-                    if key - table.key != table.columns.len() as u64 {
+                    if key - table.key != table.columns.len() as u64 || key != end {
                         return Err(damaged());
                     }
+                    end += 1;
                 }
                 [Value::Null, Value::Integer(_)] => {
                     let table = tables.last().ok_or_else(damaged)?;
-                    if table.identity().is_none() || key != table.number_key() {
+                    if table.identity().is_none() || key != table.number_key() || key != end {
                         return Err(damaged());
                     }
+                    end += 1;
+                }
+                [
+                    Value::Boolean(true),
+                    name @ (Value::Text(_) | Value::Null),
+                    Value::Text(sql),
+                ] if key == end => {
+                    let table = tables.len().checked_sub(1).ok_or_else(damaged)?;
+                    match (name, checks.last_mut()) {
+                        (Value::Text(name), _) => checks.push((table, name.clone(), sql.clone())),
+                        (_, Some((last, _, start))) if *last == table => start.push_str(sql),
+                        _ => return Err(damaged()),
+                    }
+                    end += 1;
                 }
                 [
                     name @ (Value::Text(_) | Value::Null),
@@ -487,6 +578,10 @@ impl Catalog {
                 }
                 _ => return Err(damaged()),
             }
+        }
+        for (table, name, sql) in checks {
+            let condition = parse_condition(&sql).map_err(|_| damaged())?;
+            tables[table].checks.push(Check { name, condition });
         }
         let (mut names, mut numbers) = (HashSet::new(), HashSet::new());
         for (id, index) in indexes {
@@ -917,7 +1012,7 @@ impl Catalog {
         pager: &mut Pager,
         name: String,
         columns: Vec<Column>,
-        keys: Vec<UniqueKey>,
+        rules: Rules,
     ) -> Result<()> {
         if self.tables.contains_key(&name) {
             return Err(Error::Semantic(format!("table '{name}' already exists")));
@@ -940,10 +1035,12 @@ impl Catalog {
             root: 0,
             columns,
             indexes: Vec::new(),
+            checks: Vec::new(),
             values: 0,
             key: 0,
         };
-        table.add_keys(keys)?;
+        table.add_keys(rules.keys)?;
+        table.add_checks(rules.checks)?;
         check_table(&table)?;
 
         self.claim_table(pager, &name)?;
@@ -972,6 +1069,10 @@ impl Catalog {
         }
         let mut table = self.claim_to_alter(pager, name)?;
         table.name.clone_from(&new_name);
+        for check in &mut table.checks {
+            let sql = &check.condition.sql;
+            check.condition = rename_in_condition(sql, Renamed::Table, name, &new_name)?;
+        }
         check_table(&table)?;
         self.claim_table(pager, &new_name)?;
         self.change().remove(name);
@@ -991,6 +1092,10 @@ impl Catalog {
         let place = old.column_index(name)?;
         old.check_new_column(&new_name)?;
         let mut altered = self.claim_to_alter(pager, table)?;
+        for check in &mut altered.checks {
+            let sql = &check.condition.sql;
+            check.condition = rename_in_condition(sql, Renamed::Column, name, &new_name)?;
+        }
         altered.columns[place].name = new_name;
         self.replace(altered)
     }
@@ -1002,19 +1107,15 @@ impl Catalog {
         pager: &mut Pager,
         table: &str,
         column: Column,
-        keys: Vec<UniqueKey>,
+        rules: Rules,
     ) -> Result<()> {
-        let old = self.table(table)?;
-        old.check_new_column(&column.name)?;
-        check_count(table, old.columns.len() + 1)?;
-        let mut altered = self.claim_to_alter(pager, table)?;
-        altered.columns.push(column);
-        check_identity(&altered.columns)?;
-        altered.add_keys(keys)?;
+        // What can't be added isn't claimed.
+        let altered = self.table(table)?.with_column(column, rules)?;
+        self.claim_to_alter(pager, table)?;
         self.replace(altered)
     }
 
-    /// Drops a column of a table, which no key or index may use. Waits if somebody
+    /// Drops a column of a table, which no key, index or rule may use. Waits if somebody
     /// is building an index with it.
     pub fn drop_column(&mut self, pager: &mut Pager, table: &str, name: &str) -> Result<()> {
         let old = self.table(table)?;
@@ -1030,6 +1131,12 @@ impl Catalog {
             };
             return Err(Error::Semantic(format!(
                 "column '{name}' can't be dropped, because {user} has it"
+            )));
+        }
+        if let Some(check) = old.checks.iter().find(|check| check.has_column(name)) {
+            return Err(Error::Semantic(format!(
+                "column '{name}' can't be dropped, because the rule '{}' uses it",
+                check.name
             )));
         }
         if old
@@ -1133,7 +1240,12 @@ fn check_identity(columns: &[Column]) -> Result<()> {
 /// root page may not be known yet, but any take up the same space, unless they
 /// are equal.
 fn check_table(table: &Table) -> Result<()> {
-    let entries = encode_table(&table.name, 1, 0, 0, &table.columns)?;
+    let table = Table {
+        number: 1,
+        root: 0,
+        ..table.clone()
+    };
+    let entries = encode_table(&table, 0)?;
     entries.iter().try_for_each(|entry| check_entry(entry))
 }
 
@@ -1222,25 +1334,24 @@ fn read_last_number(pager: &mut Pager, table: &Table) -> Result<i64> {
     }
 }
 
-/// The rows of the catalog that define a table. `values` is the root of the tree
-/// for its large values.
-fn encode_table(
-    name: &str,
-    number: u32,
-    root: PageNo,
-    values: PageNo,
-    columns: &[Column],
-) -> Result<Vec<Vec<u8>>> {
+/// The first row of the catalog that defines a table.
+fn encode_name(table: &Table) -> Result<Vec<u8>> {
     // Both are in one number, so that the entry always has the same length. Older
     // versions have a 0 in the upper half.
-    let roots = u64::from(values) << 32 | u64::from(root);
-    let mut table = vec![
-        Value::Text(name.to_string()),
+    let roots = u64::from(table.values) << 32 | u64::from(table.root);
+    let mut values = vec![
+        Value::Text(table.name.clone()),
         Value::Integer(roots.cast_signed()),
     ];
-    table.extend(encode_number(number, root));
-    let mut entries = vec![row::encode(&table)?];
-    for column in columns {
+    values.extend(encode_number(table.number, table.root));
+    row::encode(&values)
+}
+
+/// The rows of the catalog that define a table. `last` is the last number that a
+/// row has got automatically.
+fn encode_table(table: &Table, last: i64) -> Result<Vec<Vec<u8>>> {
+    let mut entries = vec![encode_name(table)?];
+    for column in &table.columns {
         let mut values = vec![
             Value::Text(column.name.clone()),
             Value::Integer(encode_type(column.data_type)),
@@ -1257,8 +1368,28 @@ fn encode_table(
         }
         entries.push(row::encode(&values)?);
     }
+    if table.identity().is_some() {
+        entries.push(encode_last_number(last)?);
+    }
+    for check in &table.checks {
+        let mut name = Value::Text(check.name.clone());
+        let mut rest = &check.condition.sql[..];
+        while !rest.is_empty() {
+            let (piece, others) = rest.split_at(rest.floor_char_boundary(MAX_PIECE));
+            entries.push(row::encode(&[
+                Value::Boolean(true),
+                name,
+                Value::Text(piece.into()),
+            ])?);
+            (name, rest) = (Value::Null, others);
+        }
+    }
     Ok(entries)
 }
+
+/// How much of a long text goes into one row of the catalog. The name of a rule
+/// has to fit there too.
+const MAX_PIECE: usize = 500;
 
 /// The first of the rows of the catalog that define an index. `table` is the
 /// number of its table.
@@ -1280,10 +1411,7 @@ fn encode_index(table: u32, index: &Index, build: Build) -> Result<Vec<u8>> {
 fn add_table(pager: &mut Pager, table: &mut Table) -> Result<()> {
     table.number = new_number(pager)?;
     table.root = btree::create::<u64>(pager)?;
-    let mut entries = encode_table(&table.name, table.number, table.root, 0, &table.columns)?;
-    if table.identity().is_some() {
-        entries.push(encode_last_number(0)?);
-    }
+    let entries = encode_table(table, 0)?;
     table.key = changes::append(pager, pager.catalog_root(), &entries)?;
     pager.schema_changed();
     Ok(())
@@ -1303,7 +1431,7 @@ fn remove_table(pager: &mut Pager, table: &Table) -> Result<()> {
 
 /// Removes the rows of a table in the catalog.
 fn remove_definition(pager: &mut Pager, table: &Table) -> Result<()> {
-    let end = table.number_key() + u64::from(table.identity().is_some());
+    let end = table.key + encode_table(table, 0)?.len() as u64;
     for key in table.key..end {
         btree::remove(pager, pager.catalog_root(), &key)?;
     }
@@ -1344,15 +1472,17 @@ fn replace_table(pager: &mut Pager, before: &Table, newest: &Table, now: &Table)
             btree::replace(pager, pager.catalog_root(), &index.key, &entry)?;
         }
     }
-    let (number, root) = (newest.number, newest.root);
-    let mut entries = encode_table(&now.name, number, root, newest.values, &now.columns)?;
-    if now.identity().is_some() {
-        let last = match newest.identity() {
-            Some(_) => read_last_number(pager, newest)?,
-            None => 0,
-        };
-        entries.push(encode_last_number(last)?);
-    }
+    let now = Table {
+        number: newest.number,
+        root: newest.root,
+        values: newest.values,
+        ..now.clone()
+    };
+    let last = match newest.identity() {
+        Some(_) => read_last_number(pager, newest)?,
+        None => 0,
+    };
+    let entries = encode_table(&now, last)?;
     remove_definition(pager, newest)?;
     let key = changes::append(pager, pager.catalog_root(), &entries)?;
     pager.schema_changed();
@@ -1385,7 +1515,10 @@ pub fn remove_index(pager: &mut Pager, index: &Index) -> Result<()> {
 
 /// Saves where the large values of a table are.
 pub fn set_values(pager: &mut Pager, table: &Table, values: PageNo) -> Result<()> {
-    let entry = encode_table(&table.name, table.number, table.root, values, &[])?.remove(0);
+    let entry = encode_name(&Table {
+        values,
+        ..table.clone()
+    })?;
     btree::replace(pager, pager.catalog_root(), &table.key, &entry)?;
     pager.schema_changed();
     Ok(())
@@ -1639,8 +1772,12 @@ mod tests {
         let root = pager.catalog_root();
         btree::remove(pager, root, &LAST_NUMBER).unwrap();
         let table = catalog.table("t").unwrap();
-        let entry = encode_table("t", table.root, table.root, 0, &[]).unwrap();
-        btree::replace(pager, root, &table.key, &entry[0]).unwrap();
+        let old_table = Table {
+            number: table.root,
+            ..Table::clone(table)
+        };
+        let entry = encode_name(&old_table).unwrap();
+        btree::replace(pager, root, &table.key, &entry).unwrap();
         for index in &table.indexes {
             let old = Index {
                 number: index.root,
