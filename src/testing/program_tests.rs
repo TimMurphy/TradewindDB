@@ -661,7 +661,7 @@ fn keys_stay_unique_when_programs_use_them_at_the_same_time() {
 }
 
 /// Creates an index, without adding any rows to it yet.
-fn begin_build(db: &mut Database, sql: &str) {
+pub fn begin_build(db: &mut Database, sql: &str) {
     let Ok(Command::Statement(statement)) = parse(sql) else {
         panic!("{sql}");
     };

@@ -420,8 +420,8 @@ impl<K: Key> Cursor<K> {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::collections::BTreeMap;
+pub mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
 
     use super::*;
     use crate::storage::disk::FileId;
@@ -504,34 +504,47 @@ mod tests {
         disk.content(FileId::Main).len() as u64 / 4096
     }
 
-    /// Checks that every page belongs either to the tree or to the free list,
-    /// and to it only once. Returns how many pages the tree has.
-    fn check_pages<K: TestKey>(pager: &mut Pager, root: PageNo) -> usize {
-        let mut seen = std::collections::BTreeSet::new();
+    /// Adds the pages of a tree to those that are in use.
+    pub fn add_pages<K: Key>(
+        pager: &mut Pager,
+        root: PageNo,
+        used: &mut BTreeSet<PageNo>,
+    ) -> Result<()> {
         let mut todo = vec![root];
         while let Some(no) = todo.pop() {
-            assert!(seen.insert(no), "page {no} is used twice");
-            let page = pager.page(no).unwrap();
-            if node::kind(page).unwrap() == K::INTERIOR {
-                todo.extend(
-                    (0..=node::count(page).unwrap()).map(|i| node::child::<K>(page, i).unwrap()),
-                );
+            assert!(used.insert(no), "page {no} is used twice");
+            let page = pager.page(no)?;
+            if node::kind(page)? == K::INTERIOR {
+                for index in 0..=node::count(page)? {
+                    todo.push(node::child::<K>(page, index)?);
+                }
             }
         }
-        let used = seen.len();
+        Ok(())
+    }
+
+    /// Checks that every page is either in use or free, and is free only once.
+    pub fn check_free_pages(pager: &mut Pager, used: &BTreeSet<PageNo>) -> Result<()> {
+        let mut seen = used.clone();
         let mut free = pager.first_free();
         while free != 0 {
             assert!(seen.insert(free), "page {free} is free and used");
-            let page = pager.page(free).unwrap();
-            assert_eq!(node::kind(page).unwrap(), Kind::Free);
+            let page = pager.page(free)?;
+            assert_eq!(node::kind(page)?, Kind::Free);
             free = node::link(page);
         }
-        assert_eq!(
-            seen.len() + 1,
-            pager.page_count() as usize,
-            "a page is lost"
-        );
-        used
+        let count = pager.page_count() as usize;
+        assert_eq!(seen.len() + 1, count, "a page is lost");
+        Ok(())
+    }
+
+    /// Checks the pages of a file with a single tree. Returns how many the tree
+    /// has.
+    fn check_pages<K: TestKey>(pager: &mut Pager, root: PageNo) -> usize {
+        let mut used = BTreeSet::new();
+        add_pages::<K>(pager, root, &mut used).unwrap();
+        check_free_pages(pager, &used).unwrap();
+        used.len()
     }
 
     #[test]
