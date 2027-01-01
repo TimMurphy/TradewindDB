@@ -41,13 +41,13 @@ const VERSION: u32 = 8;
 const OLDEST_VERSION: u32 = 2;
 
 /// How much memory each step of a query can use before it uses a file.
-const MEMORY: usize = 16 << 20;
+pub const MEMORY: usize = 16 << 20;
 
 /// How long a log can get before commits go to the other one.
-const CHECKPOINT_SIZE: u64 = 4 * 1024 * 1024;
+pub const CHECKPOINT_SIZE: u64 = 4 * 1024 * 1024;
 
 /// How many unchanged pages to keep in memory (4 MiB).
-const CACHE_PAGES: usize = 1024;
+pub const CACHE_PAGES: usize = 1024;
 
 /// Where page 0 has its checksum: next to the header rather than at the end.
 /// The rest of the page is zeros, so all that matters is in one disk sector,
@@ -186,6 +186,8 @@ pub struct Pager {
     /// Unchanged pages, by number and version. A version is the commit that
     /// wrote the page, or 0 if it is from the main file.
     clean: HashMap<(PageNo, u64), Box<Page>>,
+    /// The most pages to keep there.
+    cache_pages: usize,
     /// Pages changed since the last commit.
     dirty: BTreeMap<PageNo, Box<Page>>,
     /// Whether the database is new and nothing has been committed yet.
@@ -241,6 +243,7 @@ impl Pager {
             disk,
             wal: Wal::new(),
             checkpoint_size: CHECKPOINT_SIZE,
+            cache_pages: CACHE_PAGES,
             view: 0,
             header: Header::default(),
             clean: HashMap::new(),
@@ -267,7 +270,17 @@ impl Pager {
             // folder, and keeps the main file locked. Once the file has this
             // version's format, older ones refuse it, but one could still
             // create a database in an empty file.
-            let result = match pager.disk.try_lock(Lock::Main, LockKind::Exclusive) {
+            // Somebody who can't write to it may be finding out just now whether anybody
+            // has it open, which takes no time.
+            let mut locked = pager.disk.try_lock(Lock::Main, LockKind::Exclusive);
+            for _ in 0..10 {
+                if !matches!(locked, Ok(false)) {
+                    break;
+                }
+                pager.disk.sleep(Duration::from_millis(5));
+                locked = pager.disk.try_lock(Lock::Main, LockKind::Exclusive);
+            }
+            let result = match locked {
                 Ok(true) => pager.recover(),
                 Ok(false) => Err(Error::Locked),
                 Err(e) => Err(e.into()),
@@ -328,7 +341,7 @@ impl Pager {
         } else {
             let main = Header::decode(&page)?;
             self.wal = Wal::recover(disk, Some(main.id))?;
-            if read_u32(&page, 8) != VERSION {
+            if read_u32(&page, 8) != VERSION && disk.can_write() {
                 // Before anything else, because an older program wouldn't
                 // notice a second log, or keep indexes up to date.
                 disk.write(FileId::Main, 0, &main.encode()[..])?;
@@ -423,7 +436,6 @@ impl Pager {
         self.memory
     }
 
-    #[cfg(test)]
     pub fn set_memory(&mut self, memory: usize) {
         self.memory = memory;
     }
@@ -810,7 +822,10 @@ impl Pager {
         self.header.first_free
     }
 
-    #[cfg(test)]
+    pub fn set_cache_pages(&mut self, count: usize) {
+        self.cache_pages = count;
+    }
+
     pub fn set_checkpoint_size(&mut self, size: u64) {
         self.checkpoint_size = size;
     }
@@ -1022,7 +1037,7 @@ impl Pager {
     }
 
     fn cache(&mut self, key: (PageNo, u64), page: Box<Page>) {
-        if self.clean.len() >= CACHE_PAGES {
+        if self.clean.len() >= self.cache_pages {
             // Crude, but it bounds memory, and the hot pages soon return.
             self.clean.clear();
         }

@@ -91,6 +91,13 @@ pub enum Statement {
     Explain(Box<Statement>),
 }
 
+impl Statement {
+    /// Whether it changes nothing.
+    pub fn is_query(&self) -> bool {
+        matches!(self, Statement::Select(_) | Statement::Explain(_))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Insert {
     pub table: String,

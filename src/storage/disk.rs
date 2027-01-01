@@ -104,6 +104,11 @@ pub enum LockKind {
 /// Nothing is certain to survive a crash until it has been synced: a file's
 /// content by [`Disk::sync`], and its existence by [`Disk::sync_directory`].
 pub trait Disk: Send + Sync {
+    /// Whether the main file can be changed, and there can be logs.
+    fn can_write(&self) -> bool {
+        true
+    }
+
     /// The length of a file, or 0 for a log that doesn't exist.
     fn length(&mut self, file: FileId) -> io::Result<u64>;
     fn read(&mut self, file: FileId, offset: u64, buffer: &mut [u8]) -> io::Result<()>;
@@ -173,6 +178,8 @@ pub struct RealDisk {
     /// The main file's path, with symbolic links resolved, so that they lead
     /// to the same logs. Files with several hard links are refused.
     path: PathBuf,
+    /// Whether to create the main file if it is missing.
+    creates: bool,
     log: LogFile,
     log2: LogFile,
     folder: PathBuf,
@@ -205,28 +212,46 @@ impl LogFile {
     }
 }
 
-fn open_main(path: &Path) -> io::Result<File> {
+fn open_main(path: &Path, creates: bool) -> io::Result<File> {
     let main = OpenOptions::new()
         .read(true)
         .write(true)
-        .create(true)
+        .create(creates)
         .truncate(false)
         .open(path)?;
     check_links(&main)?;
     Ok(main)
 }
 
+pub fn read_at(file: &mut File, offset: u64, buffer: &mut [u8]) -> io::Result<()> {
+    file.seek(SeekFrom::Start(offset))?;
+    file.read_exact(buffer)
+}
+
+/// Lets the same people use a new file as the main one.
+pub fn share(file: &File, main: &File) {
+    #[cfg(unix)]
+    share_like(file, main, false);
+    #[cfg(not(unix))]
+    let _ = (file, main);
+}
+
 /// The path of a file that belongs to the database at `path`.
-fn with_ending(path: &Path, ending: &str) -> PathBuf {
+pub fn with_ending(path: &Path, ending: &str) -> PathBuf {
     let mut path = OsString::from(path);
     path.push(ending);
     path.into()
 }
 
 impl RealDisk {
-    /// Opens a database's files, creating the main one if needed.
+    #[cfg(test)]
     pub fn open(path: &Path) -> Result<RealDisk> {
-        let main = open_main(path)?;
+        RealDisk::open_or_create(path, true)
+    }
+
+    /// Opens a database's files. The main one has to exist, unless this `creates` it.
+    pub fn open_or_create(path: &Path, creates: bool) -> Result<RealDisk> {
+        let main = open_main(path, creates)?;
         let path = path.canonicalize()?;
         let log = |ending| LogFile {
             file: None,
@@ -241,6 +266,7 @@ impl RealDisk {
             locks: Vec::new(),
             opened: Instant::now(),
             path,
+            creates,
         })
     }
 
@@ -482,7 +508,7 @@ fn share_like(log: &File, main: &File, is_folder: bool) {
 /// Refuses a file that has several names through hard links. Each name would
 /// lead to a different log, so changes in one of them could be missed.
 #[cfg(unix)]
-fn check_links(main: &File) -> io::Result<()> {
+pub fn check_links(main: &File) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt;
     if main.metadata()?.nlink() > 1 {
         return Err(io::Error::other(
@@ -494,7 +520,7 @@ fn check_links(main: &File) -> io::Result<()> {
 
 /// The standard library only tells the number of hard links on Unix.
 #[cfg(not(unix))]
-fn check_links(_: &File) -> io::Result<()> {
+pub fn check_links(_: &File) -> io::Result<()> {
     Ok(())
 }
 
@@ -507,9 +533,7 @@ impl Disk for RealDisk {
     }
 
     fn read(&mut self, file: FileId, offset: u64, buffer: &mut [u8]) -> io::Result<()> {
-        let file = self.file(file)?;
-        file.seek(SeekFrom::Start(offset))?;
-        file.read_exact(buffer)
+        read_at(self.file(file)?, offset, buffer)
     }
 
     fn write(&mut self, file: FileId, offset: u64, bytes: &[u8]) -> io::Result<()> {
@@ -594,7 +618,7 @@ impl Disk for RealDisk {
     }
 
     fn open_main(&mut self) -> io::Result<()> {
-        self.main = open_main(&self.path)?;
+        self.main = open_main(&self.path, self.creates)?;
         Ok(())
     }
 
@@ -631,13 +655,9 @@ impl Disk for RealDisk {
         self.remove_data(FileId::Compact);
     }
 
-    #[cfg(unix)]
     fn share(&mut self, file: &File) {
-        share_like(file, &self.main, false);
+        share(file, &self.main);
     }
-
-    #[cfg(not(unix))]
-    fn share(&mut self, _: &File) {}
 
     fn name(&self, file: FileId) -> String {
         let path = match file {
