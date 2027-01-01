@@ -208,7 +208,13 @@ impl Database {
         while let Some(statement) = next {
             self.begin()?;
             match self.run_statement(statement) {
-                Err(Error::Conflict(_)) => self.rollback(),
+                Err(Error::Conflict(_)) => {
+                    // The rows stay claimed. Otherwise a statement that
+                    // changes many could conflict again every time.
+                    self.pager.end_snapshot();
+                    self.catalog.rollback();
+                    self.changes.clear();
+                }
                 result => {
                     let result = result?;
                     self.commit()?;
@@ -216,7 +222,9 @@ impl Database {
                     return Ok(result);
                 }
             }
-            if self.pager.waited_too_long() {
+            // If it has the rows, nobody is left to wait for. Otherwise it gave
+            // them up because of a circle.
+            if !self.pager.has_claims() && self.pager.waited_too_long() {
                 break;
             }
             next = copy.clone();

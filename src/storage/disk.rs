@@ -102,6 +102,8 @@ pub trait Disk: Send + Sync {
     fn sync(&mut self, file: FileId) -> io::Result<()>;
     fn sync_directory(&mut self) -> io::Result<()>;
 
+    /// Whether a file exists. If that can't be found out, this is true, and
+    /// using the file then reports the problem.
     fn exists(&mut self, file: FileId) -> bool;
     fn create_log(&mut self, log: FileId) -> io::Result<()>;
     fn remove_log(&mut self, log: FileId) -> io::Result<()>;
@@ -122,6 +124,9 @@ pub trait Disk: Send + Sync {
     /// Takes a lock, and waits for it if necessary. A session must not take a
     /// lock that it has.
     fn lock(&mut self, lock: Lock, kind: LockKind) -> io::Result<()>;
+    /// Closes a file in the lock folder. It is opened again when needed.
+    fn close(&mut self, file: FileId);
+
     /// Takes a lock if that is possible at once.
     fn try_lock(&mut self, lock: Lock, kind: LockKind) -> io::Result<bool>;
     /// Releases a lock. The system releases those of a session that ends.
@@ -300,14 +305,25 @@ impl RealDisk {
         Ok(file)
     }
 
+    /// Closes the file of a session's lock, which isn't held. There can be many
+    /// of these, and each session looks at those of others.
+    fn close_session_lock(&mut self, lock: Lock) {
+        if let Lock::Session(_) = lock {
+            self.locks.retain(|(other, _)| *other != lock);
+        }
+    }
+
     /// Removes a file with data from the folder, if it is ours. Returns
     /// whether there was one.
     fn remove_data(&self, id: FileId) -> bool {
         let (name, magic) = folder_file(id);
         let path = self.folder.join(name);
-        let is_file = fs::symlink_metadata(&path).is_ok_and(|file| file.is_file());
+        // Opening something else, such as a named pipe, could take for ever.
+        if !fs::symlink_metadata(&path).is_ok_and(|file| file.is_file()) {
+            return false;
+        }
         let is_ours = File::open(&path).and_then(|file| starts_with(&file, magic));
-        is_file && is_ours.unwrap_or(false) && fs::remove_file(path).is_ok()
+        is_ours.unwrap_or(false) && fs::remove_file(path).is_ok()
     }
 
     /// The file of a lock, opened if it hasn't been yet.
@@ -491,7 +507,8 @@ impl Disk for RealDisk {
     fn exists(&mut self, file: FileId) -> bool {
         if let FileId::Claims(_) = file {
             let known = self.files.iter().any(|(id, _)| *id == file);
-            return known || self.folder.join(folder_file(file).0).exists();
+            let path = self.folder.join(folder_file(file).0);
+            return known || path.try_exists().unwrap_or(true);
         }
         match self.log_file(file) {
             // If it can't be opened, something else will report that.
@@ -631,6 +648,10 @@ impl Disk for RealDisk {
         }
     }
 
+    fn close(&mut self, file: FileId) {
+        self.files.retain(|(other, _)| *other != file);
+    }
+
     fn lock(&mut self, lock: Lock, kind: LockKind) -> io::Result<()> {
         let file = self.lock_handle(lock)?;
         retry(|| match kind {
@@ -656,6 +677,9 @@ impl Disk for RealDisk {
                 Err(TryLockError::Error(e)) => Err(e),
             }
         })?;
+        if !free {
+            self.close_session_lock(lock);
+        }
         Ok(free)
     }
 
@@ -666,6 +690,7 @@ impl Disk for RealDisk {
             // Closing the file releases the lock in any case.
             self.locks
                 .retain(|(other, file)| *other != lock || file.unlock().is_ok());
+            self.close_session_lock(lock);
         }
     }
 
@@ -689,4 +714,63 @@ fn a_link_is_not_what_it_leads_to() {
     assert!(is_at(&File::open(&folder).unwrap(), &folder));
     assert!(!is_at(&File::open(&link).unwrap(), &link));
     fs::remove_dir_all(&folder).unwrap();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::claims::Claims;
+
+    /// Otherwise a session could overlook what others have claimed.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_cannot_be_looked_at_is_not_missing() {
+        let name = format!("tradewind-looped-{}.tradewind", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        let _ = fs::remove_file(&path);
+        let mut disk = RealDisk::open(&path).unwrap();
+        disk.open_folder().unwrap();
+        assert!(!disk.exists(FileId::Claims(0)));
+        // A link to itself can't be followed.
+        let claims = disk.folder.join("claims-1");
+        std::os::unix::fs::symlink(&claims, &claims).unwrap();
+        assert!(disk.exists(FileId::Claims(0)));
+        let result = Claims::default().claim(&mut disk, 1, &[1], None);
+        assert!(result.is_err());
+        fs::remove_file(&claims).unwrap();
+        disk.remove_folder();
+        drop(disk);
+        fs::remove_file(&path).unwrap();
+    }
+
+    /// Otherwise a program with many sessions would run out of them.
+    #[test]
+    fn a_session_does_not_keep_the_files_of_others_open() {
+        let name = format!("tradewind-files-{}.tradewind", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        let _ = fs::remove_file(&path);
+        let open = |_| {
+            let mut disk = RealDisk::open(&path).unwrap();
+            disk.open_folder().unwrap();
+            (Claims::default(), disk)
+        };
+        let mut sessions: Vec<_> = (0..10).map(open).collect();
+        for (number, (claims, disk)) in sessions.iter_mut().enumerate() {
+            claims.claim(disk, 1, &[number as u64], None).unwrap();
+        }
+        for (claims, disk) in &mut sessions {
+            let result = claims.claim(disk, 1, &[0, 9], Some(Duration::ZERO));
+            assert!(result.is_err());
+            // Its own file, its number's lock, and those for the gate and
+            // for claims.
+            assert!(disk.files.len() <= 1, "{}", disk.files.len());
+            assert!(disk.locks.len() <= 3, "{}", disk.locks.len());
+        }
+        let (_, mut last) = sessions.pop().unwrap();
+        drop(sessions);
+        last.remove_folder();
+        assert!(!last.folder.exists());
+        drop(last);
+        fs::remove_file(&path).unwrap();
+    }
 }

@@ -1,12 +1,12 @@
 //! Tests with several simulated programs at once, and of the simulation.
 
 use std::io;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::interleave::interleave;
 use crate::sim_disk::{Fault, SimDisk, Survival};
-use crate::storage::disk::{Disk, FileId, LockKind};
+use crate::storage::disk::{Disk, FileId, Lock, LockKind};
 use crate::test_util::Random;
 use crate::{Database, Error, QueryResult, Value};
 
@@ -737,6 +737,38 @@ fn a_table_is_only_created_once() {
     assert!(matches!(result, Err(Error::Conflict(_))), "{result:?}");
 }
 
+/// Programs that keep changing single rows don't keep another from changing
+/// all of them at once.
+#[test]
+fn a_large_change_is_not_starved_by_small_ones() {
+    const ACCOUNTS: i64 = 30;
+    for seed in 0..20 {
+        let disk = disk_with_accounts(ACCOUNTS);
+        let done = Mutex::new(false);
+        let outcome = interleave(&disk, seed, 4, |index, disk| {
+            let mut db = Database::open_on(Box::new(disk)).unwrap();
+            db.set_wait_limit(None);
+            if index == 0 {
+                let result = db.execute("UPDATE a SET note = 1");
+                *done.lock().unwrap() = true;
+                assert_eq!(result.unwrap(), QueryResult::Updated(ACCOUNTS as u64));
+                return 0;
+            }
+            for count in 0..2000 {
+                if *done.lock().unwrap() {
+                    return count;
+                }
+                set(&mut db, (count * 7 + index as i64) % ACCOUNTS, count).unwrap();
+            }
+            panic!("seed {seed}: the large change has to wait too long");
+        });
+        assert!(outcome.results.iter().sum::<i64>() < 300, "seed {seed}");
+        let mut db = session(&disk);
+        let result = db.execute("SELECT id FROM a WHERE note = 1").unwrap();
+        assert!(matches!(result, QueryResult::Rows { rows, .. } if rows.len() == 30));
+    }
+}
+
 /// A session is killed after it has changed a row. Then another gets its
 /// number, and has a disk error at each operation in turn. Nobody has to wait
 /// for what either had claimed.
@@ -834,4 +866,48 @@ fn a_session_that_cannot_start_claims_nothing() {
         set(&mut third, 0, 3).unwrap_or_else(|e| panic!("operation {operation}: {e}"));
     }
     assert!(failed > 3, "{failed}");
+}
+
+/// An older version only looks at whether the file itself is locked.
+#[test]
+fn a_new_file_stays_locked_until_it_is_a_database() {
+    use crate::storage::disk::RealDisk;
+    use crate::storage::pager::Pager;
+    let name = format!("tradewind-new-{}.tradewind", std::process::id());
+    let path = std::env::temp_dir().join(name);
+    let _ = std::fs::remove_file(&path);
+    let is_locked = || std::fs::File::open(&path).unwrap().try_lock().is_err();
+    let pager = Pager::open(Box::new(RealDisk::open(&path).unwrap())).unwrap();
+    assert!(is_locked());
+    drop(pager);
+    assert!(!is_locked());
+    let db = Database::open(&path).unwrap();
+    assert!(!is_locked());
+    db.close().unwrap();
+    std::fs::remove_file(&path).unwrap();
+}
+
+/// Otherwise somebody else could change the rows before every new attempt.
+#[test]
+fn a_statement_that_is_run_again_keeps_its_claims() {
+    let disk = disk_with_accounts(1);
+    let mut db = session(&disk);
+    let mut other = session(&disk);
+    other.set_wait_limit(Some(Duration::ZERO));
+    let refused = Arc::new(Mutex::new(None));
+    let (next, result) = (disk.clone(), refused.clone());
+    // Once the statement has its snapshot, and is about to claim the row.
+    disk.interrupt(Lock::Claims, move || {
+        set(&mut other, 0, 1).unwrap();
+        // When it takes its second snapshot.
+        next.interrupt(Lock::Snapshots(0), move || {
+            let outcome = set(&mut other, 0, 2);
+            *result.lock().unwrap() = Some(matches!(outcome, Err(Error::Timeout)));
+        });
+    });
+    // This isn't waiting, so it works without any time for that.
+    db.set_wait_limit(Some(Duration::ZERO));
+    db.execute("UPDATE a SET note = 1").unwrap();
+    assert_eq!(*refused.lock().unwrap(), Some(true));
+    assert_eq!(balances(&mut db).unwrap(), [(0, 1)]);
 }

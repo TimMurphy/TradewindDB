@@ -833,3 +833,21 @@ fn waiting_for_a_row_can_be_limited() {
     let result = two.execute("UPDATE t SET ok = NULL");
     assert_eq!(result.unwrap(), QueryResult::Updated(4));
 }
+
+/// Opening a named pipe waits until somebody writes to it.
+#[cfg(unix)]
+#[test]
+fn a_pipe_in_the_lock_folder_is_refused() {
+    let file = TempFile::new("pipe");
+    drop(sample(&file));
+    let pipe = file.lock_folder().join("state");
+    std::fs::create_dir(file.lock_folder()).unwrap();
+    let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+    assert!(made.unwrap().success());
+    let path = file.0.clone();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || sender.send(Database::open(path).is_err()));
+    assert_eq!(receiver.recv_timeout(Duration::from_secs(20)), Ok(true));
+    assert!(pipe.exists());
+    std::fs::remove_dir_all(file.lock_folder()).unwrap();
+}

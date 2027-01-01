@@ -238,13 +238,17 @@ impl Pager {
         };
         if pager.disk.try_lock(Lock::Open, LockKind::Exclusive)? {
             // An older version may have it open. It doesn't know about the lock
-            // folder, and keeps the main file locked.
+            // folder, and keeps the main file locked. Once the file has this
+            // version's format, older ones refuse it, but one could still
+            // create a database in an empty file.
             let result = match pager.disk.try_lock(Lock::Main, LockKind::Exclusive) {
                 Ok(true) => pager.recover(),
                 Ok(false) => Err(Error::Locked),
                 Err(e) => Err(e.into()),
             };
-            pager.disk.unlock(Lock::Main);
+            if result.is_err() || !pager.new {
+                pager.disk.unlock(Lock::Main);
+            }
             if let Err(e) = result {
                 pager.disk.remove_folder();
                 return Err(e);
@@ -352,9 +356,9 @@ impl Pager {
                     });
                     return Ok(());
                 }
-                Ok(false) => self.end(),
+                Ok(false) => self.end_snapshot(),
                 Err(e) => {
-                    self.end();
+                    self.end_snapshot();
                     return Err(e);
                 }
             }
@@ -363,10 +367,16 @@ impl Pager {
 
     /// Gives up the snapshot, if there is one, and all claims to rows.
     pub fn end(&mut self) {
+        self.end_snapshot();
+        self.claims.release(self.disk.as_mut());
+    }
+
+    /// Gives up the snapshot, but keeps the claims. Nobody else can change
+    /// those rows, so the next snapshot has their newest version.
+    pub fn end_snapshot(&mut self) {
         if let Some(snapshot) = self.snapshot.take() {
             self.disk.unlock(Lock::Snapshots(snapshot.log));
         }
-        self.claims.release(self.disk.as_mut());
     }
 
     /// Sets how long [`Pager::claim`] may wait, in total, from now on.
@@ -379,6 +389,10 @@ impl Pager {
     pub fn waited_too_long(&mut self) -> bool {
         let now = self.disk.now();
         self.deadline.is_some_and(|deadline| now >= deadline)
+    }
+
+    pub fn has_claims(&self) -> bool {
+        self.claims.any()
     }
 
     /// Keeps other transactions from changing rows of the table with this root
@@ -760,6 +774,7 @@ impl Pager {
             return Err(e);
         }
         self.new = false;
+        self.disk.unlock(Lock::Main);
         let header = self.header;
         let published = self
             .wal
@@ -890,6 +905,9 @@ impl Pager {
         let last = self.disk.try_lock(Lock::Open, LockKind::Exclusive)?;
         let mut result = self.check_usable();
         if last {
+            if self.new {
+                self.disk.unlock(Lock::Main);
+            }
             if result.is_ok() && !self.new {
                 result = self.remove_logs();
             }

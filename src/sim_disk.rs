@@ -711,6 +711,8 @@ impl Disk for SimDisk {
         SimDisk::try_lock(self, &self.lock_name(lock), kind)
     }
 
+    fn close(&mut self, _file: FileId) {}
+
     fn now(&mut self) -> Duration {
         match &self.task {
             Some(task) => task.now(),

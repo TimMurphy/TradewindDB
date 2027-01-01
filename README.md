@@ -52,7 +52,7 @@ Any number of programs can have a database open at once. So can threads of one p
 - A statement outside a transaction is run again automatically, so it doesn't fail with `Error::Conflict`.
 - Conflicts are only about changing the same row. If a transaction decides something by reading rows that it doesn't change, others may change those meanwhile.
 
-Don't do this on a network drive, because file locks are unreliable there.
+Each open `Database` uses about a dozen files, which counts towards the system's limit for a program. Don't share a database on a network drive, because file locks are unreliable there.
 
 ## Supported SQL
 
