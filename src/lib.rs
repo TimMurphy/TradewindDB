@@ -30,9 +30,11 @@ mod error;
 mod exec;
 mod expr;
 mod group;
+mod interrupt;
 mod lookup;
 mod prepared;
 mod query;
+mod rows;
 mod runs;
 mod sql;
 mod storage;
@@ -45,12 +47,14 @@ use std::time::Duration;
 
 pub use error::{Error, Result};
 pub use exec::QueryResult;
+pub use interrupt::Interrupter;
 pub use prepared::{Prepared, Sql};
-pub use value::{DataType, Value};
+pub use rows::{Column, Row, Rows};
+pub use value::{DataType, FromValue, Value};
 
-use build::Step;
 use catalog::Catalog;
 use changes::Changes;
+use query::{Query, Source, Step};
 use sql::ast::{Command, Statement};
 use storage::disk::{Disk, RealDisk};
 use storage::pager::Pager;
@@ -76,6 +80,8 @@ pub struct Database {
     /// What the current transaction has changed.
     changes: Changes,
     transaction: Transaction,
+    /// Whether a query has begun and not ended.
+    reading: bool,
     wait_limit: Option<Duration>,
     /// How many rows each commit adds to an index that is being built.
     build_rows: usize,
@@ -107,6 +113,7 @@ impl Database {
             catalog,
             changes: Changes::default(),
             transaction: Transaction::None,
+            reading: false,
             wait_limit: Some(WAIT_LIMIT),
             build_rows: build::ROWS,
         };
@@ -118,6 +125,8 @@ impl Database {
     /// building them. They do no harm, other than taking up space and time, so
     /// if this doesn't work, it is left to the next session.
     fn remove_abandoned_indexes(&mut self) {
+        // This can come after an interruption, and nobody may interrupt it again.
+        let interrupter = self.pager.set_interrupter(Interrupter::default());
         for name in self.catalog.unfinished_indexes() {
             // The name of one that is still being built is claimed.
             self.pager.set_wait(Some(Duration::ZERO));
@@ -135,6 +144,7 @@ impl Database {
             }
             self.pager.end();
         }
+        self.pager.set_interrupter(interrupter);
     }
 
     /// Sets how long a statement may wait for other transactions that have
@@ -195,9 +205,104 @@ impl Database {
         self.execute_command(&|| sql.command(values))
     }
 
+    /// Runs a `SELECT`, and returns its rows one at a time, so that the result
+    /// doesn't have to fit in memory. Parameters work as in
+    /// [`execute_with`](Database::execute_with).
+    ///
+    /// ```
+    /// use tradewinddb::Database;
+    ///
+    /// # let path = std::env::temp_dir().join(format!("tradewind-doc-query-{}.tradewind", std::process::id()));
+    /// # let _ = std::fs::remove_file(&path);
+    /// # let mut db = Database::open(&path)?;
+    /// # db.execute("CREATE TABLE ports (name TEXT NOT NULL, depth INTEGER)")?;
+    /// # db.execute("INSERT INTO ports VALUES ('Lisbon', 17), ('Macau', 4)")?;
+    /// for row in db.query("SELECT name, depth FROM ports WHERE depth > ?", &[5.into()])? {
+    ///     let row = row?;
+    ///     let name: String = row.get("name")?;
+    ///     let depth: Option<i64> = row.get("depth")?;
+    ///     assert_eq!((&name[..], depth), ("Lisbon", Some(17)));
+    /// }
+    /// # drop(db);
+    /// # std::fs::remove_file(&path)?;
+    /// # Ok::<(), tradewinddb::Error>(())
+    /// ```
+    pub fn query(&mut self, sql: impl Sql, values: &[Value]) -> Result<Rows<'_>> {
+        self.prepare_to_run()?;
+        if self.transaction == Transaction::Aborted {
+            return Err(Error::Aborted);
+        }
+        match self.start_query(&sql, values) {
+            Ok(query) => Ok(Rows::new(self, query.columns, query.step)),
+            Err(e) => {
+                self.undo();
+                Err(e)
+            }
+        }
+    }
+
+    fn start_query(&mut self, sql: &impl Sql, values: &[Value]) -> Result<Query> {
+        let Command::Statement(Statement::Select(select)) = sql.command(values)? else {
+            return Err(Error::Semantic(
+                "only a SELECT has rows to read, so use execute for this statement".into(),
+            ));
+        };
+        if self.transaction == Transaction::None {
+            self.begin()?;
+        }
+        let query = query::plan(&self.catalog, *select)?;
+        self.reading = true;
+        Ok(query)
+    }
+
+    /// The next row of the query that is being read.
+    fn next_row(&mut self, step: &mut dyn Step) -> Result<Option<Vec<Value>>> {
+        self.pager.interrupter().check()?;
+        step.next(&mut Source {
+            pager: &mut self.pager,
+            changes: &self.changes,
+        })
+    }
+
+    /// Ends the query that is being read.
+    fn end_query(&mut self, failed: bool) {
+        self.reading = false;
+        if failed {
+            self.undo();
+        } else if self.transaction == Transaction::None {
+            self.pager.end();
+        } else {
+            self.pager.remove_temporary();
+        }
+    }
+
+    /// Returns what stops the statements of this `Database` from other threads,
+    /// for as long as it exists.
+    pub fn interrupter(&self) -> Interrupter {
+        self.pager.interrupter().clone()
+    }
+
+    /// Comes before every statement.
+    fn prepare_to_run(&mut self) -> Result<()> {
+        // `Rows` does this when it is dropped, but a program can leak it.
+        if self.reading {
+            self.end_query(false);
+        }
+        self.pager.interrupter().clear();
+        self.pager.check_usable()
+    }
+
+    /// Undoes what a statement has done that failed.
+    fn undo(&mut self) {
+        self.rollback();
+        if self.transaction == Transaction::Open {
+            self.transaction = Transaction::Aborted;
+        }
+    }
+
     /// Runs what `command` returns, which is called again if it has to run again.
     fn execute_command(&mut self, command: &dyn Fn() -> Result<Command>) -> Result<QueryResult> {
-        self.pager.check_usable()?;
+        self.prepare_to_run()?;
         if self.transaction == Transaction::Aborted {
             let Ok(Command::Rollback) = command() else {
                 return Err(Error::Aborted);
@@ -208,10 +313,7 @@ impl Database {
 
         let result = self.run(command);
         if result.is_err() {
-            self.rollback();
-            if self.transaction == Transaction::Open {
-                self.transaction = Transaction::Aborted;
-            }
+            self.undo();
         }
         result
     }
@@ -340,11 +442,12 @@ impl Database {
         self.pager.begin()?;
         self.pager.start_writing()?;
         let step = build::step(&mut self.pager, table, index, self.build_rows)?;
-        self.pager.commit_part(matches!(step, Step::Partial))?;
+        self.pager
+            .commit_part(matches!(step, build::Step::Partial))?;
         match step {
-            Step::Partial => Ok(false),
-            Step::Finished => Ok(true),
-            Step::Removed(e) => Err(e),
+            build::Step::Partial => Ok(false),
+            build::Step::Finished => Ok(true),
+            build::Step::Removed(e) => Err(e),
         }
     }
 

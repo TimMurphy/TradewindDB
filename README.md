@@ -39,20 +39,29 @@ From Rust:
 use tradewinddb::Database;
 
 let mut db = Database::open("ports.tradewind")?;
-let result = db.execute("SELECT name FROM ports WHERE depth > 10")?;
+db.execute("UPDATE ports SET depth = 18 WHERE name = 'Lisbon'")?;
+for row in db.query("SELECT name, depth FROM ports WHERE depth > ?", &[10.into()])? {
+    let row = row?;
+    let name: String = row.get("name")?;
+    let depth: Option<i64> = row.get("depth")?;
+}
 ```
+
+`query` reads one row after the other, so the result doesn't have to fit in memory. A column that can be `NULL` needs an `Option`.
 
 Never put values that come from outside your program into the SQL text. Use parameters for them, which are never taken for SQL. To run a statement many times, parse it only once with `Prepared`:
 
 ```rust
-use tradewinddb::{Prepared, Value};
+use tradewinddb::Prepared;
 
 let insert = Prepared::new("INSERT INTO ports VALUES (?, ?)")?;
-db.execute_with(&insert, &[Value::Text(name), Value::Integer(depth)])?;
-db.execute_with("DELETE FROM ports WHERE name = ?", &[Value::Text(old_name)])?;
+db.execute_with(&insert, &[name.into(), depth.into()])?;
+db.execute_with("DELETE FROM ports WHERE name = ?", &[old_name.into()])?;
 ```
 
 With `?1`, `?2` and so on instead of `?`, a value can be used more than once.
+
+To stop a statement that takes too long, call `interrupt` from another thread, on what `Database::interrupter` returns. The statement then fails with `Error::Interrupted`, and has changed nothing.
 
 ## Several programs and threads
 
@@ -120,7 +129,7 @@ To back up a database, copy it while no program has it open and there are no log
 
 - `src/lib.rs`: the library's API, and running statements and transactions
 - `src/sql/`: turns SQL text into a syntax tree
-- `src/prepared.rs`: prepared statements and parameters
+- `src/prepared.rs`, `rows.rs` and `interrupt.rs`: prepared statements and parameters, rows of a result, and stopping statements
 - `src/exec.rs`, `query.rs`, `expr.rs`, `lookup.rs`, `build.rs`, `catalog.rs` and `changes.rs`: run statements, evaluate conditions, choose and build indexes, and keep track of tables and of what a transaction has changed
 - `src/storage/`: pages, B+trees, the write-ahead logs, and the locks that sessions share
 - `src/bin/tradewind.rs`: the shell

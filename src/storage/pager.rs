@@ -21,6 +21,7 @@ use super::state::{LogState, LogStatus, State};
 use super::temporary::{self, Block, Temporary};
 use super::wal::{AppendError, MainFile, Outcome, Place, Wal, damaged};
 use crate::error::{Error, Result};
+use crate::interrupt::Interrupter;
 
 pub const PAGE_SIZE: usize = 4096;
 /// Where the part of a page that its user can fill ends. A checksum follows.
@@ -201,6 +202,7 @@ pub struct Pager {
     memory: usize,
     /// When to give up waiting for a row.
     deadline: Option<Duration>,
+    interrupter: Interrupter,
     /// Whether there is nothing to do any more when this is dropped.
     closed: bool,
 }
@@ -245,6 +247,7 @@ impl Pager {
             temporary: None,
             memory: MEMORY,
             deadline: None,
+            interrupter: Interrupter::default(),
             // Until the database has been recovered, or somebody else turns
             // out to have it open, the state file can't be trusted. Closing
             // the database would rely on it, and could lose commits.
@@ -417,6 +420,7 @@ impl Pager {
 
     /// Writes a block to the temporary file, and starts that if necessary.
     pub fn write_block(&mut self, bytes: &[u8]) -> Result<Block> {
+        self.interrupter.check()?;
         let block_size = self.block_size();
         let disk = self.disk.as_mut();
         if self.temporary.is_none() {
@@ -428,6 +432,7 @@ impl Pager {
 
     /// Adds what is in a block to `bytes`, and frees the block.
     pub fn read_block(&mut self, block: Block, bytes: &mut Vec<u8>) -> Result<()> {
+        self.interrupter.check()?;
         let file = self.temporary.as_mut();
         let file = file.ok_or_else(|| Error::corrupt("a temporary file has gone missing"))?;
         file.read(self.disk.as_mut(), block, bytes)
@@ -447,6 +452,18 @@ impl Pager {
         self.deadline = limit.and_then(|limit| now.checked_add(limit));
     }
 
+    /// What stops the statement. Reading and changing pages checks it, so others
+    /// only have to do so where they work for long without that. Once the log is
+    /// written at a commit, nothing does any more.
+    pub fn interrupter(&self) -> &Interrupter {
+        &self.interrupter
+    }
+
+    /// Lets something else stop statements, and returns what did so before.
+    pub fn set_interrupter(&mut self, interrupter: Interrupter) -> Interrupter {
+        std::mem::replace(&mut self.interrupter, interrupter)
+    }
+
     /// Whether the time set by [`Pager::set_wait`] is over.
     pub fn waited_too_long(&mut self) -> bool {
         let now = self.disk.now();
@@ -462,8 +479,13 @@ impl Pager {
     /// Returns the keys that weren't claimed already. These may have been
     /// changed since the snapshot, which the caller has to check.
     pub fn claim(&mut self, table: PageNo, keys: &[u64]) -> Result<Vec<u64>> {
-        self.claims
-            .claim(self.disk.as_mut(), table, keys, self.deadline)
+        self.claims.claim(
+            self.disk.as_mut(),
+            table,
+            keys,
+            self.deadline,
+            &self.interrupter,
+        )
     }
 
     /// Finds out whether anything was committed since the snapshot. If so,
@@ -782,6 +804,7 @@ impl Pager {
     }
 
     pub fn page(&mut self, no: PageNo) -> Result<&Page> {
+        self.interrupter.check()?;
         self.check_number(no)?;
         // Looked up twice because the borrow checker rejects returning the
         // result of the first lookup from only one branch.
@@ -798,6 +821,7 @@ impl Pager {
 
     /// Returns a page to change. The change is written by the next commit.
     pub fn page_mut(&mut self, no: PageNo) -> Result<&mut Page> {
+        self.interrupter.check()?;
         self.check_number(no)?;
         if !self.dirty.contains_key(&no) {
             let version = self.wal.version(no, self.view);

@@ -43,6 +43,9 @@ pub enum Error {
     /// An earlier error aborted the transaction, and undid its changes.
     /// Nothing but `ROLLBACK` is accepted until then.
     Aborted,
+    /// [`Interrupter::interrupt`](crate::Interrupter::interrupt) was called, so
+    /// the statement was undone.
+    Interrupted,
     /// The request exceeds a limit of the engine.
     Limit(String),
 }
@@ -85,6 +88,7 @@ impl fmt::Display for Error {
                 f,
                 "an earlier error aborted the transaction; use ROLLBACK to end it"
             ),
+            Error::Interrupted => write!(f, "the statement was interrupted"),
             Error::Limit(m) => write!(f, "limit exceeded: {m}"),
         }
     }

@@ -773,6 +773,7 @@ fn a_link_is_not_what_it_leads_to() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::interrupt::Interrupter;
     use crate::storage::claims::Claims;
 
     /// Otherwise a session could overlook what others have claimed.
@@ -789,7 +790,7 @@ mod tests {
         let claims = disk.folder.join("claims-1");
         std::os::unix::fs::symlink(&claims, &claims).unwrap();
         assert!(disk.exists(FileId::Claims(0)));
-        let result = Claims::default().claim(&mut disk, 1, &[1], None);
+        let result = Claims::default().claim(&mut disk, 1, &[1], None, &Interrupter::default());
         assert!(result.is_err());
         fs::remove_file(&claims).unwrap();
         disk.remove_folder();
@@ -810,10 +811,18 @@ mod tests {
         };
         let mut sessions: Vec<_> = (0..10).map(open).collect();
         for (number, (claims, disk)) in sessions.iter_mut().enumerate() {
-            claims.claim(disk, 1, &[number as u64], None).unwrap();
+            claims
+                .claim(disk, 1, &[number as u64], None, &Interrupter::default())
+                .unwrap();
         }
         for (claims, disk) in &mut sessions {
-            let result = claims.claim(disk, 1, &[0, 9], Some(Duration::ZERO));
+            let result = claims.claim(
+                disk,
+                1,
+                &[0, 9],
+                Some(Duration::ZERO),
+                &Interrupter::default(),
+            );
             assert!(result.is_err());
             // Its own file, its number's lock, and those for the gate and
             // for claims.

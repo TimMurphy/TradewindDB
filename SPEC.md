@@ -225,18 +225,24 @@ The library is safe and quick to use from a program.
   - Their types are checked when the statement runs, as strictly as those of literals.
 - **Prepared statements:** a statement is parsed once and run many times. `Prepared` doesn't belong to a database, so threads can share one. Names are looked up, and the indexes chosen, each time it runs. So it always fits the definitions of the tables, and the choice goes by the actual values.
 - **Reading rows one at a time:** a query doesn't have to hold its whole result in memory. Its snapshot lasts until the last row has been read or the query is dropped. `execute` stays for results that fit.
+  - `query` returns an iterator, which has the `Database` to itself until it is dropped. An error ends it, and aborts an open transaction like any other error.
+  - A snapshot that is kept for long keeps the logs from being emptied.
 - **Getting values out:** conversions between `Value` and Rust's own types, and access to a row's values by column name.
+  - Conversions are exact: a number that doesn't fit the type, `NULL` without an `Option`, and a text in place of a number are errors.
+  - Names are found in upper or lower case. A name that several columns of the result have is an error.
 - **Several statements at once:** a function runs a script, and stops at the first error.
 - **Transactions as a closure:** a function runs a closure in a transaction, commits it, and runs it again after a `Conflict`, up to a limit. It rolls back if the closure fails or panics.
 - **`RETURNING`:** `INSERT`, `UPDATE` and `DELETE` can give back values of the rows that they changed. Rows are only given out once the statement is done, and committed if it is outside a transaction, because it may be run again until then. Not reading them doesn't undo it.
 - **Stopping:** another thread can interrupt a statement, which then fails with an error of its own.
+  - An interrupted statement has changed nothing, and aborts its transaction, like with any other error. This also works while it waits for a row, while an index is built, and during a commit until that is written.
+  - Without a running statement, interrupting does nothing. It isn't kept for the next one.
 - **`EXPLAIN`:** shows which indexes a statement uses, and where it reads a whole table or sorts. Its text is for people, and can change between versions.
 - **Shell:** lists tables and indexes, shows how a table was created, and prints results as a table or as CSV.
 
 ### Steps
 
 1. Parameters and prepared statements. Done.
-2. Rows one at a time, conversions, and interrupting.
+2. Rows one at a time, conversions, and interrupting. Done.
 3. `RETURNING`, scripts, and transactions as a closure.
 4. `EXPLAIN` and the shell.
 
@@ -481,3 +487,4 @@ None at the moment.
 | 2027-01-01 | Indexes help with `IN`, `IS NULL`, `OR`, `MIN`, `MAX`, and with `ORDER BY` if there is a `LIMIT`. Without one, rows are always sorted, which is faster. |
 | 2027-01-01 | Milestone 6 is done. |
 | 2027-01-01 | Added parameters and prepared statements. Names and indexes are looked up at each run, so nothing has to be prepared again when tables change. |
+| 2027-01-01 | Rows can be read one at a time and converted to Rust types, and other threads can interrupt statements. |

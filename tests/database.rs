@@ -3,7 +3,9 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use tradewinddb::{Database, Error, Prepared, QueryResult, Value};
+use tradewinddb::{
+    Database, Error, FromValue, Interrupter, Prepared, QueryResult, Row, Rows, Value,
+};
 
 /// A path for a test's database, deleted when dropped.
 struct TempFile(PathBuf);
@@ -1610,4 +1612,215 @@ fn threads_can_share_a_prepared_statement() {
         }
     });
     assert_eq!(rows(&mut db, "SELECT a FROM t"), [[int(250)]]);
+}
+
+/// What a query finds, read one row at a time.
+fn read(db: &mut Database, sql: &str) -> Vec<Vec<Value>> {
+    let rows = db.query(sql, &[]).unwrap();
+    rows.map(|row| row.unwrap().into_values()).collect()
+}
+
+#[test]
+fn rows_can_be_read_one_at_a_time() {
+    let file = TempFile::new("rows");
+    let mut db = file.open();
+    let mut other = file.open();
+    db.execute("CREATE TABLE t (a INTEGER PRIMARY KEY, b TEXT)")
+        .unwrap();
+    let insert = Prepared::new("INSERT INTO t VALUES (?, ?)").unwrap();
+    db.execute("BEGIN").unwrap();
+    for i in 0..500 {
+        db.execute_with(&insert, &[int(i), "x".repeat(50).into()])
+            .unwrap();
+    }
+    db.execute("COMMIT").unwrap();
+
+    // Others can change the rows meanwhile, which makes no difference.
+    let mut rows = db.query("SELECT a, b AS text FROM t", &[]).unwrap();
+    assert_eq!(rows.columns(), ["a", "text"]);
+    for i in 0..500 {
+        assert_eq!(rows.next().unwrap().unwrap().get::<i64>("a").unwrap(), i);
+        if i == 100 {
+            other.execute("UPDATE t SET a = -a - 1").unwrap();
+            other.execute("DROP INDEX none").unwrap_err();
+            other.execute("CREATE INDEX i ON t (b)").unwrap();
+        }
+    }
+    assert!(rows.next().is_none());
+    // That has ended the query, though its rows are still there.
+    assert!(rows.next().is_none());
+    drop(rows);
+    assert_eq!(read(&mut db, "SELECT MAX(a) FROM t"), [[int(-1)]]);
+
+    // Stopping early is fine, and so is never dropping it.
+    let mut rows = db.query("SELECT a FROM t ORDER BY a", &[]).unwrap();
+    assert_eq!(rows.next().unwrap().unwrap()[0], int(-500));
+    drop(rows);
+    std::mem::forget(db.query("SELECT a FROM t", &[]).unwrap());
+    db.execute("DELETE FROM t WHERE a < -1").unwrap();
+    std::mem::forget(db.query("SELECT a FROM t", &[]).unwrap());
+    assert_eq!(read(&mut db, "SELECT a FROM t"), [[int(-1)]]);
+
+    // In a transaction, a query sees its changes and doesn't end it.
+    db.execute("BEGIN").unwrap();
+    db.execute_with(&insert, &[int(7), Value::Null]).unwrap();
+    assert_eq!(read(&mut db, "SELECT a FROM t").len(), 2);
+    drop(db.query("SELECT a FROM t", &[]).unwrap());
+    db.execute("COMMIT").unwrap();
+    assert_eq!(read(&mut other, "SELECT a FROM t").len(), 2);
+
+    for sql in ["DELETE FROM t", "BEGIN", "CREATE TABLE u (a INTEGER)"] {
+        let error = db.query(sql, &[]).err().unwrap();
+        assert!(error.to_string().contains("use execute"), "{error}");
+    }
+    assert!(!db.in_transaction());
+    assert_eq!(read(&mut db, "SELECT COUNT(*) FROM t"), [[int(2)]]);
+}
+
+#[test]
+fn an_error_ends_a_query() {
+    let file = TempFile::new("rows-error");
+    let mut db = file.open();
+    db.execute("CREATE TABLE t (a INTEGER)").unwrap();
+    db.execute("INSERT INTO t VALUES (2), (1), (0), (5)")
+        .unwrap();
+    for in_transaction in [false, true] {
+        if in_transaction {
+            db.execute("BEGIN").unwrap();
+        }
+        let mut rows = db.query("SELECT 10 / a FROM t", &[]).unwrap();
+        assert_eq!(rows.next().unwrap().unwrap()[0], int(5));
+        assert_eq!(rows.next().unwrap().unwrap()[0], int(10));
+        let error = rows.next().unwrap().unwrap_err();
+        assert!(matches!(error, Error::Arithmetic(_)), "{error}");
+        assert!(rows.next().is_none());
+        drop(rows);
+        assert_eq!(db.in_transaction(), in_transaction);
+    }
+    assert!(matches!(db.query("SELECT 1", &[]), Err(Error::Aborted)));
+    db.execute("ROLLBACK").unwrap();
+    assert_eq!(read(&mut db, "SELECT 1"), [[int(1)]]);
+    db.execute("BEGIN").unwrap();
+    assert!(db.query("SELECT missing FROM t", &[]).is_err());
+    assert!(matches!(db.query("SELECT 1", &[]), Err(Error::Aborted)));
+}
+
+#[test]
+fn values_can_be_converted() {
+    let file = TempFile::new("convert");
+    let mut db = file.open();
+    let values = [
+        300.into(),
+        "text".into(),
+        true.into(),
+        None::<i64>.into(),
+        Some(String::from("some")).into(),
+    ];
+    let sql = "SELECT ?1 AS n, ?2 AS t, ?3 AS b, ?4 AS e, ?5 AS s, 1 AS n, 'x' || 'X', 'x' || 'x'";
+    let mut rows = db.query(sql, &values).unwrap();
+    let row = rows.next().unwrap().unwrap();
+    assert_eq!(row.values()[..5], values);
+    assert_eq!(row.columns().len(), 8);
+
+    assert_eq!(row.get::<i64>(0).unwrap(), 300);
+    assert_eq!(row.get::<u16>(0).unwrap(), 300);
+    assert_eq!(row.get::<Option<usize>>(0).unwrap(), Some(300));
+    assert_eq!(row.get::<&str>("T").unwrap(), "text");
+    assert_eq!(row.get::<String>("t").unwrap(), "text");
+    assert!(row.get::<bool>("b").unwrap());
+    assert_eq!(row.get::<Option<bool>>("e").unwrap(), None);
+    assert_eq!(row.get::<Value>("e").unwrap(), Value::Null);
+    assert_eq!(row.get::<&Value>("s").unwrap(), &text("some"));
+    assert_eq!(row["b"], Value::Boolean(true));
+    assert_eq!(row["'x' || 'X'"], text("xX"));
+    assert_eq!(row["'x' || 'x'"], text("xx"));
+
+    fn message<'r, T: FromValue<'r> + std::fmt::Debug>(
+        row: &'r Row,
+        column: impl tradewinddb::Column,
+    ) -> String {
+        row.get::<T>(column).unwrap_err().to_string()
+    }
+    for (found, expected) in [
+        (
+            message::<u8>(&row, 0),
+            "type error: column 'n': 300 doesn't fit u8",
+        ),
+        (
+            message::<i64>(&row, "t"),
+            "type error: column 't': a value of type TEXT is not a number",
+        ),
+        (
+            message::<String>(&row, "e"),
+            "type error: column 'e': NULL is not a text",
+        ),
+        (
+            message::<Option<bool>>(&row, 1),
+            "type error: column 't': a value of type TEXT is not a boolean",
+        ),
+        (
+            message::<i64>(&row, "n"),
+            "the result has several columns called 'n'",
+        ),
+        (
+            message::<i64>(&row, "'X' || 'X'"),
+            "the result has several columns called ''X' || 'X''",
+        ),
+        (message::<i64>(&row, "x"), "the result has no column 'x'"),
+        (
+            message::<i64>(&row, 8),
+            "the result has no column at place 8, only 8",
+        ),
+    ] {
+        assert_eq!(found, expected);
+    }
+}
+
+#[test]
+fn another_thread_can_interrupt() {
+    fn can_be_sent<T: Send + Sync>() {}
+    can_be_sent::<Interrupter>();
+    can_be_sent::<Database>();
+    can_be_sent::<Rows>();
+
+    let file = TempFile::new("interrupt");
+    let mut db = file.open();
+    db.execute("CREATE TABLE t (a INTEGER, b TEXT)").unwrap();
+    let rows: Vec<_> = (0..1000).map(|i| format!("({i}, 'x')")).collect();
+    db.execute(&format!("INSERT INTO t VALUES {}", rows.join(", ")))
+        .unwrap();
+    // If nothing is running, this does nothing.
+    let interrupter = db.interrupter();
+    interrupter.interrupt();
+    assert_eq!(read(&mut db, "SELECT COUNT(*) FROM t"), [[int(1000)]]);
+
+    let mut rows = db.query("SELECT a FROM t", &[]).unwrap();
+    assert!(rows.next().unwrap().is_ok());
+    interrupter.interrupt();
+    assert!(matches!(rows.next(), Some(Err(Error::Interrupted))));
+    assert!(rows.next().is_none());
+    drop(rows);
+
+    // A statement that waits for a row without a limit.
+    let mut other = file.open();
+    other.execute("BEGIN").unwrap();
+    other.execute("UPDATE t SET b = 'y' WHERE a = 5").unwrap();
+    db.set_wait_limit(None);
+    db.execute("BEGIN").unwrap();
+    db.execute("DELETE FROM t WHERE a = 1").unwrap();
+    std::thread::scope(|scope| {
+        let waiting = scope.spawn(|| {
+            let result = db.execute("UPDATE t SET b = 'z'");
+            assert!(matches!(result, Err(Error::Interrupted)), "{result:?}");
+            assert!(matches!(db.execute("COMMIT"), Err(Error::Aborted)));
+            db.execute("ROLLBACK").unwrap();
+        });
+        // The first one may come before the statement has begun.
+        while !waiting.is_finished() {
+            interrupter.interrupt();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    });
+    other.execute("COMMIT").unwrap();
+    assert_eq!(read(&mut db, "SELECT COUNT(*) FROM t"), [[int(1000)]]);
 }

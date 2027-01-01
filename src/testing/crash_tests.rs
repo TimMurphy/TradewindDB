@@ -1163,3 +1163,79 @@ fn queries_survive_anything_that_goes_wrong_with_temporary_files() {
         "{left_behind}, {failed} of {operations}"
     );
 }
+
+/// Interrupts each statement of a workload at any check, until it is done before
+/// that.
+#[test]
+fn interrupted_statements_change_nothing() {
+    let (mut interrupted, mut tried) = (0, 0);
+    for workload in [workload(), index_workload()] {
+        let disk = SimDisk::new();
+        let mut db = open(&disk).unwrap();
+        let mut other = None;
+        let mut before = contents(&mut db);
+        for step in &workload {
+            let Step::Commit(statements) = step else {
+                continue;
+            };
+            let mut checks = 1;
+            loop {
+                db.interrupter().interrupt_after(checks);
+                let result = commit(&mut db, statements);
+                db.interrupter().interrupt_after(0);
+                tried += 1;
+                match result {
+                    Ok(()) => break,
+                    Err(Error::Interrupted) => {}
+                    Err(e) => panic!("{statements:?}: {e}"),
+                }
+                interrupted += 1;
+                assert_eq!(contents(&mut db), before, "{statements:?}, check {checks}");
+                assert!(db.catalog.unfinished_indexes().is_empty());
+                checks += 1 + checks / 25;
+            }
+            before = contents(&mut db);
+            // Another session sees the same.
+            let other = other.get_or_insert_with(|| open(&disk).unwrap());
+            assert_eq!(contents(other), before);
+        }
+        drop(other);
+        db.close().unwrap();
+        assert!(!disk.has_folder());
+    }
+    assert!(
+        interrupted > 1000 && interrupted < tried,
+        "{interrupted}, {tried}"
+    );
+}
+
+/// The same with queries that use a temporary file, in a transaction.
+#[test]
+fn interrupted_queries_leave_no_files() {
+    let disk = SimDisk::new();
+    let mut db = open(&disk).unwrap();
+    db.execute("CREATE TABLE t (a INTEGER PRIMARY KEY, b TEXT)")
+        .unwrap();
+    for i in 0..30 {
+        db.execute(&format!("INSERT INTO t VALUES ({i}, 'text {}')", i * 5 % 8))
+            .unwrap();
+    }
+    let mut interrupted = 0;
+    for checks in (1..).step_by(7) {
+        db.interrupter().interrupt_after(checks);
+        let result = query_with_little_memory(&mut db);
+        db.interrupter().interrupt_after(0);
+        assert!(disk.sessions_with_temporary_files().is_empty());
+        match result {
+            Ok(_) => break,
+            Err(e) => assert!(matches!(e, Error::Interrupted), "{e}"),
+        }
+        interrupted += 1;
+        if db.in_transaction() {
+            let result = db.execute("SELECT 1");
+            assert!(matches!(result, Err(Error::Aborted)), "{result:?}");
+            db.execute("ROLLBACK").unwrap();
+        }
+    }
+    assert!(interrupted > 100, "{interrupted}");
+}
