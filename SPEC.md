@@ -230,11 +230,15 @@ The library is safe and quick to use from a program.
 - **Getting values out:** conversions between `Value` and Rust's own types, and access to a row's values by column name.
   - Conversions are exact: a number that doesn't fit the type, `NULL` without an `Option`, and a text in place of a number are errors.
   - Names are found in upper or lower case. A name that several columns of the result have is an error.
-- **Several statements at once:** a function runs a script, and stops at the first error.
+- **Several statements at once:** a function runs a script, and stops at the first error. With a syntax error anywhere, nothing is run. Scripts have no parameters, and what their queries find is dropped.
 - **Transactions as a closure:** a function runs a closure in a transaction, commits it, and runs it again after a `Conflict`, up to a limit. It rolls back if the closure fails or panics.
+  - The limit is 100 runs. Whether there was a conflict is known without the closure's error, so that can have any type.
+  - The closure can't end the transaction or start another.
 - **`RETURNING`:** `INSERT`, `UPDATE` and `DELETE` can give back values of the rows that they changed. Rows are only given out once the statement is done, and committed if it is outside a transaction, because it may be run again until then. Not reading them doesn't undo it.
+  - `INSERT` and `UPDATE` give the new values, and `DELETE` the old ones. All of them are held in memory.
 - **Stopping:** another thread can interrupt a statement, which then fails with an error of its own.
   - An interrupted statement has changed nothing, and aborts its transaction, like with any other error. This also works while it waits for a row, while an index is built, and during a commit until that is written.
+  - A script and a closure in a transaction count as one, which an interruption stops as a whole.
   - Without a running statement, interrupting does nothing. It isn't kept for the next one.
 - **`EXPLAIN`:** shows which indexes a statement uses, and where it reads a whole table or sorts. Its text is for people, and can change between versions.
 - **Shell:** lists tables and indexes, shows how a table was created, and prints results as a table or as CSV.
@@ -243,7 +247,7 @@ The library is safe and quick to use from a program.
 
 1. Parameters and prepared statements. Done.
 2. Rows one at a time, conversions, and interrupting. Done.
-3. `RETURNING`, scripts, and transactions as a closure.
+3. `RETURNING`, scripts, and transactions as a closure. Done.
 4. `EXPLAIN` and the shell.
 
 ## Milestone 8
@@ -488,3 +492,4 @@ None at the moment.
 | 2027-01-01 | Milestone 6 is done. |
 | 2027-01-01 | Added parameters and prepared statements. Names and indexes are looked up at each run, so nothing has to be prepared again when tables change. |
 | 2027-01-01 | Rows can be read one at a time and converted to Rust types, and other threads can interrupt statements. |
+| 2027-01-01 | Added `RETURNING`, scripts, and transactions as a closure, which are run again after a conflict. |

@@ -1824,3 +1824,316 @@ fn another_thread_can_interrupt() {
     other.execute("COMMIT").unwrap();
     assert_eq!(read(&mut db, "SELECT COUNT(*) FROM t"), [[int(1000)]]);
 }
+
+#[test]
+fn statements_can_return_the_rows_they_change() {
+    let file = TempFile::new("returning");
+    let mut db = file.open();
+    db.execute("CREATE TABLE t (a INTEGER PRIMARY KEY, b TEXT)")
+        .unwrap();
+    let insert = "INSERT INTO t (b, a) VALUES ('x', 1), ('y', ?) RETURNING *, a * 2 AS twice, ?";
+    let result = db.execute_with(insert, &[int(2), text("p")]).unwrap();
+    assert_eq!(
+        result,
+        QueryResult::Rows {
+            columns: ["a", "b", "twice", "?"].map(String::from).to_vec(),
+            rows: vec![
+                vec![int(1), text("x"), int(2), text("p")],
+                vec![int(2), text("y"), int(4), text("p")],
+            ],
+        }
+    );
+    // An UPDATE returns the new values, and a DELETE the old ones.
+    let update = "UPDATE t SET a = a + 10, b = b || '!' WHERE b = 'y' RETURNING b, a";
+    assert_eq!(rows(&mut db, update), [[text("y!"), int(12)]]);
+    assert_eq!(rows(&mut db, update).len(), 0);
+    let delete = "DELETE FROM t WHERE a > 5 RETURNING a";
+    assert_eq!(rows(&mut db, delete), [[int(12)]]);
+
+    // It is all done and committed before there is a row, and read or not.
+    let mut other = file.open();
+    let mut found = db
+        .query("INSERT INTO t VALUES (5, NULL), (6, NULL) RETURNING a", &[])
+        .unwrap();
+    assert_eq!(rows(&mut other, "SELECT COUNT(*) FROM t"), [[int(3)]]);
+    other.execute("DELETE FROM t WHERE a = 6").unwrap();
+    assert_eq!(found.next().unwrap().unwrap()["a"], int(5));
+    drop(found);
+    std::mem::forget(db.query("DELETE FROM t WHERE a = 5 RETURNING a", &[]));
+    assert_eq!(read(&mut db, "SELECT a FROM t"), [[int(1)]]);
+
+    // An error in it undoes the statement.
+    for (sql, message) in [
+        (
+            "UPDATE t SET a = 0 RETURNING 1 / a",
+            "1 can't be divided by zero",
+        ),
+        (
+            "DELETE FROM t RETURNING COUNT(*)",
+            "COUNT can only be used in the result, HAVING and ORDER BY of a query",
+        ),
+        ("DELETE FROM t RETURNING c", "table 't' has no column 'c'"),
+        (
+            "INSERT INTO t VALUES (1, 'z') RETURNING a",
+            "constraint violated",
+        ),
+    ] {
+        let error = db.execute(sql).unwrap_err().to_string();
+        let other = db.query(sql, &[]).err().unwrap().to_string();
+        assert_eq!(error, other);
+        assert!(
+            error.contains(message) || sql.starts_with("INSERT"),
+            "{error}"
+        );
+        assert_eq!(read(&mut db, "SELECT a FROM t"), [[int(1)]]);
+    }
+
+    db.execute("BEGIN").unwrap();
+    assert_eq!(read(&mut db, "UPDATE t SET a = 9 RETURNING a"), [[int(9)]]);
+    db.execute("ROLLBACK").unwrap();
+    assert_eq!(read(&mut db, "SELECT a FROM t"), [[int(1)]]);
+}
+
+#[test]
+fn scripts_stop_at_the_first_error() {
+    let file = TempFile::new("script");
+    let mut db = file.open();
+    db.execute_script("").unwrap();
+    db.execute_script(
+        "-- A comment; with a semicolon.
+         CREATE TABLE t (a INTEGER UNIQUE, b TEXT);
+         CREATE INDEX i ON t (b);;
+         BEGIN;
+         INSERT INTO t VALUES (1, 'a;b'), (2, '''''');
+         COMMIT;
+         SELECT * FROM t",
+    )
+    .unwrap();
+    let count = |db: &mut Database| match rows(db, "SELECT COUNT(*) FROM t")[0][0] {
+        Value::Integer(count) => count,
+        _ => unreachable!(),
+    };
+    assert_eq!(count(&mut db), 2);
+
+    let result = db.execute_script(
+        "INSERT INTO t VALUES (3, NULL); INSERT INTO t VALUES (3, NULL);
+         INSERT INTO t VALUES (4, NULL)",
+    );
+    assert!(matches!(result, Err(Error::Constraint(_))), "{result:?}");
+    assert_eq!(count(&mut db), 3);
+    // With a syntax error, nothing is run.
+    let result = db.execute_script("DELETE FROM t;\n DELETE t");
+    assert!(
+        matches!(
+            result,
+            Err(Error::Syntax {
+                line: 2,
+                column: 9,
+                ..
+            })
+        ),
+        "{result:?}"
+    );
+    assert_eq!(count(&mut db), 3);
+    assert!(!db.in_transaction());
+
+    assert!(
+        db.execute_script("BEGIN; DELETE FROM t; SELECT 1 / 0; COMMIT")
+            .is_err()
+    );
+    assert!(db.in_transaction());
+    assert!(matches!(db.execute_script("SELECT"), Err(Error::Aborted)));
+    db.execute_script("ROLLBACK; BEGIN; DELETE FROM t").unwrap();
+    assert!(matches!(
+        db.execute_script("SELECT"),
+        Err(Error::Syntax { .. })
+    ));
+    assert!(matches!(db.execute("COMMIT"), Err(Error::Aborted)));
+    db.execute("ROLLBACK").unwrap();
+    assert_eq!(count(&mut db), 3);
+}
+
+#[test]
+fn closures_are_committed_or_undone_as_a_whole() {
+    #[derive(Debug, PartialEq)]
+    enum Problem {
+        Mine,
+        Database(String),
+    }
+    impl From<Error> for Problem {
+        fn from(e: Error) -> Problem {
+            Problem::Database(e.to_string())
+        }
+    }
+    let file = TempFile::new("closure");
+    let mut db = file.open();
+    db.execute("CREATE TABLE t (a INTEGER UNIQUE)").unwrap();
+    let insert = "INSERT INTO t VALUES (?)";
+    let count = |db: &mut Database| rows(db, "SELECT a FROM t").len();
+
+    let value = db.transaction(|db| {
+        assert!(db.in_transaction());
+        db.execute_with(insert, &[int(1)])?;
+        db.execute_with(insert, &[int(2)])?;
+        Ok::<_, Error>("done")
+    });
+    assert_eq!(value.unwrap(), "done");
+    assert_eq!((count(&mut db), db.in_transaction()), (2, false));
+
+    let result = db.transaction(|db| {
+        db.execute_with(insert, &[int(3)])?;
+        Err::<(), _>(Problem::Mine)
+    });
+    assert_eq!(result, Err(Problem::Mine));
+    assert_eq!((count(&mut db), db.in_transaction()), (2, false));
+
+    // An error that the closure ignores still undoes everything.
+    let result = db.transaction(|db| {
+        db.execute_with(insert, &[int(3)])?;
+        assert!(db.execute_with(insert, &[int(3)]).is_err());
+        Ok::<_, Error>(())
+    });
+    assert!(matches!(result, Err(Error::Aborted)), "{result:?}");
+    assert_eq!((count(&mut db), db.in_transaction()), (2, false));
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        db.transaction(|db| {
+            db.execute_with(insert, &[int(3)])?;
+            let _rows = db.query("SELECT a FROM t", &[])?;
+            std::panic::resume_unwind(Box::new("panic"));
+            #[expect(unreachable_code, reason = "this gives the closure its type")]
+            Ok::<(), Error>(())
+        })
+    }));
+    assert!(result.is_err());
+    assert_eq!((count(&mut db), db.in_transaction()), (2, false));
+
+    // It can't end the transaction or start another.
+    for sql in ["COMMIT", "ROLLBACK", "BEGIN"] {
+        let result = db.transaction(|db| {
+            db.execute_with(insert, &[int(3)])?;
+            assert!(matches!(db.execute(sql), Err(Error::Semantic(_))));
+            assert!(matches!(db.execute("ROLLBACK"), Err(Error::Aborted)));
+            db.execute(sql)?;
+            Ok::<_, Error>(())
+        });
+        assert!(matches!(result, Err(Error::Aborted)), "{result:?}");
+        assert_eq!((count(&mut db), db.in_transaction()), (2, false));
+    }
+    let result = db.transaction(|db| {
+        db.execute_with(insert, &[int(3)])?;
+        db.transaction(|_| Ok::<_, Problem>(()))
+    });
+    assert_eq!(
+        result,
+        Err(Problem::Database("a transaction is already open".into()))
+    );
+    assert_eq!((count(&mut db), db.in_transaction()), (2, false));
+
+    // After all that, others work as before.
+    db.execute("BEGIN").unwrap();
+    db.execute_with(insert, &[int(3)]).unwrap();
+    db.execute("COMMIT").unwrap();
+    assert_eq!(count(&mut db), 3);
+}
+
+#[test]
+fn closures_run_again_after_a_conflict() {
+    let file = TempFile::new("closure-conflict");
+    let mut db = file.open();
+    db.execute_script("CREATE TABLE t (n INTEGER); INSERT INTO t VALUES (0)")
+        .unwrap();
+    let add = |db: &mut Database| {
+        let n: i64 = {
+            let mut rows = db.query("SELECT n FROM t", &[])?;
+            rows.next().unwrap()?.get("n")?
+        };
+        // The closure's own error hides what it was.
+        db.execute_with("UPDATE t SET n = ?", &[int(n + 1)])
+            .map_err(|_| std::io::Error::other("hidden"))?;
+        Ok::<_, Error>(())
+    };
+    let attempts = std::sync::atomic::AtomicU32::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                let mut db = file.open();
+                for _ in 0..25 {
+                    db.transaction(|db| {
+                        attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        add(db)
+                    })
+                    .unwrap();
+                }
+            });
+        }
+    });
+    assert_eq!(rows(&mut db, "SELECT n FROM t"), [[int(100)]]);
+    assert!(attempts.into_inner() >= 100);
+
+    // It isn't tried for ever.
+    let mut other = file.open();
+    let mut attempts = 0;
+    let result = db.transaction(|db| {
+        attempts += 1;
+        db.query("SELECT n FROM t", &[])?.next();
+        other.execute("UPDATE t SET n = n + 1")?;
+        db.execute("UPDATE t SET n = 0")?;
+        Ok::<_, Error>(())
+    });
+    assert!(matches!(result, Err(Error::Conflict(_))), "{result:?}");
+    assert_eq!(attempts, 100);
+    assert!(!db.in_transaction());
+    assert_eq!(rows(&mut db, "SELECT n FROM t"), [[int(200)]]);
+}
+
+#[test]
+fn scripts_and_closures_are_interrupted_between_statements() {
+    let file = TempFile::new("interrupt-sequence");
+    let mut db = file.open();
+    db.execute("CREATE TABLE t (n INTEGER)").unwrap();
+    let interrupter = db.interrupter();
+    let result = db.transaction(|db| {
+        db.execute("INSERT INTO t VALUES (1)")?;
+        interrupter.interrupt();
+        db.execute("INSERT INTO t VALUES (2)")?;
+        Ok::<_, Error>(())
+    });
+    assert!(matches!(result, Err(Error::Interrupted)), "{result:?}");
+    // Also before its COMMIT, and if it runs a script or a query.
+    let result = db.transaction(|db| {
+        db.execute_script("INSERT INTO t VALUES (1)")?;
+        interrupter.interrupt();
+        Ok::<_, Error>(())
+    });
+    assert!(matches!(result, Err(Error::Interrupted)), "{result:?}");
+    let result = db.transaction(|db| {
+        interrupter.interrupt();
+        assert!(matches!(db.query("SELECT 1", &[]), Err(Error::Interrupted)));
+        db.execute_script("INSERT INTO t VALUES (1)")
+    });
+    assert!(matches!(result, Err(Error::Aborted)), "{result:?}");
+    assert_eq!(rows(&mut db, "SELECT COUNT(*) FROM t"), [[int(0)]]);
+
+    // One that comes too late is forgotten.
+    let result = db.transaction(|db| db.execute("INSERT INTO t VALUES (1)"));
+    assert!(result.is_ok());
+    interrupter.interrupt();
+    db.execute("INSERT INTO t VALUES (2)").unwrap();
+
+    // A script with many small commits is stopped for certain.
+    let script = "INSERT INTO t VALUES (3);".repeat(20_000);
+    std::thread::scope(|scope| {
+        let running = scope.spawn(|| db.execute_script(&script));
+        std::thread::sleep(Duration::from_millis(30));
+        // It may still be parsing, and then hasn't started.
+        while !running.is_finished() {
+            interrupter.interrupt();
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        let result = running.join().unwrap();
+        assert!(matches!(result, Err(Error::Interrupted)), "{result:?}");
+    });
+    let count = rows(&mut db, "SELECT COUNT(*) FROM t")[0][0].clone();
+    assert!(matches!(count, Value::Integer(2..20_000)), "{count:?}");
+}

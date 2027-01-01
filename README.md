@@ -61,6 +61,20 @@ db.execute_with("DELETE FROM ports WHERE name = ?", &[old_name.into()])?;
 
 With `?1`, `?2` and so on instead of `?`, a value can be used more than once.
 
+To change several things together, use `transaction`. It commits if the closure returns `Ok`, and undoes everything if that fails or panics. After a conflict with another program, it runs the closure again.
+
+```rust
+use tradewinddb::Error;
+
+db.transaction(|db| {
+    db.execute("UPDATE ports SET ships = ships - 1 WHERE name = 'Lisbon'")?;
+    db.execute("UPDATE ports SET ships = ships + 1 WHERE name = 'Macau'")?;
+    Ok::<_, Error>(())
+})?;
+```
+
+`Database::execute_script` runs several statements with semicolons between them.
+
 To stop a statement that takes too long, call `interrupt` from another thread, on what `Database::interrupter` returns. The statement then fails with `Error::Interrupted`, and has changed nothing.
 
 ## Several programs and threads
@@ -69,7 +83,7 @@ Any number of programs can have a database open at once. So can threads of one p
 
 - A transaction sees the database as it was at its `BEGIN`, plus its own changes. Reading never waits for anybody.
 - A transaction that changes a row waits while another open transaction has changed it, for up to 10 seconds. `Database::set_wait_limit` changes that. After it, the error is `Error::Timeout`.
-- If a row has been changed and committed by another since the `BEGIN`, changing it fails with `Error::Conflict`. So does one of the transactions that wait for each other in a circle. Use `ROLLBACK`, and run the whole transaction again.
+- If a row has been changed and committed by another since the `BEGIN`, changing it fails with `Error::Conflict`. So does one of the transactions that wait for each other in a circle. Use `ROLLBACK`, and run the whole transaction again. `Database::transaction` does this by itself.
 - A statement outside a transaction is run again automatically, so it doesn't fail with `Error::Conflict`.
 - The same goes for two transactions that insert, change or delete rows with the same value in a `PRIMARY KEY`, a `UNIQUE` or a unique index. If the first is committed, the second fails with `Error::Conflict`, and with `Error::Constraint` if it is run again and the value is taken.
 - A transaction also fails with `Error::Conflict` if an index was created since its `BEGIN` that its rows don't fit.
@@ -82,10 +96,10 @@ Each open `Database` uses about a dozen files, which counts towards the system's
 - `CREATE TABLE t (column TYPE [NOT NULL] [PRIMARY KEY | UNIQUE], ...)`, with the types `INTEGER`, `TEXT` and `BOOLEAN`. Keys of several columns go after the columns, as `PRIMARY KEY (column, ...)` and `UNIQUE (column, ...)`. They keep duplicates out, and make it fast to find rows by their values: see [Finding rows](#finding-rows).
 - `CREATE [UNIQUE] INDEX name ON t (column, ...)`, also for a table that has rows. Others can read and change the table meanwhile. This can't be part of a transaction. With `UNIQUE`, it fails if two rows have the same values, unless one of these is `NULL`.
 - `DROP INDEX name`. The indexes of keys have no name, and stay.
-- `INSERT INTO t [(columns)] VALUES (...), (...)`
+- `INSERT INTO t [(columns)] VALUES (...), (...) [RETURNING expression, ...]`
 - `SELECT [DISTINCT] expression [[AS] name], ... [FROM t] [WHERE condition] [GROUP BY expression, ...] [HAVING condition] [ORDER BY expression [DESC], ...] [LIMIT number] [OFFSET number]`, where `*` stands for all columns
-- `UPDATE t SET column = value, ... [WHERE condition]`
-- `DELETE FROM t [WHERE condition]`
+- `UPDATE t SET column = value, ... [WHERE condition] [RETURNING expression, ...]`
+- `DELETE FROM t [WHERE condition] [RETURNING expression, ...]`. `RETURNING` gives back values of the rows that were changed, like a `SELECT`: the new ones, or the old ones for `DELETE`.
 - `BEGIN`, `COMMIT` and `ROLLBACK`. Any error during a transaction undoes it, and only `ROLLBACK` is accepted after that.
 
 Expressions can use:

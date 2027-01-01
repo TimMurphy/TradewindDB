@@ -10,7 +10,8 @@ pub enum Command {
     Statement(Statement),
 }
 
-/// A command that reads or changes tables.
+/// A command that reads or changes tables. `returning` is what it gives back of
+/// the rows that it changes, and empty without that clause.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Statement {
     CreateTable {
@@ -32,6 +33,7 @@ pub enum Statement {
         /// `None` if the statement has no column list.
         columns: Option<Vec<String>>,
         rows: Vec<Vec<Expr>>,
+        returning: Vec<Item>,
     },
     Select(Box<Select>),
     Update {
@@ -39,10 +41,12 @@ pub enum Statement {
         /// Columns and their new values.
         changes: Vec<(String, Expr)>,
         filter: Option<Expr>,
+        returning: Vec<Item>,
     },
     Delete {
         table: String,
         filter: Option<Expr>,
+        returning: Vec<Item>,
     },
 }
 
@@ -68,7 +72,7 @@ pub struct OrderBy {
     pub descending: bool,
 }
 
-/// What a `SELECT` lists.
+/// What a `SELECT` or `RETURNING` lists.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Item {
     /// `*`

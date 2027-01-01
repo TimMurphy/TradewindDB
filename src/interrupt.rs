@@ -26,8 +26,9 @@ impl Interrupter {
     /// returns. Like with any other error, it then has changed nothing, and a
     /// transaction that it is part of is aborted.
     ///
-    /// A query whose rows are being read counts as running. If nothing is
-    /// running, this does nothing. If the statement is just ending, or is
+    /// A query whose rows are being read counts as running. So do a script and a
+    /// closure in a transaction until they end, and this stops them even between
+    /// two statements. If nothing is running, this does nothing. If the statement is just ending, or is
     /// already saving its changes, it can still succeed.
     pub fn interrupt(&self) {
         self.0.interrupted.store(true, Ordering::Relaxed);

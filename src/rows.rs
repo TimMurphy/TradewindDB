@@ -8,10 +8,11 @@ use crate::error::{Error, Result};
 use crate::query::Step;
 use crate::value::{FromValue, Value};
 
-/// The rows that a query finds, one at a time. Comes from
-/// [`Database::query`](crate::Database::query).
+/// The rows that a query finds, or what `RETURNING` gives back, one at a time.
+/// Comes from [`Database::query`](crate::Database::query).
 ///
-/// This reads the database while it is used, so the whole result doesn't have to
+/// With `RETURNING`, the statement is done by the time that there is a row.
+/// Otherwise, this reads the database while it is used, so the whole result doesn't have to
 /// fit in memory. It sees the database as it was when the query began, whatever
 /// others commit meanwhile. That lasts until [`next`](Iterator::next) returns
 /// `None` or an error, or this is dropped. Don't keep it for longer than
@@ -21,8 +22,21 @@ use crate::value::{FromValue, Value};
 pub struct Rows<'db> {
     db: &'db mut Database,
     columns: Arc<[String]>,
-    /// `None` once the query has ended.
-    step: Option<Box<dyn Step>>,
+    input: Input,
+}
+
+/// Where the rows come from.
+enum Input {
+    Query(Box<dyn Step>),
+    /// What a statement has returned, which is done. This doesn't need the
+    /// database any more.
+    List(std::vec::IntoIter<Vec<Value>>),
+}
+
+impl Input {
+    fn none() -> Input {
+        Input::List(Vec::new().into_iter())
+    }
 }
 
 impl<'db> Rows<'db> {
@@ -30,7 +44,19 @@ impl<'db> Rows<'db> {
         Rows {
             db,
             columns: columns.into(),
-            step: Some(step),
+            input: Input::Query(step),
+        }
+    }
+
+    pub(crate) fn of_list(
+        db: &'db mut Database,
+        columns: Vec<String>,
+        rows: Vec<Vec<Value>>,
+    ) -> Self {
+        Rows {
+            db,
+            columns: columns.into(),
+            input: Input::List(rows.into_iter()),
         }
     }
 
@@ -44,12 +70,17 @@ impl Iterator for Rows<'_> {
     type Item = Result<Row>;
 
     fn next(&mut self) -> Option<Result<Row>> {
-        let step = self.step.as_mut()?;
-        let result = self.db.next_row(step.as_mut());
-        if !matches!(result, Ok(Some(_))) {
-            self.step = None;
-            self.db.end_query(result.is_err());
-        }
+        let result = match &mut self.input {
+            Input::List(rows) => Ok(rows.next()),
+            Input::Query(step) => {
+                let result = self.db.next_row(step.as_mut());
+                if !matches!(result, Ok(Some(_))) {
+                    self.input = Input::none();
+                    self.db.end_query(result.as_ref().err());
+                }
+                result
+            }
+        };
         let columns = &self.columns;
         result.transpose().map(|values| {
             Ok(Row {
@@ -64,8 +95,8 @@ impl std::iter::FusedIterator for Rows<'_> {}
 
 impl Drop for Rows<'_> {
     fn drop(&mut self) {
-        if self.step.take().is_some() {
-            self.db.end_query(false);
+        if let Input::Query(_) = std::mem::replace(&mut self.input, Input::none()) {
+            self.db.end_query(None);
         }
     }
 }
