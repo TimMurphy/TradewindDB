@@ -756,6 +756,161 @@ fn indexes_can_be_created_and_dropped() {
 }
 
 #[test]
+fn names_can_be_in_quotes() {
+    let file = TempFile::new("quoted-names");
+    let mut db = file.open();
+    let create = r#"CREATE TABLE "My ""table"", é;" ("select" INTEGER PRIMARY KEY, "A b" TEXT, c INTEGER, "1" DATE)"#;
+    db.execute(create).unwrap();
+    db.execute(r#"CREATE INDEX "the index" ON "my ""table"", é;" ("a b", C)"#)
+        .unwrap();
+    // `c` and `C` are the same, and so are "c" and "C".
+    db.execute(r#"INSERT INTO "MY ""table"", é;" ("C", "SELECT", "a B") VALUES (3, 1, 'x')"#)
+        .unwrap();
+    let sql = r#"SELECT t."select", "a b" "from", "c" + 1, "A B"||'"' FROM "my ""table"", é;" AS t WHERE "t".c = 3"#;
+    let QueryResult::Rows {
+        columns,
+        rows: found,
+    } = db.execute(sql).unwrap()
+    else {
+        unreachable!()
+    };
+    assert_eq!(columns, ["select", "from", "\"c\" + 1", "\"A B\"||'\"'"]);
+    assert_eq!(found, [[int(1), text("x"), int(4), text("x\"")]]);
+    let sql = r#"WITH "with" AS (SELECT 1 "order") SELECT "order" FROM "with""#;
+    assert_eq!(rows(&mut db, sql), [[int(1)]]);
+
+    // A column without a name of its own has capital letters as it was written.
+    for sql in [
+        "SELECT \"COUNT(*)\" FROM (SELECT COUNT(*) FROM (SELECT 1) y) x",
+        "SELECT COUNT(*) FROM (SELECT 1) y ORDER BY \"count(*)\"",
+        "SELECT x.\"Count(*)\" FROM (SELECT COUNT(*) FROM (SELECT 1) y) x",
+    ] {
+        assert_eq!(rows(&mut db, sql), [[int(1)]]);
+    }
+
+    // What creates the table again has quotes where they are needed.
+    let tables = db.tables().unwrap();
+    assert_eq!(tables[0].name, "my \"table\", é;");
+    let sql = "CREATE TABLE \"my \"\"table\"\", é;\" (\n  \"select\" INTEGER PRIMARY KEY,\n  \
+               \"a b\" TEXT,\n  c INTEGER,\n  \"1\" DATE\n)";
+    assert_eq!(tables[0].sql, sql);
+    let index = "CREATE INDEX \"the index\" ON \"my \"\"table\"\", é;\" (\"a b\", c)";
+    assert_eq!(tables[0].indexes[0].sql, index);
+    db.execute(r#"DROP TABLE "my ""table"", é;""#).unwrap();
+    db.execute(sql).unwrap();
+    db.execute(index).unwrap();
+    assert_eq!(db.tables().unwrap(), tables);
+
+    for (sql, expected) in [
+        (r#"SELECT "x"#, "name is not closed"),
+        (r#"SELECT 1 AS """#, "a name can't be empty"),
+        (r#"SELECT 1 "x"y"#, "expected FROM"),
+    ] {
+        match db.execute(sql) {
+            Err(Error::Syntax { message, .. }) => assert!(message.contains(expected), "{message}"),
+            other => panic!("{sql}: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn columns_can_have_defaults() {
+    let file = TempFile::new("defaults");
+    let mut db = file.open();
+    db.execute(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER DEFAULT -5 NOT NULL, b TEXT NOT NULL
+         DEFAULT 'it''s', c DECIMAL(5, 2) DEFAULT (1 + 1) UNIQUE, d TIMESTAMP DEFAULT
+         CURRENT_TIMESTAMP, e DATE DEFAULT (CURRENT_DATE + 1), f REAL)",
+    )
+    .unwrap();
+    let sql = "CREATE TABLE t (\n  id INTEGER PRIMARY KEY,\n  a INTEGER DEFAULT -5 NOT NULL,\n  \
+               b TEXT DEFAULT 'it''s' NOT NULL,\n  c DECIMAL(5, 2) DEFAULT (1 + 1) UNIQUE,\n  \
+               d TIMESTAMP DEFAULT CURRENT_TIMESTAMP,\n  e DATE DEFAULT (CURRENT_DATE + 1),\n  \
+               f REAL\n)";
+    for _ in 0..2 {
+        assert_eq!(db.tables().unwrap()[0].sql, sql);
+        db.close().unwrap();
+        db = file.open();
+    }
+
+    db.execute("INSERT INTO t (id) VALUES (1)").unwrap();
+    db.execute("INSERT INTO t (c, id) SELECT 7, 2").unwrap();
+    db.execute("INSERT INTO t VALUES (3, 1, DEFAULT, 3, DEFAULT, DEFAULT, DEFAULT)")
+        .unwrap();
+    let found = rows(&mut db, "SELECT id, a, b, c, f FROM t ORDER BY id");
+    let decimal = |s: &str| Value::Decimal(s.parse().unwrap());
+    let its = || text("it's");
+    assert_eq!(
+        found,
+        [
+            [int(1), int(-5), its(), decimal("2.00"), Value::Null],
+            [int(2), int(-5), its(), decimal("7.00"), Value::Null],
+            [int(3), int(1), its(), decimal("3.00"), Value::Null],
+        ]
+    );
+    let sql = "SELECT COUNT(*) FROM t WHERE e - CURRENT_DATE BETWEEN 0 AND 1
+               AND d <= CURRENT_TIMESTAMP AND EXTRACT(YEAR FROM d) > 2000";
+    assert_eq!(rows(&mut db, sql), [[int(3)]]);
+
+    db.execute("UPDATE t SET b = DEFAULT, a = DEFAULT, f = DEFAULT WHERE id = 3")
+        .unwrap();
+    let found = rows(&mut db, "SELECT a, b, f FROM t WHERE id = 3");
+    assert_eq!(found, [[int(-5), its(), Value::Null]]);
+    // The time is the same in the whole statement.
+    let insert = Prepared::new(
+        "INSERT INTO t (id, c) VALUES (?, 10), (?, 11) RETURNING d, CURRENT_TIMESTAMP",
+    )
+    .unwrap();
+    for ids in [[4, 5], [6, 7]] {
+        let result = db.execute_with(&insert, &ids.map(Value::Integer)).unwrap();
+        let QueryResult::Rows { rows, .. } = result else {
+            unreachable!()
+        };
+        assert!(rows.iter().flatten().all(|time| *time == rows[0][0]));
+        db.execute("DELETE FROM t WHERE id > 3").unwrap();
+    }
+    let sql = "UPDATE t SET d = DEFAULT WHERE id = 1 RETURNING d = CURRENT_TIMESTAMP";
+    assert_eq!(rows(&mut db, sql), [[Value::Boolean(true)]]);
+
+    db.execute("CREATE TABLE u (a INTEGER DEFAULT 4, b TEXT)")
+        .unwrap();
+    let sql = "INSERT INTO u DEFAULT VALUES RETURNING *";
+    assert_eq!(rows(&mut db, sql), [[int(4), Value::Null]]);
+
+    for (sql, expected) in [
+        (
+            "CREATE TABLE v (a INTEGER DEFAULT 'x')",
+            "column 'a' needs INTEGER",
+        ),
+        (
+            "CREATE TABLE v (a INTEGER DEFAULT a)",
+            "can't refer to a column",
+        ),
+        (
+            "CREATE TABLE v (a INTEGER DEFAULT (SELECT 1))",
+            "can't have a query",
+        ),
+        ("CREATE TABLE v (a INTEGER DEFAULT 1 / 0)", "expected"),
+        ("CREATE TABLE v (a INTEGER DEFAULT (1 / 0))", "zero"),
+        ("CREATE TABLE v (a INTEGER DEFAULT COUNT(*))", "COUNT"),
+        (
+            "CREATE TABLE v (a DECIMAL(2, 1) DEFAULT 100)",
+            "DECIMAL(2, 1)",
+        ),
+        (
+            "CREATE TABLE v (a INTEGER DEFAULT ?)",
+            "can't have parameters",
+        ),
+        ("SELECT DEFAULT", "expected"),
+        ("UPDATE t SET a = DEFAULT + 1", "expected the end"),
+        ("INSERT INTO u (a) DEFAULT VALUES", "expected VALUES"),
+    ] {
+        let error = db.execute(sql).unwrap_err().to_string();
+        assert!(error.contains(expected), "{sql}: {error}");
+    }
+}
+
+#[test]
 fn tables_can_be_dropped() {
     let file = TempFile::new("drop-table");
     let mut db = sample(&file);

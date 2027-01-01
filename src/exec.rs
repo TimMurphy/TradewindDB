@@ -9,12 +9,14 @@ use crate::expr;
 use crate::nested;
 use crate::number;
 use crate::order;
+use crate::prepared;
 use crate::query::{self, Plan, Query, Read, Source};
 use crate::scope::Scope;
-use crate::sql::ast::{Expr, Item, Name, NewRows, Select, Statement};
+use crate::sql::ast::{Column, Expr, Item, Name, NewRows, Select, Statement};
 use crate::storage::large::{NewField, NewRow};
 use crate::storage::pager::Pager;
-use crate::value::{DataType, Value};
+use crate::time::Timestamp;
+use crate::value::{DataType, Exact, Value};
 
 /// What a statement produced.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,6 +64,9 @@ pub fn execute(
             keys,
             if_missing,
         } => {
+            for column in &columns {
+                default_value(column, Timestamp::now())?;
+            }
             if !if_missing || catalog.table(&name).is_err() {
                 catalog.create_table(pager, name, columns, keys)?;
             }
@@ -96,12 +101,16 @@ pub fn execute(
             table,
             columns,
             rows,
+            now,
             returning,
-        } => insert(pager, changes, catalog, &table, columns, rows, returning),
+        } => insert(
+            pager, changes, catalog, &table, columns, rows, now, returning,
+        ),
         Statement::Select(statement) => select(pager, changes, catalog, *statement),
         Statement::Update {
             table,
             changes: assignments,
+            now,
             filter,
             returning,
         } => update(
@@ -110,6 +119,7 @@ pub fn execute(
             catalog,
             &table,
             assignments,
+            now,
             filter,
             returning,
         ),
@@ -144,10 +154,12 @@ fn explain(source: &mut Source, statement: Statement) -> Result<QueryResult> {
             table,
             columns,
             rows,
+            now,
             returning,
         } => {
             let table = catalog.table(&table)?;
             let targets = bind_targets(table, columns)?;
+            let defaults = defaults_for_rows(table, now, &targets, &rows)?;
             let returning = Returning::new(source, table, returning)?;
             let name = &table.name;
             let rows = match rows {
@@ -163,7 +175,7 @@ fn explain(source: &mut Source, statement: Statement) -> Result<QueryResult> {
             let count = rows.len();
             let mut values = Vec::new();
             for row in rows {
-                values.extend(bind_row(source, table, &targets, row)?);
+                values.extend(bind_row(source, table, &targets, &defaults, row)?);
             }
             let plural = if count == 1 { "" } else { "s" };
             plan.add(format_args!(
@@ -174,11 +186,12 @@ fn explain(source: &mut Source, statement: Statement) -> Result<QueryResult> {
         Statement::Update {
             table,
             changes,
+            now,
             filter,
             returning,
         } => {
             let table = catalog.table(&table)?;
-            let values = bind_assignments(source, table, changes)?;
+            let values = bind_assignments(source, table, now, changes)?;
             let values: Vec<_> = values.into_iter().map(|(_, value)| value).collect();
             let returning = Returning::new(source, table, returning)?;
             plan.add(format_args!("change rows of table '{}'", table.name));
@@ -276,6 +289,66 @@ impl Returning {
     }
 }
 
+/// What a column has without a value.
+fn default_value(column: &Column, now: Timestamp) -> Result<Value> {
+    let Some(default) = &column.default else {
+        return Ok(Value::Null);
+    };
+    if nested::has_subquery(&default.expr) {
+        return Err(Error::Semantic("DEFAULT can't have a query".into()));
+    }
+    let no_columns = |name: &Name| {
+        Err(Error::Semantic(format!(
+            "DEFAULT can't refer to a column, but found '{name}'"
+        )))
+    };
+    let expr = prepared::insert_now(default.expr.clone(), now)?;
+    let user = format!("column '{}'", column.name);
+    let expr = expr::bind_as(expr, column.data_type, &user, &no_columns)?;
+    number::widen(expr::evaluate(&expr, &[], &mut ())?, column.data_type)
+}
+
+/// A row with the defaults of the columns for which `is_used` says so. `now` is the
+/// time of the statement, if it uses that elsewhere too.
+fn defaults(
+    table: &Table,
+    now: Option<Timestamp>,
+    is_used: impl Fn(usize) -> bool,
+) -> Result<Vec<Value>> {
+    let now = now.unwrap_or_else(Timestamp::now);
+    let columns = table.columns.iter().enumerate();
+    let values = columns.map(|(place, column)| match is_used(place) {
+        true => default_value(column, now),
+        false => Ok(Value::Null),
+    });
+    values.collect()
+}
+
+/// The defaults that an `INSERT` uses, for the columns without a value, and where
+/// it says `DEFAULT`.
+fn defaults_for_rows(
+    table: &Table,
+    now: Option<Timestamp>,
+    targets: &[usize],
+    rows: &NewRows,
+) -> Result<Vec<Value>> {
+    let mut is_used = vec![true; table.columns.len()];
+    for (place, &column) in targets.iter().enumerate() {
+        is_used[column] = match rows {
+            NewRows::Values(rows) => {
+                let mut values = rows.iter().map(|row| row.get(place));
+                values.any(|value| value == Some(&Expr::Default))
+            }
+            NewRows::Query(_) => false,
+        };
+    }
+    defaults(table, now, |place| is_used[place])
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "they are the parts of a statement"
+)]
 fn insert(
     pager: &mut Pager,
     changes: &mut Changes,
@@ -283,6 +356,7 @@ fn insert(
     table: &str,
     columns: Option<Vec<String>>,
     rows: NewRows,
+    now: Option<Timestamp>,
     returning: Vec<Item>,
 ) -> Result<QueryResult> {
     let table = catalog.table(table)?;
@@ -294,6 +368,7 @@ fn insert(
     };
     let mut returning = Returning::new(source, table, returning)?;
     let targets = bind_targets(table, columns)?;
+    let defaults = defaults_for_rows(table, now, &targets, &rows)?;
     let mut keys = KeyChanges::default();
     // Queries don't see any of the new rows, so these are added at the end.
     let mut encoded = Vec::new();
@@ -312,14 +387,14 @@ fn insert(
         NewRows::Values(rows) => {
             for row in rows {
                 source.pager.interrupter().check()?;
-                let row = build_row(source, table, &targets, row)?;
+                let row = build_row(source, table, &targets, &defaults, row)?;
                 add(source, row)?;
             }
         }
         NewRows::Query(query) => {
             let mut step = plan_new_rows(source, table, &targets, *query)?.step;
             while let Some(found) = step.next(source)? {
-                let mut row = vec![Value::Null; table.columns.len()];
+                let mut row = defaults.clone();
                 for (&index, value) in targets.iter().zip(found) {
                     row[index] = number::widen(value, table.columns[index].data_type)?;
                 }
@@ -358,6 +433,7 @@ fn bind_row(
     source: &mut Source,
     table: &Table,
     targets: &[usize],
+    defaults: &[Value],
     exprs: Vec<Expr>,
 ) -> Result<Vec<Expr<usize>>> {
     if exprs.len() != targets.len() {
@@ -375,10 +451,19 @@ fn bind_row(
     let values = targets.iter().zip(exprs).map(|(&index, value)| {
         let column = &table.columns[index];
         let user = format!("column '{}'", column.name);
+        let value = or_default(value, &defaults[index]);
         let value = nested::prepare(source, value, &Scope::default())?;
         expr::bind_as(value, column.data_type, &user, &no_columns)
     });
     values.collect()
+}
+
+/// Puts the default in place of `DEFAULT`.
+fn or_default(value: Expr, default: &Value) -> Expr {
+    match value {
+        Expr::Default => Expr::Literal(Exact(default.clone())),
+        value => value,
+    }
 }
 
 /// Evaluates one row of VALUES and checks it against the table.
@@ -386,10 +471,11 @@ fn build_row(
     source: &mut Source,
     table: &Table,
     targets: &[usize],
+    defaults: &[Value],
     exprs: Vec<Expr>,
 ) -> Result<Vec<Value>> {
-    let values = bind_row(source, table, targets, exprs)?;
-    let mut row = vec![Value::Null; table.columns.len()];
+    let values = bind_row(source, table, targets, defaults, exprs)?;
+    let mut row = defaults.to_vec();
     for (&index, value) in targets.iter().zip(&values) {
         let value = expr::evaluate(value, &[], source)?;
         row[index] = number::widen(value, table.columns[index].data_type)?;
@@ -458,12 +544,17 @@ fn select(
     result
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "they are the parts of a statement"
+)]
 fn update(
     pager: &mut Pager,
     changes: &mut Changes,
     catalog: &Catalog,
     table: &str,
     assignments: Vec<(String, Expr)>,
+    now: Option<Timestamp>,
     filter: Option<Expr>,
     returning: Vec<Item>,
 ) -> Result<QueryResult> {
@@ -475,7 +566,7 @@ fn update(
         is_sample: false,
     };
     let mut returning = Returning::new(source, table, returning)?;
-    let bound = bind_assignments(source, table, assignments)?;
+    let bound = bind_assignments(source, table, now, assignments)?;
 
     // Changed only after the scan, which reads `changes`.
     let (mut rows, mut keys) = (Vec::new(), KeyChanges::default());
@@ -522,9 +613,15 @@ fn update(
 fn bind_assignments(
     source: &mut Source,
     table: &Table,
+    now: Option<Timestamp>,
     assignments: Vec<(String, Expr)>,
 ) -> Result<Vec<(usize, Expr<usize>)>> {
     let scope = Scope::of_table(table);
+    let defaults = defaults(table, now, |place| {
+        let mut changes = assignments.iter();
+        let column = &table.columns[place].name;
+        changes.any(|(name, value)| *value == Expr::Default && name == column)
+    })?;
     let mut bound: Vec<(usize, Expr<usize>)> = Vec::with_capacity(assignments.len());
     for (name, value) in assignments {
         let index = table.column_index(&name)?;
@@ -533,6 +630,7 @@ fn bind_assignments(
         }
         let user = format!("column '{name}'");
         let data_type = table.columns[index].data_type;
+        let value = or_default(value, &defaults[index]);
         let value = nested::prepare(source, value, &scope)?;
         let value = expr::bind_as(value, data_type, &user, &|name| scope.resolve(name))?;
         bound.push((index, value));

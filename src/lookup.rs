@@ -561,6 +561,7 @@ mod tests {
     /// columns, whose root page is its place in the list.
     fn table(indexes: &[(bool, &[usize])]) -> Table {
         let columns = ["a", "b", "c", "d"].map(|name| Column {
+            default: None,
             name: name.into(),
             data_type: DataType::Integer,
             not_null: false,

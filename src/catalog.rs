@@ -7,8 +7,9 @@
 //! The catalog is a B+tree of rows. A table is a row with its name, its root
 //! pages, and its number. The root pages are in one number, with that of its
 //! large values, or 0 if it has none, in the upper half. It is followed by a row
-//! for each column with its name, type and whether it is `NOT NULL`. Being spread
-//! over rows, a definition can be any size.
+//! for each column with its name, type, whether it is `NOT NULL`, and the SQL of
+//! its default, if it has one. Being spread over rows, a definition can be any
+//! size.
 //!
 //! An index is a row somewhere after its table, with its name or `NULL`, the
 //! number of the table, the root page of the index, whether it is unique, how far
@@ -26,7 +27,8 @@ use std::sync::Arc;
 
 use crate::changes::{self, TableId};
 use crate::error::{Error, Result};
-use crate::sql::ast::{Column, UniqueKey};
+use crate::sql::ast::{Column, ColumnDefault, UniqueKey};
+use crate::sql::{parse_default, quoted};
 use crate::storage::btree::{self, Cursor};
 use crate::storage::entry;
 use crate::storage::large::Piece;
@@ -195,14 +197,22 @@ impl Table {
             } else {
                 ""
             };
-            format!("{} {}{not_null}{key}", column.name, column.data_type)
+            let default = column.default.as_ref();
+            let default = default.map(|default| format!(" DEFAULT {}", default.sql));
+            let default = default.unwrap_or_default();
+            let name = quoted(&column.name);
+            format!("{name} {}{default}{not_null}{key}", column.data_type)
         });
         let mut lines: Vec<_> = columns.collect();
         lines.extend(keys.iter().map(|key| {
             let kind = if key.primary { "PRIMARY KEY" } else { "UNIQUE" };
             format!("{kind} ({})", self.column_names(key))
         }));
-        format!("CREATE TABLE {} (\n  {}\n)", self.name, lines.join(",\n  "))
+        format!(
+            "CREATE TABLE {} (\n  {}\n)",
+            quoted(&self.name),
+            lines.join(",\n  ")
+        )
     }
 
     /// The statement that creates an index, if it has a name.
@@ -211,14 +221,15 @@ impl Table {
         let unique = if index.unique { "UNIQUE " } else { "" };
         let columns = self.column_names(index);
         Some(format!(
-            "CREATE {unique}INDEX {name} ON {} ({columns})",
-            self.name
+            "CREATE {unique}INDEX {} ON {} ({columns})",
+            quoted(name),
+            quoted(&self.name)
         ))
     }
 
     fn column_names(&self, index: &Index) -> String {
         let columns = index.columns.iter();
-        let names = columns.map(|&column| &self.columns[column].name[..]);
+        let names = columns.map(|&column| quoted(&self.columns[column].name));
         names.collect::<Vec<_>>().join(", ")
     }
 
@@ -331,12 +342,14 @@ impl Catalog {
                     Value::Text(name),
                     Value::Integer(data_type),
                     Value::Boolean(not_null),
+                    default @ ..,
                 ] => {
                     let table = tables.last_mut().ok_or_else(damaged)?;
                     table.columns.push(Column {
                         name: name.clone(),
                         data_type: decode_type(*data_type)?,
                         not_null: *not_null,
+                        default: decode_default(default)?,
                     });
                     // Removing the table relies on this.
                     if key - table.key != table.columns.len() as u64 {
@@ -600,7 +613,7 @@ impl Catalog {
     /// was committed since the snapshot. An index that is still being built has
     /// its name claimed all the time.
     fn claim_index(&self, pager: &mut Pager, name: &str) -> Result<()> {
-        // Names of tables have no spaces.
+        // If a table has a name like this, others only wait for no reason.
         let key = changes::hash(format!("index {name}").as_bytes());
         pager.claim(CATALOG, &[key])?;
         if !pager.look_for_changes()? {
@@ -869,11 +882,14 @@ fn encode_table(
     table.extend(encode_number(number, root));
     let mut entries = vec![row::encode(&table)?];
     for column in columns {
-        entries.push(row::encode(&[
+        let mut values = vec![
             Value::Text(column.name.clone()),
             Value::Integer(encode_type(column.data_type)),
             Value::Boolean(column.not_null),
-        ])?);
+        ];
+        let default = column.default.as_ref();
+        values.extend(default.map(|default| Value::Text(default.sql.clone())));
+        entries.push(row::encode(&values)?);
     }
     Ok(entries)
 }
@@ -967,6 +983,17 @@ pub fn read_build(pager: &mut Pager, index: &Index) -> Result<Build> {
 
 fn decode_root(root: i64) -> Result<PageNo> {
     PageNo::try_from(root).map_err(|_| damaged())
+}
+
+fn decode_default(values: &[Value]) -> Result<Option<ColumnDefault>> {
+    match values {
+        [] => Ok(None),
+        [Value::Text(sql)] => Ok(Some(ColumnDefault {
+            expr: parse_default(sql).map_err(|_| damaged())?,
+            sql: sql.clone(),
+        })),
+        _ => Err(damaged()),
+    }
 }
 
 fn encode_type(data_type: DataType) -> i64 {
@@ -1107,6 +1134,28 @@ mod tests {
         tables.sort();
         db.pager.end();
         tables
+    }
+
+    /// A default can use the time, and so fail later although it worked at first.
+    /// That only matters where it is used.
+    #[test]
+    fn a_default_that_fails() {
+        let mut db = Database::open_on(Box::new(SimDisk::new())).unwrap();
+        db.execute("CREATE TABLE t (a INTEGER, b INTEGER DEFAULT 1)")
+            .unwrap();
+        let table = Arc::make_mut(db.catalog.tables.get_mut("t").unwrap());
+        table.columns[1].default.as_mut().unwrap().expr = parse_default("(1 / 0)").unwrap();
+        for (sql, works) in [
+            ("INSERT INTO t VALUES (1, 2)", true),
+            ("INSERT INTO t (b, a) SELECT 1, 2", true),
+            ("UPDATE t SET a = DEFAULT, b = 2", true),
+            ("INSERT INTO t (a) VALUES (1)", false),
+            ("INSERT INTO t (a) SELECT 1", false),
+            ("INSERT INTO t VALUES (1, 2), (1, DEFAULT)", false),
+            ("UPDATE t SET b = DEFAULT", false),
+        ] {
+            assert_eq!(db.execute(sql).is_ok(), works, "{sql}");
+        }
     }
 
     #[test]

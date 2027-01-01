@@ -29,6 +29,7 @@ pub struct Scope {
 }
 
 struct Column {
+    /// Can have capital letters, if it is what the query calculates.
     name: String,
     data_type: ExprType,
     /// The place of its table.
@@ -82,7 +83,7 @@ impl Scope {
             let (right, left): (Vec<_>, Vec<_>) = self
                 .shown
                 .iter()
-                .filter(|&&place| self.columns[place].name == *name)
+                .filter(|&&place| self.columns[place].name.eq_ignore_ascii_case(name))
                 .partition(|&&place| self.columns[place].table == last);
             match (&left[..], &right[..]) {
                 ([left], [right]) => pairs.push((*left, *right)),
@@ -112,7 +113,10 @@ impl Scope {
 
     /// The places of the columns that a name could stand for.
     fn find(&self, name: &Name) -> Vec<usize> {
-        let has_name = |place: &usize| self.columns[*place].name == name.column;
+        let has_name = |place: &usize| {
+            let other = &self.columns[*place].name;
+            other.eq_ignore_ascii_case(&name.column)
+        };
         match &name.table {
             None => self.shown.iter().copied().filter(has_name).collect(),
             Some(table) => {
@@ -134,7 +138,7 @@ impl Scope {
     /// Whether a name by itself stands for a column, or for any of several.
     pub fn has_column(&self, name: &str) -> bool {
         let mut places = self.shown.iter();
-        places.any(|&place| self.columns[place].name == name)
+        places.any(|&place| self.columns[place].name.eq_ignore_ascii_case(name))
     }
 
     /// The place and type of a column.

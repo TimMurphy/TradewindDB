@@ -192,7 +192,9 @@ fn type_of(expr: &Expr<usize>, types: &[ExprType]) -> Result<ExprType> {
     let boolean = Some(DataType::Boolean);
     Ok(match expr {
         Expr::Literal(Exact(value)) => value.data_type(),
-        Expr::Parameter(_) | Expr::Now(_) => unreachable!("values have taken their place"),
+        Expr::Parameter(_) | Expr::Now(_) | Expr::Default => {
+            unreachable!("values have taken their place")
+        }
         Expr::Column(_) => unreachable!("only the table knows its type"),
         Expr::Negate(_) => {
             check_number(types[0], "'-'")?;

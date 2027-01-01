@@ -308,7 +308,8 @@ fn place_of_name(
     exprs: &[Expr<usize>],
     clause: &str,
 ) -> Result<Option<usize>> {
-    let mut places = (0..columns.len()).filter(|&place| columns[place] == name);
+    let has_name = |place: &usize| columns[*place].eq_ignore_ascii_case(name);
+    let mut places = (0..columns.len()).filter(has_name);
     let place = places.next();
     if place.is_some_and(|first| places.any(|other| exprs[other] != exprs[first])) {
         return Err(Error::Semantic(format!(

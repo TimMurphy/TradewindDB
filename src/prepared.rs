@@ -183,6 +183,18 @@ pub(crate) fn insert_into_query(
     .query(select)
 }
 
+/// Puts this time where the value for a column uses the current one.
+pub(crate) fn insert_now(expr: Expr, now: Timestamp) -> Result<Expr> {
+    Inserter {
+        values: &[],
+        types: &[],
+        now,
+        count: 0,
+        keep: true,
+    }
+    .expr(expr)
+}
+
 struct Inserter<'v> {
     values: &'v [Value],
     /// Empty if they aren't known.
@@ -250,6 +262,7 @@ fn insert_into_statement(statement: Statement, values: &[Value]) -> Result<State
     if let Statement::Select(select) = statement {
         return Ok(Statement::Select(Box::new(inserter.query(*select)?)));
     }
+    let now = Some(inserter.now);
     let mut map = |expr| inserter.expr(expr);
     Ok(match statement {
         Statement::CreateTable { .. }
@@ -261,9 +274,11 @@ fn insert_into_statement(statement: Statement, values: &[Value]) -> Result<State
             columns,
             rows,
             returning,
+            ..
         } => Statement::Insert {
             table,
             columns,
+            now,
             rows: match rows {
                 NewRows::Values(rows) => {
                     let rows = rows.into_iter().map(|row| map_list(row, &mut map));
@@ -279,11 +294,13 @@ fn insert_into_statement(statement: Statement, values: &[Value]) -> Result<State
             changes,
             filter,
             returning,
+            ..
         } => {
             let changes = changes.into_iter();
             let changes = changes.map(|(column, value)| Ok((column, map(value)?)));
             Statement::Update {
                 table,
+                now,
                 changes: changes.collect::<Result<_>>()?,
                 filter: filter.map(&mut map).transpose()?,
                 returning: map_items(returning, &mut map)?,
