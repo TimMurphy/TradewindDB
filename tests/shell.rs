@@ -86,6 +86,28 @@ it's; -- fine
 }
 
 #[test]
+fn a_name_can_have_a_semicolon() {
+    let file = TempFile::new("quoted");
+    let script = "CREATE TABLE \"a;'--\" (b INTEGER); INSERT INTO \"a;'--\" VALUES (1);\n.schema\n";
+    let (output, errors, ok) = shell(&file.0, script);
+    assert!(ok, "{errors}");
+    assert!(output.contains("Inserted 1 row."), "{output}");
+    let schema = "CREATE TABLE \"a;'--\" (\n  b INTEGER\n);";
+    assert!(output.contains(schema), "{output}");
+
+    // It can also have spaces, and what a terminal would act on.
+    let script = "CREATE TABLE \"a \"\"\u{1b}[31m\" (b INTEGER UNIQUE);\n.tables\n\
+                  .schema \"a \"\"\u{1b}[31m\"\n.schema a \"\u{1b}[31m\n";
+    let (output, errors, ok) = shell(&file.0, script);
+    assert!(ok, "{errors}");
+    assert!(output.contains("a \"\\u{1b}[31m\na;'--\n"), "{output}");
+    assert_eq!(output.matches("  b INTEGER UNIQUE").count(), 2, "{output}");
+    let script = "INSERT INTO \"a \"\"\u{1b}[31m\" VALUES (1), (1);\n";
+    let (_, errors, _) = shell(&file.0, script);
+    assert!(errors.contains("\\u{1b}[31m'"), "{errors}");
+}
+
+#[test]
 fn indexes_are_reported() {
     let file = TempFile::new("indexes");
     let script = "CREATE TABLE t (a INTEGER);\nCREATE INDEX i ON t (a);\nDROP INDEX i;\n";

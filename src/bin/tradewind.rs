@@ -274,7 +274,8 @@ enum Failure {
 
 impl From<tradewinddb::Error> for Failure {
     fn from(e: tradewinddb::Error) -> Failure {
-        Failure::Message(e.to_string())
+        // It can have names and values from the database.
+        Failure::Message(escape_lines(&e.to_string()))
     }
 }
 
@@ -354,20 +355,24 @@ fn command(
         [".mode", "table"] => *mode = Mode::Table,
         [".tables"] => {
             for table in db.tables()? {
-                writeln!(output, "{}", table.name)?;
+                writeln!(output, "{}", escape(&table.name))?;
             }
         }
         [".indexes"] => {
             for index in db.tables()?.iter().flat_map(|table| &table.indexes) {
-                writeln!(output, "{}", index.name)?;
+                writeln!(output, "{}", escape(&index.name))?;
             }
         }
         [".schema"] => print_schema(output, &db.tables()?)?,
-        [".schema", name] => {
+        [".schema", ..] => {
+            // A name can have spaces, and be in quotes as in a statement.
+            let name = line.trim()[".schema".len()..].trim();
+            let inner = name.strip_prefix('"').and_then(|n| n.strip_suffix('"'));
+            let name = inner.map_or(name.to_string(), |inner| inner.replace("\"\"", "\""));
             let mut tables = db.tables()?;
-            tables.retain(|table| table.name.eq_ignore_ascii_case(name));
+            tables.retain(|table| table.name.eq_ignore_ascii_case(&name));
             if tables.is_empty() {
-                let name = escape(name);
+                let name = escape(&name);
                 return Err(Failure::Message(format!("there is no table '{name}'")));
             }
             print_schema(output, &tables)?;
@@ -383,17 +388,22 @@ fn command(
 }
 
 fn print_schema(output: &mut impl Write, tables: &[tradewinddb::TableInfo]) -> io::Result<()> {
+    // Another program gets it as it is, so that it creates the same again.
+    let for_terminal = io::stdout().is_terminal();
     for table in tables {
-        writeln!(output, "{};", table.sql)?;
-        for index in &table.indexes {
-            writeln!(output, "{};", index.sql)?;
+        let indexes = table.indexes.iter().map(|index| &index.sql);
+        for sql in std::iter::once(&table.sql).chain(indexes) {
+            match for_terminal {
+                true => writeln!(output, "{};", escape_lines(sql))?,
+                false => writeln!(output, "{sql};")?,
+            }
         }
     }
     Ok(())
 }
 
-/// Divides input into statements at semicolons, ignoring those in strings
-/// and comments.
+/// Divides input into statements at semicolons, ignoring those in strings,
+/// names and comments.
 #[derive(Default)]
 struct Splitter {
     /// The statement so far.
@@ -408,6 +418,8 @@ enum State {
     /// Two quotes in a row leave a string and enter it again, which is as
     /// good as staying in it.
     Text,
+    /// In double quotes, which work in the same way.
+    Name,
     Comment,
 }
 
@@ -421,8 +433,11 @@ impl Splitter {
             match (&self.state, c) {
                 (State::Code, ';') => statements.push(std::mem::take(&mut self.text)),
                 (State::Code, '\'') => self.state = State::Text,
+                (State::Code, '"') => self.state = State::Name,
                 (State::Code, '-') if after_dash => self.state = State::Comment,
-                (State::Text, '\'') | (State::Comment, '\n') => self.state = State::Code,
+                (State::Text, '\'') | (State::Name, '"') | (State::Comment, '\n') => {
+                    self.state = State::Code;
+                }
                 _ => {}
             }
         }
@@ -495,6 +510,12 @@ fn escape(text: &str) -> String {
         }
     }
     escaped
+}
+
+/// Does that in each line of a longer text.
+fn escape_lines(text: &str) -> String {
+    let lines: Vec<_> = text.split('\n').map(escape).collect();
+    lines.join("\n")
 }
 
 fn print_row(output: &mut impl Write, cells: &[String], widths: &[usize]) -> io::Result<()> {

@@ -9,6 +9,8 @@ pub const MAX_PARAMETERS: usize = 65_535;
 pub enum Token {
     /// A keyword or identifier, in lower case.
     Word(String),
+    /// A name in double quotes, in lower case.
+    Name(String),
     /// Unsigned, because the sign is a separate token. The parser checks the
     /// range.
     Integer(u64),
@@ -42,7 +44,7 @@ pub enum Token {
 impl fmt::Display for Token {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let symbol = match self {
-            Token::Word(w) => return write!(f, "'{w}'"),
+            Token::Word(w) | Token::Name(w) => return write!(f, "'{w}'"),
             Token::Integer(i) => return write!(f, "'{i}'"),
             Token::Number(number) => return write!(f, "'{number}'"),
             Token::Text(_) => "a string",
@@ -119,7 +121,17 @@ pub fn tokenize(sql: &str) -> Result<Vec<(Token, usize)>> {
             (b'<', _) => (Token::Less, 1),
             (b'>', Some(b'=')) => (Token::GreaterEq, 2),
             (b'>', _) => (Token::Greater, 1),
-            (b'\'', _) => string(sql, start)?,
+            (b'\'', _) => {
+                let (text, length) = quoted(sql, start, '\'', "string")?;
+                (Token::Text(text), length)
+            }
+            (b'"', _) => {
+                let (name, length) = quoted(sql, start, '"', "name")?;
+                if name.is_empty() {
+                    return Err(syntax_error(sql, start, "a name can't be empty"));
+                }
+                (Token::Name(name.to_ascii_lowercase()), length)
+            }
             (b'?', _) => parameter(sql, start)?,
             (b'x' | b'X', Some(b'\'')) => blob(sql, start)?,
             _ if is_word_byte(byte) => {
@@ -147,7 +159,7 @@ pub fn tokenize(sql: &str) -> Result<Vec<(Token, usize)>> {
     Ok(tokens)
 }
 
-fn is_word_byte(b: u8) -> bool {
+pub fn is_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
@@ -225,21 +237,22 @@ fn blob(sql: &str, start: usize) -> Result<(Token, usize)> {
     Ok((Token::Blob(bytes), length + 3))
 }
 
-/// Reads the string literal whose opening quote is at `start`. Returns the
-/// token and its length in the source. Two quotes in a row stand for one.
-fn string(sql: &str, start: usize) -> Result<(Token, usize)> {
+/// Reads the string or name whose opening quote is at `start`. Returns what is
+/// between the quotes and the length in the source. Two quotes in a row stand for
+/// one.
+fn quoted(sql: &str, start: usize, quote: char, what: &str) -> Result<(String, usize)> {
     let mut text = String::new();
     let mut pos = start + 1;
     loop {
-        let Some(length) = sql[pos..].find('\'') else {
-            return Err(syntax_error(sql, start, "string is not closed"));
+        let Some(length) = sql[pos..].find(quote) else {
+            return Err(syntax_error(sql, start, format!("{what} is not closed")));
         };
         text.push_str(&sql[pos..pos + length]);
         pos += length + 1;
-        if sql.as_bytes().get(pos) != Some(&b'\'') {
-            return Ok((Token::Text(text), pos - start));
+        if !sql[pos..].starts_with(quote) {
+            return Ok((text, pos - start));
         }
-        text.push('\'');
+        text.push(quote);
         pos += 1;
     }
 }

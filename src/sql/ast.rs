@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use crate::error::Result;
 use crate::nested::Nested;
-use crate::time::Field;
+use crate::time::{Field, Timestamp};
 use crate::value::{DataType, Exact};
 
 /// Anything that can be executed.
@@ -49,6 +49,8 @@ pub enum Statement {
         /// `None` if the statement has no column list.
         columns: Option<Vec<String>>,
         rows: NewRows,
+        /// The time of the statement, if it is known already, for defaults.
+        now: Option<Timestamp>,
         returning: Vec<Item>,
     },
     Select(Box<Select>),
@@ -56,6 +58,7 @@ pub enum Statement {
         table: String,
         /// Columns and their new values.
         changes: Vec<(String, Expr)>,
+        now: Option<Timestamp>,
         filter: Option<Expr>,
         returning: Vec<Item>,
     },
@@ -271,11 +274,20 @@ pub enum Item {
 }
 
 /// A column definition.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Column {
     pub name: String,
     pub data_type: DataType,
     pub not_null: bool,
+    pub default: Option<ColumnDefault>,
+}
+
+/// What a column has in rows that are inserted without it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ColumnDefault {
+    pub expr: Expr,
+    /// The same as it was written.
+    pub sql: String,
 }
 
 /// A `PRIMARY KEY` or `UNIQUE`, of a column or of the whole table.
@@ -318,6 +330,9 @@ pub enum Expr<C = Name> {
     /// The time at which the statement runs, as a `DATE` or `TIMESTAMP`. It is a
     /// literal by then.
     Now(DataType),
+    /// `DEFAULT` in place of a value for a column, which is a literal by then
+    /// too.
+    Default,
     Negate(Box<Expr<C>>),
     Not(Box<Expr<C>>),
     IsNull {
@@ -405,7 +420,11 @@ impl<C> Expr<C> {
     /// Calls `visit` with each direct operand, in the order of the statement.
     pub fn for_each_child<'e>(&'e self, visit: &mut dyn FnMut(&'e Expr<C>)) {
         match self {
-            Expr::Literal(_) | Expr::Parameter(_) | Expr::Column(_) | Expr::Now(_) => {}
+            Expr::Literal(_)
+            | Expr::Parameter(_)
+            | Expr::Column(_)
+            | Expr::Now(_)
+            | Expr::Default => {}
             Expr::Negate(operand) | Expr::Not(operand) | Expr::IsNull { operand, .. } => {
                 visit(operand);
             }
@@ -477,6 +496,7 @@ impl<C> Expr<C> {
             Expr::Literal(Exact(value)) => Ok(Expr::Literal(Exact(value))),
             Expr::Parameter(index) => Ok(Expr::Parameter(index)),
             Expr::Now(data_type) => Ok(Expr::Now(data_type)),
+            Expr::Default => Ok(Expr::Default),
             Expr::Column(name) => column(name).map(Expr::Column),
             Expr::Negate(operand) => map_box(operand, map).map(Expr::Negate),
             Expr::Not(operand) => map_box(operand, map).map(Expr::Not),

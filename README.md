@@ -95,17 +95,19 @@ Each open `Database` uses about a dozen files, which counts towards the system's
 
 ## Supported SQL
 
-- `CREATE TABLE t (column TYPE [NOT NULL] [PRIMARY KEY | UNIQUE], ...)`, with the types `INTEGER`, `REAL`, `DECIMAL(precision, scale)`, `TEXT`, `BLOB`, `BOOLEAN`, `DATE` and `TIMESTAMP`. Keys of several columns go after the columns, as `PRIMARY KEY (column, ...)` and `UNIQUE (column, ...)`. They keep duplicates out, and make it fast to find rows by their values: see [Finding rows](#finding-rows).
+- `CREATE TABLE t (column TYPE [DEFAULT value] [NOT NULL] [PRIMARY KEY | UNIQUE], ...)`, with the types `INTEGER`, `REAL`, `DECIMAL(precision, scale)`, `TEXT`, `BLOB`, `BOOLEAN`, `DATE` and `TIMESTAMP`. Keys of several columns go after the columns, as `PRIMARY KEY (column, ...)` and `UNIQUE (column, ...)`. They keep duplicates out, and make it fast to find rows by their values: see [Finding rows](#finding-rows).
 - `CREATE [UNIQUE] INDEX name ON t (column, ...)`, also for a table that has rows. Others can read and change the table meanwhile. This can't be part of a transaction. With `UNIQUE`, it fails if two rows have the same values, unless one of these is `NULL`.
 - `DROP TABLE t` and `DROP INDEX name`. The indexes of keys have no name, and only go with their table.
 - `IF NOT EXISTS` after `CREATE TABLE` or `CREATE INDEX`, and `IF EXISTS` after `DROP TABLE` or `DROP INDEX`, which then do nothing if there is nothing to do.
-- `INSERT INTO t [(columns)] VALUES (...), (...) [RETURNING expression, ...]`, or with a `SELECT` in place of `VALUES`
+- `INSERT INTO t [(columns)] VALUES (...), (...) [RETURNING expression, ...]`, or with a `SELECT` in place of `VALUES`. A value can also be `DEFAULT`, and so can the new value in an `UPDATE`. Columns that are left out get their default too, or `NULL`
 - `SELECT [DISTINCT] expression [[AS] name], ... [FROM tables] [WHERE condition] [GROUP BY expression, ...] [HAVING condition] [ORDER BY expression [DESC], ...] [LIMIT number] [OFFSET number]`, where `*` stands for all columns. The tables can be `t [AS] name`, `t JOIN u ON condition`, `t LEFT JOIN u ON condition`, `t CROSS JOIN u` and `t, u`, or have `USING (column, ...)` in place of `ON` for columns that have to be the same in both. `(SELECT ...) name` can take the place of a table.
 - `UNION [ALL]`, `INTERSECT` and `EXCEPT` between two or more of these, and `WITH name AS (SELECT ...), ...` before a statement, which can then use the names like tables.
 - `UPDATE t SET column = value, ... [WHERE condition] [RETURNING expression, ...]`
 - `DELETE FROM t [WHERE condition] [RETURNING expression, ...]`. `RETURNING` gives back values of the rows that were changed, like a `SELECT`: the new ones, or the old ones for `DELETE`.
 - `EXPLAIN` before any statement that reads or changes rows, which then isn't run. Instead, this shows which indexes it would use, and where it would read a whole table or sort.
 - `BEGIN`, `COMMIT` and `ROLLBACK`. Any error during a transaction undoes it, and only `ROLLBACK` is accepted after that.
+
+Names are made of letters, digits and underscores. In double quotes, they can have any characters, and be words such as `"order"` and `"select"` that mean something else otherwise. Upper and lower case make no difference either way.
 
 Expressions can use:
 
