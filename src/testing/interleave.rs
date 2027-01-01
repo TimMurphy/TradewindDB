@@ -9,8 +9,8 @@ use std::io;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use crate::sim_disk::SimDisk;
-use crate::test_util::Random;
+use crate::testing::Random;
+use crate::testing::sim_disk::SimDisk;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Status {

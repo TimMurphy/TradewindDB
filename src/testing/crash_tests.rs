@@ -5,11 +5,11 @@
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use crate::sim_disk::{Fault, SimDisk, Survival};
 use crate::storage::checksum::crc32c;
 use crate::storage::disk::{Disk, FileId, LOGS};
 use crate::storage::pager::{PAGE_SIZE, seal};
-use crate::test_util::Random;
+use crate::testing::Random;
+use crate::testing::sim_disk::{Fault, SimDisk, Survival};
 use crate::{Database, Error, QueryResult, Result, Value};
 
 /// Small enough that the workload gets to a checkpoint a few times.

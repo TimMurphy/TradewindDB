@@ -363,9 +363,9 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
-    use crate::sim_disk::SimDisk;
     use crate::storage::disk::FileId;
-    use crate::test_util::Random;
+    use crate::testing::Random;
+    use crate::testing::sim_disk::SimDisk;
 
     fn contents(pager: &mut Pager, root: PageNo) -> BTreeMap<u64, Vec<u8>> {
         let mut cursor = Cursor::new(pager, root).unwrap();

@@ -25,21 +25,13 @@
 
 mod catalog;
 mod changes;
-#[cfg(test)]
-mod crash_tests;
 mod error;
 mod exec;
 mod expr;
-#[cfg(test)]
-mod interleave;
-#[cfg(test)]
-mod program_tests;
-#[cfg(test)]
-mod sim_disk;
 mod sql;
 mod storage;
 #[cfg(test)]
-mod test_util;
+mod testing;
 mod value;
 
 use std::path::Path;
