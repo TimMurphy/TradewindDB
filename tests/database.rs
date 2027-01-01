@@ -2196,6 +2196,21 @@ fn explain_says_how_a_statement_works() {
             "insert 2 rows into table 't'",
         ),
         (
+            "INSERT INTO t (a) SELECT 1 UNION SELECT c FROM t ORDER BY 1",
+            "insert rows into table 't'
+  sort
+    leave out duplicates with a hash table
+      take the rows of each query, one after the other
+        calculate one row
+        read all of table 't'",
+        ),
+        (
+            "SELECT 1 EXCEPT SELECT 2",
+            "keep the rows that only the first query has, with a hash table
+  calculate one row
+  calculate one row",
+        ),
+        (
             "UPDATE t SET b = 'z' WHERE a = 1 RETURNING b",
             "change rows of table 't'\n  find rows of table 't' through 1 part of the key (a), \
              and check the condition",
@@ -2751,4 +2766,210 @@ fn subqueries_that_make_no_sense_are_refused() {
         error.contains("the queries and expressions are nested too deeply"),
         "{error}"
     );
+}
+
+#[test]
+fn queries_can_be_combined() {
+    let file = TempFile::new("combined");
+    let mut db = ports_and_ships(&file);
+    for (sql, expected) in [
+        ("SELECT 1 UNION SELECT 2 UNION SELECT 1", &["1", "2"][..]),
+        ("SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 1", &["1", "1", "2"]),
+        ("SELECT name FROM ports INTERSECT SELECT name FROM ships", &["Macau"]),
+        ("SELECT name FROM ports EXCEPT SELECT name FROM ships", &["Lisbon", "Porto"]),
+        ("SELECT country FROM ports EXCEPT SELECT 'PT'", &["NULL"]),
+        ("SELECT country FROM ports INTERSECT SELECT NULL", &["NULL"]),
+        // INTERSECT comes first, and the others go from left to right.
+        ("SELECT 1 UNION SELECT 2 INTERSECT SELECT 3", &["1"]),
+        ("(SELECT 1 UNION SELECT 2) INTERSECT SELECT 2", &["2"]),
+        ("SELECT 1 EXCEPT SELECT 1 UNION SELECT 1", &["1"]),
+        ("SELECT 1 EXCEPT (SELECT 1 UNION SELECT 1)", &[]),
+        ("SELECT 1 UNION SELECT 1 UNION ALL SELECT 1", &["1", "1"]),
+        ("SELECT 1 EXCEPT SELECT 2 EXCEPT SELECT 1", &[]),
+        ("SELECT id FROM ports INTERSECT SELECT port FROM ships INTERSECT SELECT 2", &["2"]),
+        // ORDER BY and LIMIT are about all of it, unless they are in parentheses.
+        ("SELECT id FROM ships UNION ALL SELECT 9 ORDER BY id DESC LIMIT 2", &["5", "9"]),
+        (
+            "(SELECT id FROM ships ORDER BY id LIMIT 1) UNION (SELECT id FROM ships ORDER BY id DESC LIMIT 1)",
+            &["1", "5"],
+        ),
+        ("(SELECT id FROM ships ORDER BY id LIMIT 3) ORDER BY id DESC LIMIT 1", &["3"]),
+        ("((SELECT 1))", &["1"]),
+        // Anywhere where a query can be.
+        (
+            "SELECT name FROM ports WHERE id IN (SELECT 1 UNION SELECT id FROM ships WHERE name = 'Macau')",
+            &["Lisbon", "Porto"],
+        ),
+        (
+            "SELECT name FROM ports p WHERE EXISTS (SELECT p.id EXCEPT (SELECT 1 UNION SELECT 2))",
+            &["Porto"],
+        ),
+        ("SELECT ((SELECT 1) + 1) * 2, ((SELECT 1 UNION SELECT 1))", &["4 1"]),
+        ("SELECT ((SELECT 3) UNION SELECT 3)", &["3"]),
+        ("SELECT 1 WHERE 5 IN ((SELECT id FROM ships))", &["1"]),
+        (
+            "SELECT p.id, (SELECT SUM(x) FROM (SELECT p.id AS x UNION ALL SELECT 10) u) FROM ports p",
+            &["1 11", "2 12", "3 13"],
+        ),
+        ("SELECT b, a FROM (SELECT 1, 2) x (a, b)", &["2 1"]),
+        ("SELECT p.n, name FROM ports p (n) WHERE n = 1", &["1 Lisbon"]),
+        // WITH gives names to queries.
+        ("WITH a AS (SELECT 1 AS x), b AS (SELECT x + 1 AS y FROM a) SELECT * FROM a, b", &["1 2"]),
+        ("WITH ships (n) AS (SELECT COUNT(*) FROM ships) SELECT n, s.n FROM ships s", &["5 5"]),
+        (
+            "WITH a AS (SELECT 1 AS x) SELECT * FROM (WITH a AS (SELECT 2 AS x) SELECT * FROM a) q
+                 UNION SELECT * FROM a",
+            &["1", "2"],
+        ),
+        (
+            "WITH big AS (SELECT port, COUNT(*) AS n FROM ships GROUP BY port)
+             SELECT name FROM ports WHERE id = (SELECT port FROM big WHERE n = (SELECT MAX(n) FROM big))
+             ORDER BY name",
+            &["Lisbon"],
+        ),
+        ("SELECT with.id FROM ports with WHERE id = 1", &["1"]),
+    ] {
+        assert_eq!(lines(&mut db, sql), expected, "{sql}");
+    }
+    for (sql, expected) in [
+        (
+            "SELECT 1 UNION SELECT 1, 2",
+            "queries can only be combined if they have the same number of columns, but the first has 1, \
+             and another one 2",
+        ),
+        (
+            "SELECT 1 AS a UNION SELECT 'x'",
+            "column 'a' is INTEGER in one of the combined queries, and TEXT in another",
+        ),
+        (
+            "SELECT 1 AS a UNION SELECT 2 ORDER BY b",
+            "the result has no column 'b'",
+        ),
+        (
+            "SELECT 1 ORDER BY 1 UNION SELECT 2",
+            "expected the end of the statement, found 'union'",
+        ),
+        (
+            "SELECT 1 UNION",
+            "expected SELECT, found the end of the statement",
+        ),
+        (
+            "SELECT * FROM (SELECT 1) x (a, b)",
+            "there are 2 names for the columns of 'x', which has only 1",
+        ),
+        (
+            "WITH a AS (SELECT 1) SELECT * FROM b",
+            "there is no table 'b'",
+        ),
+        (
+            "WITH a AS (SELECT * FROM a) SELECT * FROM a",
+            "there is no table 'a'",
+        ),
+        // It would depend on the place where the name is used what this means.
+        (
+            "WITH a AS (SELECT name FROM ships WHERE port = country)
+             SELECT (SELECT COUNT(*) FROM a) FROM ports",
+            "table 'ships' has no column 'country'",
+        ),
+        (
+            "WITH a AS (SELECT 1) CREATE TABLE b (x INTEGER)",
+            "expected SELECT, INSERT, UPDATE or DELETE",
+        ),
+    ] {
+        let error = db.execute(sql).unwrap_err().to_string();
+        assert!(error.contains(expected), "{sql}: {error}");
+    }
+    // Each name is used twice by the next query, which would be far too much.
+    let mut sql = "WITH a0 AS (SELECT 1 AS x)".to_string();
+    for i in 1..30 {
+        let last = i - 1;
+        sql +=
+            &format!(", a{i} AS (SELECT (SELECT x FROM a{last}) + (SELECT x FROM a{last}) AS x)");
+    }
+    let error = db
+        .execute(&format!("{sql} SELECT * FROM a29"))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("the queries and expressions are nested too deeply"),
+        "{error}"
+    );
+    let nested = |count: usize| {
+        let sql = "SELECT 1 UNION SELECT * FROM (".repeat(count);
+        format!("{sql}SELECT 2{}", ") q".repeat(count))
+    };
+    assert_eq!(lines(&mut db, &nested(4)), ["1", "2"]);
+    let error = db.execute(&nested(6)).unwrap_err().to_string();
+    assert!(
+        error.contains("the queries and expressions are nested too deeply"),
+        "{error}"
+    );
+    let script = "SELECT * FROM (WITH a AS (SELECT 1) SELECT * FROM a) q;".repeat(1100);
+    db.execute_script(&script).unwrap();
+    let many = |count: usize| format!("SELECT 1{}", " UNION ALL SELECT 1".repeat(count));
+    assert_eq!(lines(&mut db, &many(2000)).len(), 2001);
+    let mixed = |count: usize| {
+        format!(
+            "SELECT 1{}",
+            " UNION SELECT 1 EXCEPT SELECT 2".repeat(count)
+        )
+    };
+    assert_eq!(lines(&mut db, &mixed(5)), ["1"]);
+    let error = db.execute(&mixed(6)).unwrap_err().to_string();
+    assert!(
+        error.contains("the queries and expressions are nested too deeply"),
+        "{error}"
+    );
+}
+
+#[test]
+fn rows_can_come_from_a_query() {
+    let file = TempFile::new("insert-select");
+    let mut db = ports_and_ships(&file);
+    let result = db
+        .execute("INSERT INTO ships SELECT id + 10, name, port FROM ships")
+        .unwrap();
+    assert_eq!(result, QueryResult::Inserted(5));
+    assert_eq!(
+        lines(&mut db, "SELECT COUNT(*), MAX(id) FROM ships"),
+        ["10 15"]
+    );
+    db.execute("INSERT INTO ports (name, id) (SELECT name, id FROM ships WHERE id > 14) UNION SELECT 'x', 99")
+        .unwrap();
+    assert_eq!(
+        lines(&mut db, "SELECT * FROM ports WHERE id > 3"),
+        ["15 Eva NULL", "99 x NULL"]
+    );
+    let sql =
+        "WITH n AS (SELECT 50 AS id) INSERT INTO ports (id) SELECT * FROM n RETURNING id, name";
+    assert_eq!(lines(&mut db, sql), ["50 NULL"]);
+    let prepared = Prepared::new("INSERT INTO ports (id) SELECT id + ? FROM ports WHERE id = ?");
+    let values = [Value::Integer(1000), Value::Integer(1)];
+    db.execute_with(&prepared.unwrap(), &values).unwrap();
+    assert_eq!(
+        lines(&mut db, "SELECT id FROM ports WHERE id > 99"),
+        ["1001"]
+    );
+    for (sql, expected) in [
+        (
+            "INSERT INTO ports SELECT 1, 'a'",
+            "expected 3 values in each row, but the query has 2",
+        ),
+        (
+            "INSERT INTO ports (id) SELECT 'a'",
+            "column 'id' needs INTEGER, but was given TEXT",
+        ),
+        (
+            "INSERT INTO ports SELECT * FROM ports",
+            "have the same value",
+        ),
+        (
+            "INSERT INTO ports (id) SELECT NULL",
+            "column 'id' can't be NULL",
+        ),
+        ("INSERT INTO ports TABLE", "expected VALUES or SELECT"),
+    ] {
+        let error = db.execute(sql).unwrap_err().to_string();
+        assert!(error.contains(expected), "{sql}: {error}");
+    }
 }

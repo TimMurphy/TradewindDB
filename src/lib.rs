@@ -26,6 +26,7 @@
 mod build;
 mod catalog;
 mod changes;
+mod combine;
 mod error;
 mod exec;
 mod expr;

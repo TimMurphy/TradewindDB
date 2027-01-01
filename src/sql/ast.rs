@@ -36,7 +36,7 @@ pub enum Statement {
         table: String,
         /// `None` if the statement has no column list.
         columns: Option<Vec<String>>,
-        rows: Vec<Vec<Expr>>,
+        rows: NewRows,
         returning: Vec<Item>,
     },
     Select(Box<Select>),
@@ -56,6 +56,13 @@ pub enum Statement {
     Explain(Box<Statement>),
 }
 
+/// Where an `INSERT` gets its rows from.
+#[derive(Debug, Clone, PartialEq)]
+pub enum NewRows {
+    Values(Vec<Vec<Expr>>),
+    Query(Box<Select>),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Select {
     pub distinct: bool,
@@ -72,6 +79,71 @@ pub struct Select {
 }
 
 impl Select {
+    /// Combines the rows of queries.
+    pub fn combine(operator: SetOperator, mut first: Select, second: Select) -> Select {
+        let is_plain = first.order.is_empty() && first.limit.is_none() && first.offset.is_none();
+        if is_plain
+            && let Some(From::Combined(other, queries)) =
+                first.tables.first_mut().map(|t| &mut t.table)
+            && *other == operator
+        {
+            queries.push(second);
+            return first;
+        }
+        Select::around(From::Combined(operator, vec![first, second]))
+    }
+
+    /// Takes all rows of something.
+    pub fn around(table: From) -> Select {
+        Select {
+            distinct: false,
+            items: vec![Item::All(None)],
+            tables: vec![Joined {
+                table,
+                name: String::new(),
+                columns: Vec::new(),
+                is_named: false,
+                keep: false,
+                condition: JoinCondition::None,
+            }],
+            filter: None,
+            group: Vec::new(),
+            group_filter: None,
+            order: Vec::new(),
+            limit: None,
+            offset: None,
+        }
+    }
+
+    /// Calls `visit` with each expression, but not those of the queries in `FROM`.
+    pub fn for_each_expr<'s>(&'s self, visit: &mut dyn FnMut(&'s Expr)) {
+        for item in &self.items {
+            if let Item::Expr(expr, _) = item {
+                visit(expr);
+            }
+        }
+        for joined in &self.tables {
+            if let JoinCondition::On(condition) = &joined.condition {
+                visit(condition);
+            }
+        }
+        let order = self.order.iter().map(|order| &order.expr);
+        let others = [&self.filter, &self.group_filter, &self.limit, &self.offset];
+        let others = others.into_iter().flatten();
+        order.chain(&self.group).chain(others).for_each(visit);
+    }
+
+    /// Calls `visit` with each query in `FROM`.
+    pub fn for_each_query<'s>(&'s self, visit: &mut dyn FnMut(&'s Select)) {
+        for joined in &self.tables {
+            match &joined.table {
+                From::Table(_) => {}
+                From::Query(query) => visit(query),
+                From::Combined(_, queries) => queries.iter().for_each(&mut *visit),
+            }
+        }
+    }
+
     /// Replaces each expression, but not those of the queries in `FROM`.
     pub fn map(mut self, map: &mut dyn FnMut(Expr) -> Result<Expr>) -> Result<Select> {
         self.items = map_items(self.items, map)?;
@@ -95,12 +167,19 @@ impl Select {
         Ok(self)
     }
 
-    /// Replaces each query in `FROM`.
-    pub fn map_queries(mut self, map: &mut dyn FnMut(Select) -> Result<Select>) -> Result<Select> {
+    /// Replaces each query in `FROM`. `map` also gets whether it is one from `WITH`.
+    pub fn map_queries(
+        mut self,
+        map: &mut dyn FnMut(Select, bool) -> Result<Select>,
+    ) -> Result<Select> {
         for joined in &mut self.tables {
             let table = std::mem::replace(&mut joined.table, From::Table(String::new()));
             joined.table = match table {
-                From::Query(query) => From::Query(Box::new(map(*query)?)),
+                From::Query(query) => From::Query(Box::new(map(*query, joined.is_named)?)),
+                From::Combined(operator, queries) => {
+                    let queries = queries.into_iter().map(|query| map(query, false));
+                    From::Combined(operator, queries.collect::<Result<_>>()?)
+                }
                 table => table,
             };
         }
@@ -122,6 +201,12 @@ pub struct Joined {
     pub table: From,
     /// What the statement calls it.
     pub name: String,
+    /// Other names for its first columns.
+    pub columns: Vec<String>,
+    /// Whether this is a query that `WITH` has given a name to. It can't use
+    /// columns of the queries around it, because these can be different ones in
+    /// each place where it is used.
+    pub is_named: bool,
     /// Whether rows stay that have no partner in this table.
     pub keep: bool,
     /// The first table has none.
@@ -133,6 +218,21 @@ pub struct Joined {
 pub enum From {
     Table(String),
     Query(Box<Select>),
+    /// Several queries whose rows are combined. They have no name.
+    Combined(SetOperator, Vec<Select>),
+}
+
+/// What to do with the rows of queries, from left to right.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetOperator {
+    /// Takes all of them.
+    UnionAll,
+    /// Takes each only once.
+    Union,
+    /// Takes those that all queries have.
+    Intersect,
+    /// Takes those of the first query that no other one has.
+    Except,
 }
 
 #[derive(Debug, Clone, PartialEq)]

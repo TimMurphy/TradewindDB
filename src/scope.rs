@@ -148,6 +148,10 @@ impl Scope {
             [] => Err(Error::Semantic(match (&name.table, &self.tables[..]) {
                 (None, []) => format!("there is no column '{name}' without a table"),
                 (Some(table), _) => format!("table '{table}' has no column '{}'", name.column),
+                // Queries that are combined have no name.
+                (None, [table]) if table.is_empty() => {
+                    format!("the result has no column '{name}'")
+                }
                 (None, [table]) => format!("table '{table}' has no column '{name}'"),
                 (None, _) => format!("no table in the query has a column '{name}'"),
             })),

@@ -13,7 +13,7 @@ use crate::storage::pager::Pager;
 use crate::value::Value;
 
 /// What a hash table needs for an entry, about, other than its row.
-const ENTRY: usize = 16;
+pub const ENTRY: usize = 16;
 
 /// Leaves out rows that were there before. `NULL`s count as the same.
 #[derive(Default)]

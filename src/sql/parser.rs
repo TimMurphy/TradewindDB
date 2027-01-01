@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use super::ast::{
     Aggregate, Column, Command, CompareOp, Expr, From, Function, Item, JoinCondition, Joined, Kind,
-    Name, Operator, OrderBy, Select, Statement, Subquery, Summary, UniqueKey,
+    Name, NewRows, Operator, OrderBy, Select, SetOperator, Statement, Subquery, Summary, UniqueKey,
 };
 use super::lexer::{MAX_PARAMETERS, Token, syntax_error, tokenize};
 use crate::error::Result;
@@ -29,7 +29,73 @@ const RESERVED: &[&str] = &[
 
 /// Words that go on after an expression in a `SELECT`, and so can only be the name
 /// of a column of the result after `AS`.
-const CLAUSES: &[&str] = &["group", "having", "limit", "offset", "order", "where"];
+const CLAUSES: &[&str] = &[
+    "except",
+    "group",
+    "having",
+    "intersect",
+    "limit",
+    "offset",
+    "order",
+    "returning",
+    "union",
+    "where",
+];
+
+/// Words that go on after a query in parentheses.
+const AFTER_QUERY: &[&str] = &["except", "intersect", "limit", "offset", "order", "union"];
+
+/// How many queries a statement can have once those of `WITH` are in all the
+/// places where it uses them.
+const MAX_QUERIES: usize = 1000;
+
+const TOO_DEEP: &str = "the queries and expressions are nested too deeply";
+
+/// A query that has got a name from `WITH`.
+struct Named {
+    name: String,
+    columns: Vec<String>,
+    query: Select,
+    size: Size,
+    /// How many tables it joins at most.
+    tables: usize,
+}
+
+/// How large a query is.
+#[derive(Clone, Copy, Default)]
+struct Size {
+    /// How deep its expressions and the queries inside of it are.
+    depth: usize,
+    /// How many queries it has, with itself.
+    queries: usize,
+}
+
+impl Size {
+    fn of(select: &Select) -> Size {
+        let mut size = Size {
+            depth: 0,
+            queries: 1,
+        };
+        select.for_each_query(&mut |query| size.add_query(Size::of(query)));
+        select.for_each_expr(&mut |expr| size.add_expr(expr, 0));
+        size
+    }
+
+    fn add_query(&mut self, query: Size) {
+        self.depth = self.depth.max(query.depth + QUERY_DEPTH);
+        self.queries += query.queries;
+    }
+
+    fn add_expr(&mut self, expr: &Expr, depth: usize) {
+        self.depth = self.depth.max(depth);
+        if let Expr::Subquery(subquery) = expr {
+            let mut size = Size::of(&subquery.query.select);
+            size.depth += depth;
+            self.add_query(size);
+        }
+        expr.for_each_child(&mut |child| self.add_expr(child, depth + 1));
+    }
+}
 
 /// Words that go on after a table in `FROM`, and so can only be another name for
 /// it after `AS`. Some of them are of joins that aren't supported, which would
@@ -86,6 +152,13 @@ struct Parser<'a> {
     is_nested: bool,
     /// How many tables there are so far in the queries that this place is in.
     tables: usize,
+    /// The most that there were in one of the queries next to each other.
+    most_tables: usize,
+    /// The queries that `WITH` has given names to, as far as they can be used
+    /// here.
+    names: Vec<Named>,
+    /// How many queries were added by using these.
+    queries: usize,
     /// How many values the program has to give, as far as is known.
     parameters: usize,
     /// Whether the parameters have numbers, once there is one.
@@ -102,6 +175,9 @@ impl<'a> Parser<'a> {
             depth: 0,
             is_nested: false,
             tables: 0,
+            most_tables: 0,
+            names: Vec::new(),
+            queries: 0,
             parameters: 0,
             numbered: None,
             is_script: false,
@@ -190,6 +266,7 @@ impl<'a> Parser<'a> {
     }
 
     fn command(&mut self) -> Result<Command> {
+        self.queries = 0;
         for (word, command) in [
             ("begin", Command::Begin),
             ("commit", Command::Commit),
@@ -219,19 +296,25 @@ impl<'a> Parser<'a> {
             self.expect_word("index")?;
             let name = self.identifier("an index name")?;
             Ok(Statement::DropIndex { name })
+        } else if self.is_word(&["with"]) {
+            self.named_queries()?;
+            if !self.is_query_or_change() {
+                return Err(self.expected("SELECT, INSERT, UPDATE or DELETE"));
+            }
+            let statement = self.statement();
+            self.names.clear();
+            statement
         } else if self.accept_word("insert") {
             self.insert()
-        } else if self.accept_word("select") {
-            self.select()
+        } else if self.is_word(&["select"]) || *self.peek() == Token::LeftParen {
+            self.query()
                 .map(|select| Statement::Select(Box::new(select)))
         } else if self.accept_word("update") {
             self.update()
         } else if self.accept_word("delete") {
             self.delete()
         } else if self.accept_word("explain") {
-            if !matches!(self.peek(), Token::Word(w)
-                if ["select", "insert", "update", "delete"].contains(&&w[..]))
-            {
+            if !self.is_query_or_change() && !self.is_word(&["with"]) {
                 return Err(self.expected("SELECT, INSERT, UPDATE or DELETE"));
             }
             self.statement()
@@ -239,6 +322,14 @@ impl<'a> Parser<'a> {
         } else {
             Err(self.expected("a statement such as CREATE, INSERT, SELECT or BEGIN"))
         }
+    }
+
+    fn is_word(&self, words: &[&str]) -> bool {
+        matches!(self.peek(), Token::Word(w) if words.contains(&&w[..]))
+    }
+
+    fn is_query_or_change(&self) -> bool {
+        *self.peek() == Token::LeftParen || self.is_word(&["select", "insert", "update", "delete"])
     }
 
     fn create_index(&mut self, unique: bool) -> Result<Statement> {
@@ -326,13 +417,18 @@ impl<'a> Parser<'a> {
     fn insert(&mut self) -> Result<Statement> {
         self.expect_word("into")?;
         let table = self.identifier("a table name")?;
-        let columns = if *self.peek() == Token::LeftParen {
+        let columns = if *self.peek() == Token::LeftParen && !self.is_subquery(0) {
             Some(self.parenthesized_list(|p| p.identifier("a column name"))?)
         } else {
             None
         };
-        self.expect_word("values")?;
-        let rows = self.list(|p| p.parenthesized_list(Self::expr))?;
+        let rows = if self.is_word(&["select", "with"]) || *self.peek() == Token::LeftParen {
+            NewRows::Query(Box::new(self.query()?))
+        } else if self.accept_word("values") {
+            NewRows::Values(self.list(|p| p.parenthesized_list(Self::expr))?)
+        } else {
+            return Err(self.expected("VALUES or SELECT"));
+        };
         Ok(Statement::Insert {
             table,
             columns,
@@ -341,31 +437,178 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn select(&mut self) -> Result<Select> {
+    /// Parses a query, with everything that can be around a `SELECT`.
+    fn query(&mut self) -> Result<Select> {
         let depth = self.depth;
         if self.is_nested {
             self.depth += QUERY_DEPTH;
         }
         if self.depth > MAX_DEPTH {
-            return Err(self.error("the queries and expressions are nested too deeply"));
+            return Err(self.error(TOO_DEEP));
         }
         let is_nested = std::mem::replace(&mut self.is_nested, true);
-        let select = self.select_parts();
+        let names = self.names.len();
+        let select = self.named_queries().and_then(|()| self.combined());
+        self.names.truncate(names);
         (self.is_nested, self.depth) = (is_nested, depth);
         select
     }
 
-    /// Whether a query in parentheses comes next.
+    /// Parses `WITH` and what it gives names to, if that is there. Until they go
+    /// out of sight, these names stand for the queries themselves.
+    fn named_queries(&mut self) -> Result<()> {
+        if !self.accept_word("with") {
+            return Ok(());
+        }
+        loop {
+            let name = self.identifier("a name for the query")?;
+            let columns = match *self.peek() == Token::LeftParen {
+                true => self.parenthesized_list(|p| p.identifier("a column name"))?,
+                false => Vec::new(),
+            };
+            self.expect_word("as")?;
+            let tables = std::mem::take(&mut self.tables);
+            let query = self.subquery()?;
+            let named = Named {
+                name,
+                columns,
+                tables: std::mem::replace(&mut self.tables, tables),
+                size: Size::of(&query),
+                query,
+            };
+            self.names.push(named);
+            if !self.accept(&Token::Comma) {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Parses queries with `UNION` or `EXCEPT` between them, or a single one.
+    fn combined(&mut self) -> Result<Select> {
+        let (mut select, mut is_closed) = self.intersection()?;
+        loop {
+            let operator = if self.accept_word("union") {
+                match self.accept_word("all") {
+                    true => SetOperator::UnionAll,
+                    false => SetOperator::Union,
+                }
+            } else if self.accept_word("except") {
+                SetOperator::Except
+            } else {
+                break;
+            };
+            let (second, _) = self.intersection()?;
+            select = self.combine(operator, select, second)?;
+            is_closed = false;
+        }
+        let is_next = |word: &str| matches!(self.peek(), Token::Word(w) if w == word);
+        if is_closed && ["order", "limit", "offset"].into_iter().any(is_next) {
+            // The query in parentheses can have its own ones already.
+            select = self.combine_one(select)?;
+        }
+        self.order_and_limit(&mut select)?;
+        Ok(select)
+    }
+
+    /// Parses queries with `INTERSECT` between them, which comes before the
+    /// others. Returns whether the result is one in parentheses.
+    fn intersection(&mut self) -> Result<(Select, bool)> {
+        let (mut select, mut is_closed) = self.operand()?;
+        while self.accept_word("intersect") {
+            let (second, _) = self.operand()?;
+            select = self.combine(SetOperator::Intersect, select, second)?;
+            is_closed = false;
+        }
+        Ok((select, is_closed))
+    }
+
+    fn operand(&mut self) -> Result<(Select, bool)> {
+        // Queries next to each other don't run at the same time.
+        let tables = self.tables;
+        let (select, is_closed) = match *self.peek() == Token::LeftParen {
+            true => (self.subquery()?, true),
+            false => {
+                self.expect_word("select")?;
+                (self.select()?, false)
+            }
+        };
+        self.most_tables = self.most_tables.max(self.tables);
+        self.tables = tables;
+        Ok((select, is_closed))
+    }
+
+    fn combine(&self, operator: SetOperator, first: Select, second: Select) -> Result<Select> {
+        self.check_depth(&second)?;
+        let select = Select::combine(operator, first, second);
+        // If there are more, the first ones have been checked already.
+        if let Some(From::Combined(_, queries)) = select.tables.first().map(|t| &t.table)
+            && queries.len() == 2
+        {
+            self.check_depth(&queries[0])?;
+        }
+        Ok(select)
+    }
+
+    /// Checks whether a query can be inside of another one.
+    fn check_depth(&self, select: &Select) -> Result<()> {
+        if self.depth + QUERY_DEPTH + Size::of(select).depth > MAX_DEPTH {
+            return Err(self.error(TOO_DEEP));
+        }
+        Ok(())
+    }
+
+    fn combine_one(&self, select: Select) -> Result<Select> {
+        self.check_depth(&select)?;
+        Ok(Select::around(From::Query(Box::new(select))))
+    }
+
+    /// Whether a query in parentheses comes next. If there are several
+    /// parentheses, what is after the inner ones decides whether they are part of
+    /// an expression.
     fn is_subquery(&self, place: usize) -> bool {
-        let next = |place: usize| self.tokens.get(self.pos + place).map(|(token, _)| token);
-        next(place) == Some(&Token::LeftParen)
-            && matches!(next(place + 1), Some(Token::Word(w)) if w == "select")
+        let start = self.pos + place;
+        let token = |pos: usize| self.tokens.get(pos).map(|(token, _)| token);
+        let is_word = |pos: usize, words: &[&str]| {
+            matches!(token(pos), Some(Token::Word(w))
+            if words.contains(&&w[..]))
+        };
+        let others = self.tokens.iter().skip(start);
+        let count = others
+            .take_while(|(token, _)| *token == Token::LeftParen)
+            .count();
+        let first = start + count;
+        let is_with = is_word(first, &["with"])
+            && matches!(token(first + 1), Some(Token::Word(_)))
+            && (is_word(first + 2, &["as"]) || token(first + 2) == Some(&Token::LeftParen));
+        if count == 0 || !is_with && !is_word(first, &["select"]) {
+            return false;
+        }
+        // The places after the end of each of the inner parentheses.
+        let (mut open, mut pos) = (count, first);
+        while open > 1 {
+            match token(pos) {
+                Some(Token::LeftParen) => open += 1,
+                Some(Token::RightParen) => {
+                    open -= 1;
+                    let goes_on =
+                        token(pos + 1) == Some(&Token::RightParen) || is_word(pos + 1, AFTER_QUERY);
+                    if open < count && !goes_on {
+                        return false;
+                    }
+                }
+                None | Some(Token::End) => return false,
+                _ => {}
+            }
+            pos += 1;
+        }
+        true
     }
 
     fn subquery(&mut self) -> Result<Select> {
         self.expect(&Token::LeftParen)?;
-        self.expect_word("select")?;
-        let select = self.select()?;
+        let outside = std::mem::replace(&mut self.most_tables, self.tables);
+        let select = self.query()?;
+        self.tables = std::mem::replace(&mut self.most_tables, outside);
         self.expect(&Token::RightParen)?;
         Ok(select)
     }
@@ -383,7 +626,8 @@ impl<'a> Parser<'a> {
         })))
     }
 
-    fn select_parts(&mut self) -> Result<Select> {
+    /// Parses what follows `SELECT`, up to `ORDER BY`.
+    fn select(&mut self) -> Result<Select> {
         let distinct = self.accept_word("distinct");
         let items = self.list(Self::item)?;
         let mut tables = Vec::new();
@@ -403,10 +647,23 @@ impl<'a> Parser<'a> {
             true => Some(self.expr()?),
             false => None,
         };
-        let mut order = Vec::new();
+        Ok(Select {
+            distinct,
+            items,
+            tables,
+            filter,
+            group,
+            group_filter,
+            order: Vec::new(),
+            limit: None,
+            offset: None,
+        })
+    }
+
+    fn order_and_limit(&mut self, select: &mut Select) -> Result<()> {
         if self.accept_word("order") {
             self.expect_word("by")?;
-            order = self.list(|p| {
+            select.order = self.list(|p| {
                 let expr = p.key("ORDER BY")?;
                 let descending = p.accept_word("desc");
                 if !descending {
@@ -416,27 +673,15 @@ impl<'a> Parser<'a> {
             })?;
         }
         // These two can be the other way round.
-        let (mut limit, mut offset) = (None, None);
         loop {
-            if limit.is_none() && self.accept_word("limit") {
-                limit = Some(self.expr()?);
-            } else if offset.is_none() && self.accept_word("offset") {
-                offset = Some(self.expr()?);
+            if select.limit.is_none() && self.accept_word("limit") {
+                select.limit = Some(self.expr()?);
+            } else if select.offset.is_none() && self.accept_word("offset") {
+                select.offset = Some(self.expr()?);
             } else {
-                break;
+                return Ok(());
             }
         }
-        Ok(Select {
-            distinct,
-            items,
-            tables,
-            filter,
-            group,
-            group_filter,
-            order,
-            limit,
-            offset,
-        })
     }
 
     /// Parses what follows `FROM`.
@@ -482,9 +727,14 @@ impl<'a> Parser<'a> {
 
     /// Parses a table in `FROM`, without a condition.
     fn table(&mut self, keep: bool) -> Result<Joined> {
-        let table = match self.is_subquery(0) {
+        let mut named = None;
+        let mut table = match self.is_subquery(0) {
             true => From::Query(Box::new(self.subquery()?)),
-            false => From::Table(self.identifier("a table name")?),
+            false => {
+                let name = self.identifier("a table name")?;
+                named = self.names.iter().rposition(|named| named.name == name);
+                From::Table(name)
+            }
         };
         if self.tables == MAX_TABLES {
             return Err(self.error(format!("a query can join up to {MAX_TABLES} tables")));
@@ -501,12 +751,43 @@ impl<'a> Parser<'a> {
             }
             _ => self.identifier("a name for the table")?,
         };
+        let mut columns = Vec::new();
+        if (has_as || is_name) && *self.peek() == Token::LeftParen {
+            columns = self.parenthesized_list(|p| p.identifier("a column name"))?;
+        }
+        if let Some(named) = named {
+            (table, columns) = self.use_named(named, columns)?;
+        }
         Ok(Joined {
             table,
             name,
+            columns,
+            is_named: named.is_some(),
             keep,
             condition: JoinCondition::None,
         })
+    }
+
+    /// A query that `WITH` has given a name to, in place of a table.
+    fn use_named(&mut self, place: usize, mut columns: Vec<String>) -> Result<(From, Vec<String>)> {
+        let named = &self.names[place];
+        if self.depth + QUERY_DEPTH + named.size.depth > MAX_DEPTH {
+            return Err(self.error(TOO_DEEP));
+        }
+        if self.queries + named.size.queries > MAX_QUERIES {
+            return Err(self.error(format!(
+                "with the queries of WITH in their places, there are more than {MAX_QUERIES}"
+            )));
+        }
+        if self.tables + named.tables > MAX_TABLES {
+            return Err(self.error(format!("a query can join up to {MAX_TABLES} tables")));
+        }
+        self.queries += named.size.queries;
+        self.tables += named.tables;
+        // Names that are given here replace those that it has already.
+        let others = named.columns.iter().skip(columns.len());
+        columns.extend(others.cloned());
+        Ok((From::Query(Box::new(named.query.clone())), columns))
     }
 
     /// Parses one of the things that a result is sorted or grouped by. A
@@ -1139,13 +1420,13 @@ mod tests {
                 table: "t".into(),
                 columns: Some(vec!["a".into(), "b".into()]),
                 returning: Vec::new(),
-                rows: vec![
+                rows: NewRows::Values(vec![
                     vec![int(1), Expr::Literal(Value::Text("it's".into()))],
                     vec![
                         Expr::Literal(Value::Null),
                         Expr::Literal(Value::Text(String::new()))
                     ],
-                ],
+                ]),
             }
         );
     }
@@ -1163,6 +1444,8 @@ mod tests {
                 tables: vec![Joined {
                     table: From::Table("t".into()),
                     name: "t".into(),
+                    columns: Vec::new(),
+                    is_named: false,
                     keep: false,
                     condition: JoinCondition::None,
                 }],
@@ -1189,6 +1472,8 @@ mod tests {
                 tables: vec![Joined {
                     table: From::Table("t".into()),
                     name: "t".into(),
+                    columns: Vec::new(),
+                    is_named: false,
                     keep: false,
                     condition: JoinCondition::None,
                 }],
@@ -1595,6 +1880,8 @@ mod tests {
         let table = |table: &str, name: &str, keep, condition| Joined {
             table: From::Table(table.into()),
             name: name.into(),
+            columns: Vec::new(),
+            is_named: false,
             keep,
             condition,
         };
