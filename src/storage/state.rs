@@ -35,8 +35,9 @@ pub const MAGIC: &[u8; 8] = b"TRADEWST";
 /// Has to change with anything that sessions have to agree on: the files in the
 /// lock folder, when which lock is taken, the formats of the logs and of the
 /// main file, and what a commit has to keep up to date. The first version
-/// had its slots right after the magic bytes, and no number.
-const VERSION: u32 = 8;
+/// had its slots right after the magic bytes, and no number. From version 9 on,
+/// indexes can get other root pages.
+const VERSION: u32 = 9;
 
 /// The magic bytes, the version, and a checksum of both.
 const START: usize = MAGIC.len() + 8;

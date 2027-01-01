@@ -25,6 +25,7 @@ These are on a line of their own, without a semicolon:
   .schema [name]   shows how the tables with their indexes, and the views, can be created
   .mode csv        prints rows as CSV, and nothing else
   .mode table      prints rows as a table again
+  .check           goes through the whole database to find damage
   .help            shows this
   .quit            leaves the shell
 ";
@@ -192,8 +193,10 @@ fn run(
         };
 
         if is_blank(&splitter.text) && text.trim_start().starts_with('.') {
-            match command(db, text, &mut output, &mut mode) {
-                Ok(Done::Yes) => output.flush()?,
+            let result = command(db, text, &mut output, &mut mode);
+            output.flush()?;
+            match result {
+                Ok(Done::Yes) => {}
                 Ok(Done::Quit) => return Ok(end(db, true, errors) || interactive),
                 Err(Failure::Output(e)) => return Err(e),
                 Err(Failure::Message(message)) => {
@@ -368,6 +371,16 @@ fn command(
                 writeln!(output, "{}", escape(&index.name))?;
             }
         }
+        [".check"] => {
+            let problems = db.check()?;
+            for problem in &problems {
+                writeln!(output, "{}", escape(&problem.message))?;
+            }
+            if problems.iter().any(|problem| !problem.is_harmless) {
+                return Err(Failure::Message("the database is damaged".into()));
+            }
+            writeln!(output, "No damage found.")?;
+        }
         [".schema"] => {
             let (tables, views) = definitions(db)?;
             print_schema(output, &tables, &views)?;
@@ -488,6 +501,7 @@ fn print(output: &mut impl Write, result: &QueryResult) -> io::Result<()> {
         QueryResult::Dropped => writeln!(output, "Table dropped."),
         QueryResult::IndexCreated => writeln!(output, "Index created."),
         QueryResult::IndexDropped => writeln!(output, "Index dropped."),
+        QueryResult::Reindexed => writeln!(output, "Index built again."),
         QueryResult::ViewCreated => writeln!(output, "View created."),
         QueryResult::ViewDropped => writeln!(output, "View dropped."),
         QueryResult::Inserted(count) => writeln!(output, "Inserted {}.", plural(*count)),

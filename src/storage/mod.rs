@@ -1,6 +1,7 @@
 //! Keeps data on disk: fixed-size pages, and B+trees built from them.
 
 pub mod btree;
+pub mod check;
 pub mod checksum;
 pub mod claims;
 pub mod disk;

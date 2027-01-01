@@ -48,6 +48,8 @@ pub enum QueryResult {
     IndexCreated,
     /// An index was dropped, or isn't there after `IF EXISTS`.
     IndexDropped,
+    /// Or several of them.
+    Reindexed,
     /// A view was created, or is there already after `IF NOT EXISTS`.
     ViewCreated,
     /// A view was dropped, or isn't there after `IF EXISTS`.
@@ -121,6 +123,11 @@ pub fn execute(
             }
             Ok(QueryResult::IndexDropped)
         }
+        Statement::Rebuild(number) => {
+            catalog.rebuild_index(pager, number)?;
+            Ok(QueryResult::Reindexed)
+        }
+        Statement::Reindex { .. } => unreachable!("this runs as several statements"),
         Statement::CreateView {
             name,
             sql,

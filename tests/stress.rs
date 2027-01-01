@@ -502,8 +502,9 @@ fn create_and_drop(path: &Path, session: i64, end: Instant) {
     let mut db = open(path);
     while Instant::now() < end {
         let (name, definition) = INDEXES[random.below(3) as usize];
-        let sql = match random.below(3) {
+        let sql = match random.below(4) {
             0 => format!("DROP INDEX {name}"),
+            1 => format!("REINDEX INDEX {name}"),
             _ => format!("CREATE {definition}"),
         };
         match db.execute(&sql) {
@@ -627,6 +628,7 @@ fn check_ships(path: &Path) {
         "{ports_indexed:?}"
     );
     check(&mut db);
+    assert_eq!(db.check().unwrap(), []);
     match db.execute("CREATE UNIQUE INDEX names ON ships (name)") {
         // It is there now, or was already.
         Ok(_) | Err(Error::Semantic(_)) => assert!(unique, "two ships have the same name"),
@@ -1153,6 +1155,10 @@ fn change_rules(path: &Path, session: i64, end: Instant) {
                 "ALTER TABLE visits RENAME TO stays",
             ],
         };
+        if random.below(5) == 0 {
+            let table = ["hotels", "stays"][random.below(2) as usize];
+            db.execute(&format!("REINDEX TABLE {table}")).unwrap();
+        }
         // Others change the tables all the time, so this may not get through.
         db.execute("BEGIN").unwrap();
         let result = statements

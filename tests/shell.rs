@@ -222,6 +222,24 @@ fn limited_shell(path: &Path, limit: u64, script: &str) -> (String, String) {
     )
 }
 
+#[test]
+fn damage_is_shown() {
+    let file = TempFile::new("check");
+    let script = format!("{CREATE}{}.check\n", insert(100));
+    let (output, errors, success) = shell(&file.0, &script);
+    assert!(output.ends_with("No damage found.\n"), "{output}");
+    assert!(success, "{errors}");
+
+    let mut content = std::fs::read(&file.0).unwrap();
+    let at = content.len() - 1000;
+    content[at] ^= 1;
+    std::fs::write(&file.0, &content).unwrap();
+    let (output, errors, success) = shell(&file.0, ".check\n");
+    assert!(output.contains(" is damaged\n"), "{output}");
+    assert_eq!(errors, "the database is damaged\n");
+    assert!(!success);
+}
+
 #[cfg(unix)]
 #[test]
 fn running_out_of_space_keeps_the_existing_data() {

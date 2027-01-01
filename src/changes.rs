@@ -545,10 +545,11 @@ fn claim_keys(pager: &mut Pager, catalog: &Catalog, index: &Index, keys: &IndexK
         return Ok(());
     }
     // If somebody has dropped the index, its pages are used for other things.
-    if !catalog.still_has_index(pager, index)? {
+    // If it has been built again, it has others.
+    let Some(root) = catalog.newest_root(pager, index)? else {
         return Ok(());
-    }
-    let result = check_unchanged(pager, index.root, &keys.added, same_key);
+    };
+    let result = check_unchanged(pager, (index.root, root), &keys.added, same_key);
     finish_check(pager, result)
 }
 
@@ -583,23 +584,24 @@ pub fn claim(pager: &mut Pager, catalog: &Catalog, table: &Table, ids: &[RowId])
     }
     // From now on nobody else can change them, so one look is enough.
     let conflict = || Error::Conflict("another transaction has changed the same row".into());
-    let result = check_unchanged(pager, table.root, &new, conflict);
+    let result = check_unchanged(pager, (table.root, table.root), &new, conflict);
     finish_check(pager, result)
 }
 
 /// Fails with `conflict` if one of the keys has another value now than in the
-/// snapshot, or is only in one of them. [`finish_check`] has to follow.
+/// snapshot, or is only in one of them. `roots` are those of the tree in the snapshot
+/// and now. [`finish_check`] has to follow.
 fn check_unchanged<K: Key>(
     pager: &mut Pager,
-    root: PageNo,
+    roots: (PageNo, PageNo),
     keys: &[K],
     conflict: impl Fn() -> Error,
 ) -> Result<()> {
     for key in keys {
         pager.show_snapshot();
-        let before = btree::get(pager, root, key)?.map(<[u8]>::to_vec);
+        let before = btree::get(pager, roots.0, key)?.map(<[u8]>::to_vec);
         pager.show_written();
-        if btree::get(pager, root, key)? != before.as_deref() {
+        if btree::get(pager, roots.1, key)? != before.as_deref() {
             return Err(conflict());
         }
     }
@@ -1194,7 +1196,6 @@ pub mod tests {
     use std::collections::BTreeSet;
 
     use super::*;
-    use crate::storage::{large, large::Piece};
     use crate::testing::Random;
     use crate::testing::sim_disk::SimDisk;
     use crate::{Database, QueryResult};
@@ -1212,72 +1213,28 @@ pub mod tests {
         }
     }
 
-    /// Makes sure that the indexes of all tables have an entry for each row,
-    /// and no others, and that no page is lost or used twice. Returns how many
-    /// entries there are.
+    /// Makes sure that nothing is damaged. Returns how many entries the indexes of all
+    /// tables have.
     pub fn check_indexes(db: &mut Database) -> usize {
         try_check_indexes(db).unwrap()
     }
 
     /// Only fails if the disk does.
     pub fn try_check_indexes(db: &mut Database) -> Result<usize> {
+        let problems = db.check()?;
+        if problems.iter().any(|p| p.message.contains("I/O error")) {
+            return Err(Error::Io(std::io::Error::other("the disk fails")));
+        }
+        assert!(problems.is_empty(), "{problems:#?}");
         db.pager.begin()?;
         let catalog = Catalog::load(&mut db.pager)?;
         let mut count = 0;
-        let mut pages = BTreeSet::new();
-        let root = db.pager.catalog_root();
-        btree::tests::add_pages::<u64>(&mut db.pager, root, &mut pages)?;
-        for table in catalog.tables() {
-            let root = table.root;
-            btree::tests::add_pages::<u64>(&mut db.pager, root, &mut pages)?;
-            let mut rows = Vec::new();
-            let none = Changes::default();
-            if table.values != 0 {
-                btree::tests::add_pages::<Piece>(&mut db.pager, table.values, &mut pages)?;
-            }
-            large::tests::check_values(&mut db.pager, root, table.values)?;
-            let all = vec![true; table.columns.len()];
-            let columns = Columns {
-                first: all.clone(),
-                all,
-            };
-            let mut scan = Scan::new(table, columns, None);
-            while let Some((id, row)) = scan.next(&mut db.pager, &none)? {
-                let RowId::Stored(id) = id else {
-                    unreachable!()
-                };
-                rows.push((id, row));
-            }
-            if let Some(column) = table.identity() {
-                let last = catalog.last_number(&mut db.pager, table)?;
-                let numbers = rows.iter().map(|(_, row)| &row[column]);
-                for number in numbers {
-                    assert!(
-                        matches!(number, Value::Integer(n) if *n <= last),
-                        "{number}"
-                    );
-                }
-            }
-            for index in &table.indexes {
-                btree::tests::add_pages::<Vec<u8>>(&mut db.pager, index.root, &mut pages)?;
-                if index.build == Build::Failed {
-                    continue;
-                }
-                let rows = rows.iter().filter(|(id, _)| index.has_row(*id));
-                let entries = rows.map(|(id, row)| index.entry(row, *id).unwrap());
-                let entries: Vec<_> = entries.collect();
-                let expected: BTreeMap<_, _> = entries.iter().cloned().collect();
-                assert_eq!(expected.len(), entries.len(), "a key is there twice");
-                let mut found = BTreeMap::new();
-                let mut cursor = Cursor::<Vec<u8>>::new(&mut db.pager, index.root)?;
-                while let Some((key, value)) = cursor.next(&mut db.pager)? {
-                    found.insert(key.to_vec(), value.to_vec());
-                }
-                assert!(found == expected, "an index of '{}' is wrong", table.name);
-                count += found.len();
+        for index in catalog.tables().flat_map(|table| &table.indexes) {
+            let mut cursor = Cursor::<Vec<u8>>::new(&mut db.pager, index.root)?;
+            while cursor.next(&mut db.pager)?.is_some() {
+                count += 1;
             }
         }
-        btree::tests::check_free_pages(&mut db.pager, &pages)?;
         db.pager.end();
         Ok(count)
     }
