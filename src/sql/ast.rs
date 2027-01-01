@@ -58,6 +58,9 @@ pub enum Statement {
         /// `None` if the statement has no column list.
         columns: Option<Vec<String>>,
         rows: NewRows,
+        /// Whether they can have numbers that are otherwise always assigned
+        /// automatically.
+        overriding: bool,
         /// The time of the statement, if it is known already, for defaults.
         now: Option<Timestamp>,
         returning: Vec<Item>,
@@ -289,6 +292,7 @@ pub struct Column {
     pub data_type: DataType,
     pub not_null: bool,
     pub default: Option<ColumnDefault>,
+    pub identity: Option<Identity>,
     /// What it has in rows that are shorter, because they are from before it was
     /// added. `None` if there can't be any.
     pub added: Option<Value>,
@@ -310,6 +314,13 @@ pub enum Alteration {
     /// With the key that it is, if any.
     AddColumn(Column, Vec<UniqueKey>),
     DropColumn(String),
+}
+
+/// Whether a column whose numbers are assigned automatically can also be given one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Identity {
+    Always,
+    ByDefault,
 }
 
 /// What a column has in rows that are inserted without it.

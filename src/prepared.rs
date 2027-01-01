@@ -277,12 +277,14 @@ fn insert_into_statement(statement: Statement, values: &[Value]) -> Result<State
             table,
             columns,
             rows,
+            overriding,
             returning,
             ..
         } => Statement::Insert {
             table,
             columns,
             now,
+            overriding,
             rows: match rows {
                 NewRows::Values(rows) => {
                     let rows = rows.into_iter().map(|row| map_list(row, &mut map));

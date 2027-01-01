@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use super::ast::{
     Aggregate, Alteration, Cast, Column, ColumnDefault, Command, CompareOp, Expr, From, Function,
-    Item, JoinCondition, Joined, Kind, Name, NewRows, Operator, OrderBy, Select, SetOperator,
-    Statement, Subquery, Summary, UniqueKey,
+    Identity, Item, JoinCondition, Joined, Kind, Name, NewRows, Operator, OrderBy, Select,
+    SetOperator, Statement, Subquery, Summary, UniqueKey,
 };
 use super::lexer::{MAX_PARAMETERS, Token, is_word_byte, syntax_error, tokenize};
 use crate::decimal::{Decimal, MAX_DIGITS};
@@ -519,8 +519,25 @@ impl<'a> Parser<'a> {
         let name = self.identifier("a column name")?;
         let data_type = self.data_type()?;
         let (mut not_null, mut has_key, mut default) = (false, false, None);
+        let mut identity = None;
         loop {
-            if default.is_none() && self.accept_word("default") {
+            if default.is_none() && identity.is_none() && self.accept_word("generated") {
+                if data_type != DataType::Integer {
+                    return Err(self.error("only an INTEGER can be GENERATED AS IDENTITY"));
+                }
+                identity = if self.accept_word("always") {
+                    Some(Identity::Always)
+                } else if self.accept_word("by") {
+                    self.expect_word("default")?;
+                    Some(Identity::ByDefault)
+                } else {
+                    return Err(self.expected("ALWAYS or BY DEFAULT"));
+                };
+                self.expect_word("as")?;
+                self.expect_word("identity")?;
+                continue;
+            }
+            if default.is_none() && identity.is_none() && self.accept_word("default") {
                 let start = self.pos;
                 let expr = self.unary()?;
                 if self.numbered.is_some() {
@@ -553,8 +570,9 @@ impl<'a> Parser<'a> {
         Ok(Column {
             name,
             data_type,
-            not_null,
+            not_null: not_null || identity.is_some(),
             default,
+            identity,
             added: None,
         })
     }
@@ -617,6 +635,12 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
+        let overriding = self.accept_word("overriding");
+        if overriding {
+            for word in ["system", "value"] {
+                self.expect_word(word)?;
+            }
+        }
         let rows = if self.is_word(&["select", "with"]) || *self.peek() == Token::LeftParen {
             NewRows::Query(Box::new(self.query()?))
         } else if self.accept_word("values") {
@@ -632,6 +656,7 @@ impl<'a> Parser<'a> {
             table,
             columns,
             rows,
+            overriding,
             now: None,
             returning: self.returning()?,
         })
@@ -1605,6 +1630,7 @@ mod tests {
     fn create_table() {
         let column = |name: &str, data_type, not_null| Column {
             default: None,
+            identity: None,
             added: None,
             name: name.into(),
             data_type,
@@ -1769,6 +1795,7 @@ mod tests {
             parse("INSERT INTO t (a, b) VALUES (1, 'it''s'), (NULL, '') -- done").unwrap(),
             Statement::Insert {
                 now: None,
+                overriding: false,
                 table: "t".into(),
                 columns: Some(vec!["a".into(), "b".into()]),
                 returning: Vec::new(),
