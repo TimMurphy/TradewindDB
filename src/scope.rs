@@ -4,8 +4,16 @@ use std::collections::HashSet;
 
 use crate::catalog::Table;
 use crate::error::{Error, Result};
+use crate::expr::ExprType;
 use crate::sql::ast::Name;
-use crate::value::DataType;
+
+/// The names and types of a table's columns.
+pub fn columns_of(table: &Table) -> Vec<(String, ExprType)> {
+    let columns = table.columns.iter();
+    columns
+        .map(|column| (column.name.clone(), Some(column.data_type)))
+        .collect()
+}
 
 /// The columns of the rows that a query reads. With several tables, a row has
 /// those of the first one, then those of the second, and so on.
@@ -22,7 +30,7 @@ pub struct Scope {
 
 struct Column {
     name: String,
-    data_type: DataType,
+    data_type: ExprType,
     /// The place of its table.
     table: usize,
 }
@@ -31,7 +39,7 @@ impl Scope {
     /// Only the columns of one table.
     pub fn of_table(table: &Table) -> Scope {
         let mut scope = Scope::default();
-        scope.add_columns(table, &table.name);
+        scope.add_columns(columns_of(table), &table.name);
         scope
     }
 
@@ -42,26 +50,26 @@ impl Scope {
 
     /// Adds the columns of a table to the right, which statements know by this
     /// name.
-    pub fn add(&mut self, table: &Table, name: &str) -> Result<()> {
+    pub fn add(&mut self, columns: Vec<(String, ExprType)>, name: &str) -> Result<()> {
         if self.tables.iter().any(|other| other == name) {
             return Err(Error::Semantic(format!(
                 "there are two tables called '{name}' in the query, so one needs another name"
             )));
         }
-        self.add_columns(table, name);
+        self.add_columns(columns, name);
         Ok(())
     }
 
-    fn add_columns(&mut self, table: &Table, name: &str) {
+    fn add_columns(&mut self, columns: Vec<(String, ExprType)>, name: &str) {
         let start = self.width();
         let number = self.tables.len();
         self.tables.push(name.into());
-        self.columns
-            .extend(table.columns.iter().map(|column| Column {
-                name: column.name.clone(),
-                data_type: column.data_type,
-                table: number,
-            }));
+        let columns = columns.into_iter().map(|(name, data_type)| Column {
+            name,
+            data_type,
+            table: number,
+        });
+        self.columns.extend(columns);
         self.shown.extend(start..self.width());
     }
 
@@ -115,6 +123,14 @@ impl Scope {
         }
     }
 
+    /// Whether a name can only be meant for the tables here, even if it is wrong.
+    pub fn knows(&self, name: &Name) -> bool {
+        match &name.table {
+            Some(table) => self.tables.contains(table),
+            None => self.has_column(&name.column),
+        }
+    }
+
     /// Whether a name by itself stands for a column, or for any of several.
     pub fn has_column(&self, name: &str) -> bool {
         let mut places = self.shown.iter();
@@ -122,7 +138,7 @@ impl Scope {
     }
 
     /// The place and type of a column.
-    pub fn resolve(&self, name: &Name) -> Result<(usize, DataType)> {
+    pub fn resolve(&self, name: &Name) -> Result<(usize, ExprType)> {
         if let Some(table) = &name.table {
             self.check_table(table)?;
         }
@@ -154,12 +170,12 @@ impl Scope {
             .ok_or_else(|| Error::Semantic(format!("there is no table '{name}' in this statement")))
     }
 
-    pub fn data_type(&self, place: usize) -> Option<DataType> {
-        Some(self.columns[place].data_type)
+    pub fn data_type(&self, place: usize) -> ExprType {
+        self.columns[place].data_type
     }
 
     /// The types of all columns.
-    pub fn types(&self) -> Vec<DataType> {
+    pub fn types(&self) -> Vec<ExprType> {
         self.columns.iter().map(|column| column.data_type).collect()
     }
 

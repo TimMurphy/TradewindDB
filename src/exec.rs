@@ -6,6 +6,8 @@ use crate::catalog::{Catalog, Table};
 use crate::changes::{self, Changes, KeyChanges, RowId};
 use crate::error::{Error, Result};
 use crate::expr;
+use crate::nested;
+use crate::order;
 use crate::query::{self, Plan, Query, Read, Source};
 use crate::scope::Scope;
 use crate::sql::ast::{Expr, Item, Name, Select, Statement};
@@ -99,17 +101,24 @@ pub fn execute(
             returning,
         } => delete(pager, changes, catalog, &table, filter, returning),
         Statement::Explain(statement) => {
-            explain(&mut Source { pager, changes }, catalog, *statement)
+            let source = &mut Source {
+                pager,
+                changes,
+                catalog,
+                is_sample: false,
+            };
+            explain(source, *statement)
         }
     }
 }
 
 /// Checks a statement like running it does, and says how that would work.
-fn explain(source: &mut Source, catalog: &Catalog, statement: Statement) -> Result<QueryResult> {
+fn explain(source: &mut Source, statement: Statement) -> Result<QueryResult> {
+    let catalog = source.catalog;
     let mut plan = Plan::default();
     match statement {
         Statement::Select(select) => {
-            query::plan(source, catalog, *select)?
+            query::plan(source, *select)?
                 .step
                 .explain(source, &mut plan)?;
         }
@@ -121,15 +130,17 @@ fn explain(source: &mut Source, catalog: &Catalog, statement: Statement) -> Resu
         } => {
             let table = catalog.table(&table)?;
             let targets = bind_targets(table, columns)?;
-            Returning::new(table, returning)?;
+            let returning = Returning::new(source, table, returning)?;
             let (count, name) = (rows.len(), &table.name);
+            let mut values = Vec::new();
             for row in rows {
-                bind_row(table, &targets, row)?;
+                values.extend(bind_row(source, table, &targets, row)?);
             }
             let plural = if count == 1 { "" } else { "s" };
             plan.add(format_args!(
                 "insert {count} row{plural} into table '{name}'"
             ));
+            explain_values(&values, &returning, source, &mut plan)?;
         }
         Statement::Update {
             table,
@@ -138,10 +149,12 @@ fn explain(source: &mut Source, catalog: &Catalog, statement: Statement) -> Resu
             returning,
         } => {
             let table = catalog.table(&table)?;
-            bind_assignments(table, changes)?;
-            Returning::new(table, returning)?;
+            let values = bind_assignments(source, table, changes)?;
+            let values: Vec<_> = values.into_iter().map(|(_, value)| value).collect();
+            let returning = Returning::new(source, table, returning)?;
             plan.add(format_args!("change rows of table '{}'", table.name));
-            read(table, filter)?.explain(source, &mut plan)?;
+            explain_values(&values, &returning, source, &mut plan)?;
+            read(source, table, filter)?.explain(source, &mut plan)?;
         }
         Statement::Delete {
             table,
@@ -149,9 +162,10 @@ fn explain(source: &mut Source, catalog: &Catalog, statement: Statement) -> Resu
             returning,
         } => {
             let table = catalog.table(&table)?;
-            Returning::new(table, returning)?;
+            let returning = Returning::new(source, table, returning)?;
             plan.add(format_args!("delete rows of table '{}'", table.name));
-            read(table, filter)?.explain(source, &mut plan)?;
+            explain_values(&[], &returning, source, &mut plan)?;
+            read(source, table, filter)?.explain(source, &mut plan)?;
         }
         _ => unreachable!("the parser only allows the statements above"),
     }
@@ -160,6 +174,17 @@ fn explain(source: &mut Source, catalog: &Catalog, statement: Statement) -> Resu
         columns: vec!["plan".into()],
         rows: rows.collect(),
     })
+}
+
+/// Shows the subqueries in the values that a statement sets, and in `RETURNING`.
+fn explain_values(
+    values: &[Expr<usize>],
+    returning: &Option<Returning>,
+    source: &mut Source,
+    plan: &mut Plan,
+) -> Result<()> {
+    let returned = returning.iter().flat_map(|returning| &returning.exprs);
+    nested::explain(values.iter().chain(returned), source, plan)
 }
 
 /// What a statement gives back of the rows that it changes.
@@ -171,7 +196,7 @@ struct Returning {
 
 impl Returning {
     /// Returns `None` if there is no such clause.
-    fn new(table: &Table, items: Vec<Item>) -> Result<Option<Returning>> {
+    fn new(source: &mut Source, table: &Table, items: Vec<Item>) -> Result<Option<Returning>> {
         if items.is_empty() {
             return Ok(None);
         }
@@ -190,6 +215,7 @@ impl Returning {
                     }
                 }
                 Item::Expr(expr, name) => {
+                    let expr = nested::prepare(source, expr, &scope)?;
                     let (expr, _) = expr::bind(expr, &|name| scope.resolve(name))?;
                     returning.exprs.push(expr);
                     returning.columns.push(name);
@@ -199,8 +225,9 @@ impl Returning {
         Ok(Some(returning))
     }
 
-    fn add(&mut self, row: &[Value]) -> Result<()> {
-        let values = self.exprs.iter().map(|expr| expr::evaluate(expr, row));
+    fn add(&mut self, source: &mut Source, row: &[Value]) -> Result<()> {
+        let values = self.exprs.iter();
+        let values = values.map(|expr| expr::evaluate(expr, row, source));
         self.rows.push(values.collect::<Result<_>>()?);
         Ok(())
     }
@@ -224,18 +251,31 @@ fn insert(
     returning: Vec<Item>,
 ) -> Result<QueryResult> {
     let table = catalog.table(table)?;
-    let mut returning = Returning::new(table, returning)?;
+    let source = &mut Source {
+        pager,
+        changes,
+        catalog,
+        is_sample: false,
+    };
+    let mut returning = Returning::new(source, table, returning)?;
     let targets = bind_targets(table, columns)?;
     let count = rows.len() as u64;
     let mut keys = KeyChanges::default();
+    // Subqueries don't see any of the new rows, so these are added at the end.
+    let mut encoded = Vec::with_capacity(rows.len());
     for row in rows {
-        pager.interrupter().check()?;
-        let row = build_row(table, &targets, row)?;
+        source.pager.interrupter().check()?;
+        let row = build_row(source, table, &targets, row)?;
         keys.add(table, None, Some(&row))?;
         if let Some(returning) = &mut returning {
-            returning.add(&row)?;
+            returning.add(source, &row)?;
         }
-        changes.insert(table.id, row::encode(&row)?)?;
+        let row = row::encode(&row)?;
+        btree::check_size(&row)?;
+        encoded.push(row);
+    }
+    for row in encoded {
+        changes.insert(table.id, row)?;
     }
     changes::check_unique(pager, changes, catalog, table, &keys)?;
     let result = QueryResult::Inserted(count);
@@ -259,7 +299,12 @@ fn bind_targets(table: &Table, columns: Option<Vec<String>>) -> Result<Vec<usize
 }
 
 /// Checks the names and types in one row of VALUES.
-fn bind_row(table: &Table, targets: &[usize], exprs: Vec<Expr>) -> Result<Vec<Expr<usize>>> {
+fn bind_row(
+    source: &mut Source,
+    table: &Table,
+    targets: &[usize],
+    exprs: Vec<Expr>,
+) -> Result<Vec<Expr<usize>>> {
     if exprs.len() != targets.len() {
         return Err(Error::Semantic(format!(
             "expected {} values in each row, but found {}",
@@ -275,17 +320,23 @@ fn bind_row(table: &Table, targets: &[usize], exprs: Vec<Expr>) -> Result<Vec<Ex
     let values = targets.iter().zip(exprs).map(|(&index, value)| {
         let column = &table.columns[index];
         let user = format!("column '{}'", column.name);
+        let value = nested::prepare(source, value, &Scope::default())?;
         expr::bind_as(value, column.data_type, &user, &no_columns)
     });
     values.collect()
 }
 
 /// Evaluates one row of VALUES and checks it against the table.
-fn build_row(table: &Table, targets: &[usize], exprs: Vec<Expr>) -> Result<Vec<Value>> {
-    let values = bind_row(table, targets, exprs)?;
+fn build_row(
+    source: &mut Source,
+    table: &Table,
+    targets: &[usize],
+    exprs: Vec<Expr>,
+) -> Result<Vec<Value>> {
+    let values = bind_row(source, table, targets, exprs)?;
     let mut row = vec![Value::Null; table.columns.len()];
     for (&index, value) in targets.iter().zip(&values) {
-        row[index] = expr::evaluate(value, &[])?;
+        row[index] = expr::evaluate(value, &[], source)?;
     }
     check_not_null(table, &row)?;
     Ok(row)
@@ -309,8 +360,15 @@ fn select(
     catalog: &Catalog,
     select: Select,
 ) -> Result<QueryResult> {
-    let mut source = Source { pager, changes };
-    let Query { columns, mut step } = query::plan(&mut source, catalog, select)?;
+    let mut source = Source {
+        pager,
+        changes,
+        catalog,
+        is_sample: false,
+    };
+    let Query {
+        columns, mut step, ..
+    } = query::plan(&mut source, select)?;
     let mut rows = Vec::new();
     let result = loop {
         match step.next(&mut source) {
@@ -333,20 +391,26 @@ fn update(
     returning: Vec<Item>,
 ) -> Result<QueryResult> {
     let table = catalog.table(table)?;
-    let mut returning = Returning::new(table, returning)?;
-    let bound = bind_assignments(table, assignments)?;
+    let source = &mut Source {
+        pager,
+        changes,
+        catalog,
+        is_sample: false,
+    };
+    let mut returning = Returning::new(source, table, returning)?;
+    let bound = bind_assignments(source, table, assignments)?;
 
     // Changed only after the scan, which reads `changes`.
     let (mut rows, mut keys) = (Vec::new(), KeyChanges::default());
-    scan(pager, changes, table, filter, |id, row| {
+    scan(source, table, filter, |source, id, row| {
         let mut new = row.to_vec();
         for (index, value) in &bound {
-            new[*index] = expr::evaluate(value, row)?;
+            new[*index] = expr::evaluate(value, row, source)?;
         }
         check_not_null(table, &new)?;
         keys.add(table, Some(row), Some(&new))?;
         if let Some(returning) = &mut returning {
-            returning.add(&new)?;
+            returning.add(source, &new)?;
         }
         let new = row::encode(&new)?;
         // Checked here so that rows that can't be stored don't pile up.
@@ -354,6 +418,7 @@ fn update(
         rows.push((id, new));
         Ok(())
     })?;
+    source.pager.remove_temporary();
     let ids: Vec<_> = rows.iter().map(|(id, _)| *id).collect();
     changes::claim(pager, table.id, &ids)?;
     let count = rows.len() as u64;
@@ -367,6 +432,7 @@ fn update(
 
 /// The place in the table of each column that an UPDATE sets, and its new value.
 fn bind_assignments(
+    source: &mut Source,
     table: &Table,
     assignments: Vec<(String, Expr)>,
 ) -> Result<Vec<(usize, Expr<usize>)>> {
@@ -379,6 +445,7 @@ fn bind_assignments(
         }
         let user = format!("column '{name}'");
         let data_type = table.columns[index].data_type;
+        let value = nested::prepare(source, value, &scope)?;
         let value = expr::bind_as(value, data_type, &user, &|name| scope.resolve(name))?;
         bound.push((index, value));
     }
@@ -394,15 +461,22 @@ fn delete(
     returning: Vec<Item>,
 ) -> Result<QueryResult> {
     let table = catalog.table(table)?;
-    let mut returning = Returning::new(table, returning)?;
+    let source = &mut Source {
+        pager,
+        changes,
+        catalog,
+        is_sample: false,
+    };
+    let mut returning = Returning::new(source, table, returning)?;
     let (mut ids, mut keys) = (Vec::new(), KeyChanges::default());
-    scan(pager, changes, table, filter, |id, row| {
+    scan(source, table, filter, |source, id, row| {
         ids.push(id);
         if let Some(returning) = &mut returning {
-            returning.add(row)?;
+            returning.add(source, row)?;
         }
         keys.add(table, Some(row), None)
     })?;
+    source.pager.remove_temporary();
     changes::claim(pager, table.id, &ids)?;
     for &id in &ids {
         changes.remove(table.id, id);
@@ -414,24 +488,27 @@ fn delete(
 
 /// Calls `found` with the id and values of each row that meets the condition.
 fn scan(
-    pager: &mut Pager,
-    changes: &Changes,
+    source: &mut Source,
     table: &Arc<Table>,
     filter: Option<Expr>,
-    mut found: impl FnMut(RowId, &[Value]) -> Result<()>,
+    mut found: impl FnMut(&mut Source, RowId, &[Value]) -> Result<()>,
 ) -> Result<()> {
-    let mut read = read(table, filter)?;
-    let mut source = Source { pager, changes };
-    while let Some((id, row)) = read.next_with_id(&mut source)? {
-        found(id, &row)?;
+    let mut read = read(source, table, filter)?;
+    while let Some((id, row)) = read.next_with_id(source)? {
+        found(source, id, &row)?;
     }
     Ok(())
 }
 
 /// Reads the rows that an UPDATE or DELETE is about.
-fn read(table: &Arc<Table>, filter: Option<Expr>) -> Result<Read> {
+fn read(source: &mut Source, table: &Arc<Table>, filter: Option<Expr>) -> Result<Read> {
     let scope = Scope::of_table(table);
+    let filter = filter.map(|filter| nested::prepare(source, filter, &scope));
+    let filter = filter.transpose()?;
     let resolve = |name: &Name| scope.resolve(name);
     let filter = filter.map(|f| expr::bind_as(f, DataType::Boolean, "WHERE", &resolve));
-    Ok(Read::new(table, filter.transpose()?))
+    Ok(Read::new(
+        table,
+        filter.transpose()?.map(order::cheap_first),
+    ))
 }

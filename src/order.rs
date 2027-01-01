@@ -8,21 +8,21 @@
 //! that.
 
 use std::ops::Range;
-use std::sync::Arc;
 
-use crate::catalog::{Catalog, Index, Table};
+use crate::catalog::{Catalog, Index};
 use crate::changes;
 use crate::error::Result;
-use crate::expr;
-use crate::join::{Join, Right, Spread};
-use crate::query::{Filter, Read, Source, Step};
-use crate::scope::Scope;
-use crate::sql::ast::{CompareOp, Expr, Function, JoinCondition, Joined};
+use crate::expr::{self, ExprType};
+use crate::join::{Input, Join, Right, Spread};
+use crate::nested::{self, has_subquery};
+use crate::query::{self, Filter, Read, Source, Step};
+use crate::scope::{Scope, columns_of};
+use crate::sql::ast::{CompareOp, Expr, From, Function, Item, JoinCondition, Joined};
 use crate::value::DataType;
 
 /// A table of a query, and how it is joined with the ones before it.
 pub struct Part {
-    pub table: Arc<Table>,
+    pub input: Input,
     /// Is about the columns of all tables up to this one.
     condition: Option<Expr<usize>>,
     /// Whether rows stay that have no partner in this table.
@@ -31,22 +31,62 @@ pub struct Part {
     columns: Range<usize>,
 }
 
+/// The names of the columns in `FROM`, without their types.
+pub fn scope(catalog: &Catalog, tables: &[Joined]) -> Result<Scope> {
+    let mut scope = Scope::default();
+    for joined in tables {
+        let columns = match &joined.table {
+            From::Table(table) => columns_of(catalog.table(table)?),
+            From::Query(query) => {
+                let inner = self::scope(catalog, &query.tables)?;
+                let mut columns = Vec::new();
+                for item in &query.items {
+                    match item {
+                        Item::Expr(_, name) => columns.push((name.clone(), None)),
+                        Item::All(table) => {
+                            let all = inner.all(table.as_deref())?.into_iter();
+                            columns.extend(all.map(|(_, name)| (name.to_string(), None)));
+                        }
+                    }
+                }
+                columns
+            }
+        };
+        scope.add(columns, &joined.name)?;
+        if let JoinCondition::Using(names) = &joined.condition {
+            scope.join_using(names)?;
+        }
+    }
+    Ok(scope)
+}
+
 /// Finds the tables in `FROM`, and the columns that their conditions are about.
-pub fn bind(catalog: &Catalog, tables: Vec<Joined>) -> Result<(Scope, Vec<Part>)> {
+pub fn bind(source: &mut Source, tables: Vec<Joined>) -> Result<(Scope, Vec<Part>)> {
     let mut scope = Scope::default();
     let mut parts = Vec::with_capacity(tables.len());
     for joined in tables {
-        let table = catalog.table(&joined.table)?.clone();
+        let (input, columns) = match joined.table {
+            From::Table(table) => {
+                let table = source.catalog.table(&table)?;
+                (Input::Table(table.clone()), columns_of(table))
+            }
+            From::Query(query) => {
+                let rows = nested::estimate_rows(source, &query)?;
+                let query = query::plan(source, *query)?;
+                let columns = query.columns.into_iter().zip(query.types).collect();
+                let step = Some(query.step);
+                (Input::Query { step, rows }, columns)
+            }
+        };
         let start = scope.width();
-        scope.add(&table, &joined.name)?;
+        scope.add(columns, &joined.name)?;
         let condition = match joined.condition {
             JoinCondition::None => None,
-            JoinCondition::On(condition) => Some(expr::bind_as(
-                condition,
-                DataType::Boolean,
-                "ON",
-                &|name| scope.resolve(name),
-            )?),
+            JoinCondition::On(condition) => {
+                let condition = nested::prepare(source, condition, &scope)?;
+                let resolve = |name: &_| scope.resolve(name);
+                Some(expr::bind_as(condition, DataType::Boolean, "ON", &resolve)?)
+            }
             JoinCondition::Using(names) => {
                 let mut terms = Vec::with_capacity(names.len());
                 for (left, right) in scope.join_using(&names)? {
@@ -58,7 +98,7 @@ pub fn bind(catalog: &Catalog, tables: Vec<Joined>) -> Result<(Scope, Vec<Part>)
             }
         };
         parts.push(Part {
-            table,
+            input,
             condition,
             keep: joined.keep,
             columns: start..scope.width(),
@@ -91,7 +131,7 @@ pub fn join(
     source: &mut Source,
     mut parts: Vec<Part>,
     filter: Option<Expr<usize>>,
-    types: &[DataType],
+    types: &[ExprType],
 ) -> Result<Box<dyn Step>> {
     let mut terms = Vec::new();
     let mut checks = vec![Checks::default(); parts.len()];
@@ -118,6 +158,7 @@ pub fn join(
         split(filter, &parts, &mut terms);
     }
 
+    let terms = cheap_terms_first(terms, |term| &term.expr);
     let order = find_order(source, &parts, &terms, &checks)?;
     // Where a term is that the statement has before a later one.
     let mut latest = 0;
@@ -149,33 +190,78 @@ pub fn join(
             after,
         } = std::mem::take(&mut checks[place]);
         let Part {
-            table,
+            input,
             keep,
             columns,
             ..
-        } = &parts[place];
-        let start = columns.start;
-        let alone = shift(alone, start)?;
+        } = &mut parts[place];
+        let Range { start, end } = *columns;
+        let mut alone = shift(alone, start)?;
         let step: Box<dyn Step> = match joined.take() {
             None => {
-                let read = Read::new(table, all(alone));
-                Box::new(Spread { read, start, width })
+                let input: Box<dyn Step> = match input {
+                    Input::Table(table) => Box::new(Read::new(table, all(alone))),
+                    Input::Query { step, .. } => {
+                        let input = step.take().expect("it is only used here");
+                        keep_rows(input, alone)
+                    }
+                };
+                Box::new(Spread {
+                    input,
+                    start,
+                    width,
+                })
             }
             Some(left) => {
-                let right = Right::new(table.clone(), alone, start);
+                let input = match input {
+                    Input::Table(table) => Input::Table(table.clone()),
+                    Input::Query { step, rows } => Input::Query {
+                        step: step
+                            .take()
+                            .map(|step| keep_rows(step, std::mem::take(&mut alone))),
+                        rows: *rows,
+                    },
+                };
+                let right = Right::new(input, alone, start..end);
                 Box::new(Join::new(left, right, joining, *keep, types)?)
             }
         };
-        joined = Some(match all(after) {
-            None => step,
-            Some(filter) => Box::new(Filter {
-                input: step,
-                filter,
-                what: "rows that meet the condition",
-            }),
-        });
+        joined = Some(keep_rows(step, after));
     }
     Ok(joined.expect("there is a table"))
+}
+
+/// Keeps the rows for which all terms are true.
+fn keep_rows(input: Box<dyn Step>, terms: Vec<Expr<usize>>) -> Box<dyn Step> {
+    match all(terms) {
+        None => input,
+        Some(filter) => Box::new(Filter {
+            input,
+            filter,
+            what: "rows that meet the condition",
+        }),
+    }
+}
+
+/// Moves terms before the first one with a subquery, unless they can fail.
+fn cheap_terms_first<T>(mut terms: Vec<T>, expr: impl Fn(&T) -> &Expr<usize>) -> Vec<T> {
+    let place = terms.iter().position(|term| has_subquery(expr(term)));
+    if let Some(place) = place {
+        let rest = terms.split_off(place);
+        let (cheap, rest): (Vec<_>, Vec<_>) =
+            rest.into_iter().partition(|term| !can_fail(expr(term)));
+        terms.extend(cheap);
+        terms.extend(rest);
+    }
+    terms
+}
+
+/// Does the same with the terms of a condition.
+pub fn cheap_first(condition: Expr<usize>) -> Expr<usize> {
+    match condition {
+        Expr::And(terms) => Expr::And(cheap_terms_first(terms, |term| term)),
+        other => other,
+    }
 }
 
 /// Joins terms with `AND`.
@@ -222,7 +308,7 @@ fn tables_of(expr: &Expr<usize>, parts: &[Part]) -> Tables {
 /// Whether there can be an error when an expression is evaluated.
 pub fn can_fail(expr: &Expr<usize>) -> bool {
     let mut can_fail = match expr {
-        Expr::Calculate(..) | Expr::Negate(_) => true,
+        Expr::Calculate(..) | Expr::Negate(_) | Expr::Subquery(_) => true,
         Expr::Call(function, _) => matches!(function, Function::Abs | Function::Substr),
         Expr::Like { escape, .. } => escape.is_some(),
         _ => false,
@@ -258,7 +344,11 @@ fn find_order(
     }
     let mut tables = Vec::with_capacity(parts.len());
     for (place, part) in parts.iter().enumerate() {
-        let all = changes::estimate_rows(source, part.table.id)?.max(1) as f64;
+        let all = match &part.input {
+            Input::Table(table) => changes::estimate_rows(source, table.id)? as f64,
+            Input::Query { rows, .. } => *rows,
+        };
+        let all = all.max(1.0);
         let own = terms.iter().filter(|term| term.tables == 1 << place);
         let own = own.filter(|_| !part.keep).map(|term| &term.expr);
         let own = own.chain(&checks[place].alone);
@@ -323,7 +413,7 @@ fn add(
                     columns.push(column);
                 }
                 let all = tables[owner].all;
-                different = different.max(match is_unique(&parts[owner].table, &[column]) {
+                different = different.max(match is_unique(&parts[owner], &[column]) {
                     true => all,
                     false => all.min(DIFFERENT),
                 });
@@ -332,14 +422,17 @@ fn add(
         share /= different;
     }
     let Estimate { all, found } = tables[place];
-    if is_unique(&parts[place].table, &columns) {
+    if is_unique(&parts[place], &columns) {
         share = f64::min(share, 1.0 / all);
     }
     (is_joined, found * share)
 }
 
 /// Whether there can be only one row with certain values in these columns.
-fn is_unique(table: &Table, columns: &[usize]) -> bool {
+fn is_unique(part: &Part, columns: &[usize]) -> bool {
+    let Input::Table(table) = &part.input else {
+        return false;
+    };
     let covers = |index: &Index| index.columns.iter().all(|column| columns.contains(column));
     let mut indexes = table.indexes.iter();
     indexes.any(|index| index.unique && index.is_usable() && covers(index))
@@ -375,7 +468,7 @@ fn share<'e>(part: &Part, all: f64, terms: impl Iterator<Item = &'e Expr<usize>>
             _ => 1.0 / 3.0,
         };
     }
-    match is_unique(&part.table, &columns) {
+    match is_unique(part, &columns) {
         true => share.min(count / all),
         false => share,
     }
@@ -405,20 +498,32 @@ mod tests {
         let Command::Statement(Statement::Select(select)) = command else {
             panic!("{sql}");
         };
-        let (scope, parts) = bind(&db.catalog, select.tables)?;
+        let source = &mut Source {
+            pager: &mut db.pager,
+            changes: &db.changes,
+            catalog: &db.catalog,
+            is_sample: false,
+        };
+        let (scope, parts) = bind(source, select.tables)?;
         let filter = select.filter.map(|filter| {
             let resolve = |name: &_| scope.resolve(name);
             expr::bind(filter, &resolve).unwrap().0
         });
         let mut rows = vec![Row::new()];
         for part in parts {
-            let others = run(db, &format!("SELECT * FROM {}", part.table.name))?;
+            let Input::Table(table) = &part.input else {
+                panic!("{sql}");
+            };
+            let others = run(db, &format!("SELECT * FROM {}", table.name))?;
             let mut joined = Vec::new();
             for row in rows {
                 let before = joined.len();
                 for other in &others {
                     let both = [&row[..], other].concat();
-                    let fits = part.condition.as_ref().map(|c| expr::truth(c, &both));
+                    let fits = part
+                        .condition
+                        .as_ref()
+                        .map(|c| expr::truth(c, &both, &mut ()));
                     if fits.transpose()?.unwrap_or(Some(true)) == Some(true) {
                         joined.push(both);
                     }
@@ -432,7 +537,7 @@ mod tests {
         if let Some(filter) = filter {
             let mut kept = Vec::new();
             for row in rows {
-                if expr::truth(&filter, &row)? == Some(true) {
+                if expr::truth(&filter, &row, &mut ())? == Some(true) {
                     kept.push(row);
                 }
             }
@@ -575,6 +680,30 @@ mod tests {
             db.interrupter().interrupt_after(0);
             let found = found.unwrap_or_else(|e| panic!("{condition}: {e}"));
             assert_eq!(found, [[Value::Integer(count)]], "{condition}");
+        }
+    }
+
+    /// A subquery that doesn't depend on any other query runs once, also if it is
+    /// in one that runs for each row. A prepared statement starts again each time.
+    #[test]
+    fn subqueries_keep_what_they_have_found() {
+        let mut db = Database::open_on(Box::new(SimDisk::new())).unwrap();
+        db.execute("CREATE TABLE t (a INTEGER)").unwrap();
+        let rows: Vec<_> = (0..300).map(|i| format!("({i})")).collect();
+        db.execute(&format!("INSERT INTO t VALUES {}", rows.join(", ")))
+            .unwrap();
+        let sql = "SELECT COUNT(*) FROM t WHERE EXISTS
+            (SELECT 1 FROM (SELECT t.a AS b) u WHERE b IN (SELECT a FROM t v WHERE a > 9))";
+        let prepared = crate::Prepared::new(sql).unwrap();
+        for count in [290, 291] {
+            db.interrupter().interrupt_after(10_000);
+            let found = db.execute_with(&prepared, &[]);
+            db.interrupter().interrupt_after(0);
+            let Ok(QueryResult::Rows { rows, .. }) = found else {
+                panic!("{found:?}");
+            };
+            assert_eq!(rows, [[Value::Integer(count)]]);
+            db.execute("INSERT INTO t VALUES (500)").unwrap();
         }
     }
 }

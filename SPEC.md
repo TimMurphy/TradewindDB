@@ -265,7 +265,11 @@ Queries can use several tables.
   - A comma means the same as `CROSS JOIN`, also next to other joins, which go from left to right. A condition can be about all tables before it and the one that it is for.
   - A column in `USING` is there once, and comes first in `*`. It has the value of the left table.
   - `RIGHT`, `FULL` and `NATURAL` joins are not planned. These words are refused after a table, rather than taken for another name of it.
-- Subqueries: `(SELECT ...)` as a value, `[NOT] IN (SELECT ...)` and `[NOT] EXISTS (SELECT ...)`, which can use columns of the query around them, and a query in place of a table. One that is used as a value and gives more than one row is an error.
+- Subqueries: `(SELECT ...)` as a value, `[NOT] IN (SELECT ...)` and `[NOT] EXISTS (SELECT ...)`, which can use columns of the query around them, and a query in place of a table, which needs a name. One that is used as a value and gives more than one row is an error, and without a row, it is `NULL`.
+  - They can be in any expression, also in `UPDATE`, `DELETE`, `INSERT` and `RETURNING`. There they see the rows as they were before the statement.
+  - A name stands for a column of the innermost query that has one with it. A query in `FROM` can't use columns of the tables next to it.
+  - An aggregate in a subquery that is only about columns of the query around it is refused. In standard SQL, it would belong to that query.
+  - Queries can be nested up to 10 levels deep, and fewer if the expressions are deep too.
 - `UNION [ALL]`, `INTERSECT` and `EXCEPT`.
 - `WITH name AS (SELECT ...)`, without recursion.
 - `INSERT INTO t SELECT ...`. It reads all rows before it inserts any.
@@ -278,11 +282,19 @@ Queries can use several tables.
 - Conditions are checked as early as they can be without changing the result, so that fewer rows are joined. For a `LEFT JOIN`, a condition in `WHERE` on the right table is checked after the join, and one in `ON` on the left table never removes a row of it. A condition that can fail, such as one with a division, isn't checked before those that come before it in the statement, except that it may be checked, or a value to look for calculated, although another table has no row to join.
 - A condition that compares a column with `NULL` is never true, so nothing is read for it.
 
+### Running subqueries
+
+- The columns that a subquery uses of the queries around it are its parameters. It is planned and run for each row with the values of that row, so it can use indexes for them. What it gives is kept for other rows with the same values, up to the memory of a step. So a subquery without such columns runs once, and only if it is needed.
+- The values of an `IN` are kept in a hash table in memory, which has no limit so far.
+- If there are up to 1,000 of them, or a single value, an index is used for a subquery without parameters, as if the values were in the statement.
+- Conditions with subqueries are checked after those without, if these can't fail.
+- A query in place of a table runs as a part of the other query. Its rows aren't stored first, unless a join has to read them several times.
+
 ### Steps
 
 1. Names of tables and columns, and joins that compare all pairs. Done. They read as many rows as fit in memory, and then the next table once for all of them.
 2. Joins through indexes and hash tables, and the order of tables. Done. With 200,000 rows on each side, a join takes about 0.3 s with a hash table, and looking up 1,000 rows takes 6 ms.
-3. Subqueries.
+3. Subqueries. Done.
 4. `UNION`, `INTERSECT`, `EXCEPT`, `WITH` and `INSERT ... SELECT`.
 5. Random queries compared with a simple model, and measurements.
 
@@ -506,3 +518,4 @@ None at the moment.
 | 2027-01-01 | Added `EXPLAIN`, a list of the tables, and commands and CSV in the shell. Milestone 7 is done. |
 | 2027-01-01 | Added joins, which compare all pairs so far, and names of tables and columns. |
 | 2027-01-01 | Joins use indexes and hash tables, and tables are joined in the order that seems best. |
+| 2027-01-01 | Added subqueries, as values, in `IN` and `EXISTS`, and in place of a table. |

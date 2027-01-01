@@ -33,6 +33,7 @@ mod group;
 mod interrupt;
 mod join;
 mod lookup;
+mod nested;
 mod order;
 mod prepared;
 mod query;
@@ -351,8 +352,10 @@ impl Database {
         let mut source = Source {
             pager: &mut self.pager,
             changes: &self.changes,
+            catalog: &self.catalog,
+            is_sample: false,
         };
-        let query = query::plan(&mut source, &self.catalog, *select)?;
+        let query = query::plan(&mut source, *select)?;
         self.reading = true;
         Ok(Started::Query(query))
     }
@@ -363,6 +366,8 @@ impl Database {
         step.next(&mut Source {
             pager: &mut self.pager,
             changes: &self.changes,
+            catalog: &self.catalog,
+            is_sample: false,
         })
     }
 

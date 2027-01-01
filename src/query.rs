@@ -11,10 +11,12 @@ use std::sync::Arc;
 use crate::catalog::{Catalog, Index, Table};
 use crate::changes::{self, Changes, RowId, Scan, TableId};
 use crate::error::{Error, Result};
-use crate::expr;
+use crate::expr::{self, ExprType};
 use crate::group::{Distinct, Groups};
+use crate::join::Input;
 use crate::lookup::{self, Lookup, Ordered};
-use crate::order;
+use crate::nested;
+use crate::order::{self, Part};
 use crate::runs::{self, SortKey, Sorted, Sorter};
 use crate::scope::Scope;
 use crate::sql::ast::{Aggregate, Expr, Item, Name, OrderBy, Select, Summary};
@@ -26,6 +28,10 @@ use crate::value::{DataType, Value};
 pub struct Source<'a> {
     pub pager: &'a mut Pager,
     pub changes: &'a Changes,
+    pub catalog: &'a Catalog,
+    /// Whether a query is only planned with some values for its parameters, which
+    /// may not make sense in `LIMIT` and `OFFSET`.
+    pub is_sample: bool,
 }
 
 pub type Row = Vec<Value>;
@@ -66,30 +72,44 @@ impl Plan {
 pub struct Query {
     /// The names of the result's columns.
     pub columns: Vec<String>,
+    pub types: Vec<ExprType>,
     pub step: Box<dyn Step>,
 }
 
 /// Checks a query against the catalog, and decides how to run it.
-pub fn plan(source: &mut Source, catalog: &Catalog, select: Select) -> Result<Query> {
-    let (scope, mut tables) = order::bind(catalog, select.tables)?;
+pub fn plan(source: &mut Source, mut select: Select) -> Result<Query> {
+    let tables = std::mem::take(&mut select.tables);
+    let (scope, mut tables) = order::bind(source, tables)?;
+    let select = select.map(&mut |expr| nested::prepare(source, expr, &scope))?;
     let resolve = |name: &Name| scope.resolve(name);
     // With only one table, more can be done while it is read.
-    let table = match tables.len() {
-        1 => tables.pop().map(|part| part.table),
+    let table = match &tables[..] {
+        [
+            Part {
+                input: Input::Table(table),
+                ..
+            },
+        ] => Some(table.clone()),
         _ => None,
     };
+    if table.is_some() {
+        tables.clear();
+    }
 
-    let (mut columns, mut exprs) = (Vec::new(), Vec::new());
+    let (mut columns, mut exprs, mut types) = (Vec::new(), Vec::new(), Vec::new());
     for item in select.items {
         match item {
             Item::All(table) => {
                 for (place, name) in scope.all(table.as_deref())? {
                     exprs.push(Expr::Column(place));
+                    types.push(scope.data_type(place));
                     columns.push(name.to_string());
                 }
             }
             Item::Expr(expr, name) => {
-                exprs.push(expr::bind_with_aggregates(expr, &resolve)?.0);
+                let (expr, data_type) = expr::bind_with_aggregates(expr, &resolve)?;
+                exprs.push(expr);
+                types.push(data_type);
                 columns.push(name);
             }
         }
@@ -97,7 +117,7 @@ pub fn plan(source: &mut Source, catalog: &Catalog, select: Select) -> Result<Qu
 
     let filter = select.filter;
     let filter = filter.map(|f| expr::bind_as(f, DataType::Boolean, "WHERE", &resolve));
-    let filter = filter.transpose()?;
+    let filter = filter.transpose()?.map(order::cheap_first);
     let width = exprs.len();
     let order = plan_order(
         select.order,
@@ -106,8 +126,8 @@ pub fn plan(source: &mut Source, catalog: &Catalog, select: Select) -> Result<Qu
         &mut exprs,
         &resolve,
     )?;
-    let limit = plan_count(select.limit, "LIMIT")?;
-    let offset = plan_count(select.offset, "OFFSET")?.unwrap_or(0);
+    let limit = plan_count(source, select.limit, "LIMIT")?;
+    let offset = plan_count(source, select.offset, "OFFSET")?.unwrap_or(0);
     // No row after these can be in the result.
     let keep = limit.map(|limit| limit.saturating_add(offset));
     let keys = plan_keys(select.group, &columns, &exprs, &scope)?;
@@ -222,7 +242,11 @@ pub fn plan(source: &mut Source, catalog: &Catalog, select: Select) -> Result<Qu
     if has_more {
         step = Box::new(Shorten { input: step, width });
     }
-    Ok(Query { columns, step })
+    Ok(Query {
+        columns,
+        types,
+        step,
+    })
 }
 
 /// The column that an expression consists of, if it is one.
@@ -417,7 +441,7 @@ fn plan_order(
 }
 
 /// Evaluates what follows `LIMIT` or `OFFSET`. `None` is for no limit.
-fn plan_count(count: Option<Expr>, user: &str) -> Result<Option<u64>> {
+fn plan_count(source: &mut Source, count: Option<Expr>, user: &str) -> Result<Option<u64>> {
     let Some(count) = count else {
         return Ok(None);
     };
@@ -427,9 +451,13 @@ fn plan_count(count: Option<Expr>, user: &str) -> Result<Option<u64>> {
         )))
     };
     let count = expr::bind_as(count, DataType::Integer, user, &no_columns)?;
-    match expr::evaluate(&count, &[])? {
+    if source.is_sample && !matches!(count, Expr::Literal(_)) {
+        return Ok(None);
+    }
+    match expr::evaluate(&count, &[], source)? {
         Value::Integer(count) => match u64::try_from(count) {
             Ok(count) => Ok(Some(count)),
+            Err(_) if source.is_sample => Ok(None),
             Err(_) => Err(Error::Semantic(format!("{user} can't be negative"))),
         },
         _ => Ok(None),
@@ -443,14 +471,14 @@ struct Once {
 }
 
 impl Step for Once {
-    fn next(&mut self, _: &mut Source) -> Result<Option<Row>> {
+    fn next(&mut self, source: &mut Source) -> Result<Option<Row>> {
         let first = !std::mem::replace(&mut self.done, true);
-        Ok((first && meets(&self.filter, &[])?).then(Row::new))
+        Ok((first && meets(&self.filter, &[], source)?).then(Row::new))
     }
 
-    fn explain(&self, _: &mut Source, plan: &mut Plan) -> Result<()> {
+    fn explain(&self, source: &mut Source, plan: &mut Plan) -> Result<()> {
         plan.add(format_args!("calculate one row{}", check(&self.filter)));
-        Ok(())
+        nested::explain(&self.filter, source, plan)
     }
 }
 
@@ -460,6 +488,9 @@ pub struct Read {
     scan: Scan,
     table: Arc<Table>,
     filter: Option<Arc<Expr<usize>>>,
+    /// Whether the indexes depend on the values of subqueries. Until they have
+    /// run, `scan` is only an example of how the indexes are used.
+    is_sample: bool,
     /// If this isn't empty, only the first rows in each of these orders are
     /// needed. They have to be sorted after this, because the rows that the
     /// transaction has changed come last.
@@ -476,8 +507,19 @@ impl Read {
     }
 
     pub fn filtered(table: &Arc<Table>, filter: Option<Arc<Expr<usize>>>) -> Read {
-        let lookups = filter.as_deref();
-        let lookups = lookups.and_then(|filter| lookup::find(table, filter));
+        let find = |filter: &_| lookup::find(table, filter);
+        let lookups = filter.as_deref().and_then(find);
+        if let Some(condition) = filter.as_deref()
+            && nested::has_subquery(condition)
+            && let Ok(condition) = nested::insert_values(table, condition.clone(), &mut None)
+            && let samples = find(&condition)
+            && samples != lookups
+        {
+            return Read {
+                is_sample: true,
+                ..Read::with_lookups(table, filter, samples)
+            };
+        }
         Read::with_lookups(table, filter, lookups)
     }
 
@@ -491,6 +533,7 @@ impl Read {
             scan: Scan::new(table.id, lookups),
             table: table.clone(),
             filter,
+            is_sample: false,
             ends: Vec::new(),
             keep: 0,
             first: Vec::new().into_iter(),
@@ -502,6 +545,9 @@ impl Read {
     /// `not_null`, rows don't count if they have `NULL` in the column that the
     /// order is about.
     fn only_first(&mut self, orders: &[Vec<SortKey>], keep: u64, not_null: bool) {
+        if self.is_sample {
+            return;
+        }
         let filter = self.filter.as_deref();
         let ends = orders
             .iter()
@@ -540,9 +586,15 @@ impl Read {
                 self.table.id,
                 end,
                 most,
-                &mut |row| {
+                &mut |pager, row| {
+                    let source = &mut Source {
+                        pager,
+                        changes: source.changes,
+                        catalog: source.catalog,
+                        is_sample: source.is_sample,
+                    };
                     self.check(&row)?;
-                    if meets(&self.filter, &row)? {
+                    if meets(&self.filter, &row, source)? {
                         used += runs::size(&row);
                         rows.push(row);
                         count += 1;
@@ -587,7 +639,7 @@ impl Read {
         };
         if self.ends.is_empty() || self.keep > self.most_entries(source)? {
             plan.add(whole);
-            return Ok(());
+            return nested::explain(self.filter.as_deref(), source, plan);
         }
         let ends = self.ends.iter().map(|end| {
             let backwards = if end.descending { " backwards" } else { "" };
@@ -602,15 +654,28 @@ impl Read {
             "follow {ends} until {rows} found in table '{table}'{check}; \
              if that takes too long, {whole}"
         ));
+        nested::explain(self.filter.as_deref(), source, plan)
+    }
+
+    /// Finds out what to look up in the indexes, if subqueries decide that.
+    fn run_subqueries(&mut self, source: &mut Source) -> Result<()> {
+        self.is_sample = false;
+        if let Some(filter) = self.filter.as_deref() {
+            let filter = nested::insert_values(&self.table, filter.clone(), &mut Some(source))?;
+            self.scan = Scan::new(self.table.id, lookup::find(&self.table, &filter));
+        }
         Ok(())
     }
 
     pub fn next_with_id(&mut self, source: &mut Source) -> Result<Option<(RowId, Row)>> {
+        if self.is_sample {
+            self.run_subqueries(source)?;
+        }
         while let Some((id, row)) = self.scan.next(source.pager, source.changes)? {
             // Many rows can be in memory already, or in the same page.
             source.pager.interrupter().check()?;
             self.check(&row)?;
-            if meets(&self.filter, &row)? {
+            if meets(&self.filter, &row, source)? {
                 return Ok(Some((id, row)));
             }
         }
@@ -666,9 +731,13 @@ fn check<E>(filter: &Option<E>) -> &'static str {
     }
 }
 
-fn meets<E: Borrow<Expr<usize>>>(filter: &Option<E>, row: &[Value]) -> Result<bool> {
+fn meets<E: Borrow<Expr<usize>>>(
+    filter: &Option<E>,
+    row: &[Value],
+    source: &mut Source,
+) -> Result<bool> {
     Ok(match filter {
-        Some(filter) => expr::is_true(filter.borrow(), row)?,
+        Some(filter) => expr::is_true(filter.borrow(), row, source)?,
         None => true,
     })
 }
@@ -686,13 +755,14 @@ impl Step for Calculate {
         };
         let mut values = Vec::with_capacity(self.exprs.len());
         for expr in &self.exprs {
-            values.push(expr::evaluate(expr, &row)?);
+            values.push(expr::evaluate(expr, &row, source)?);
         }
         Ok(Some(values))
     }
 
     fn explain(&self, source: &mut Source, plan: &mut Plan) -> Result<()> {
         // Every query does this in one way or another.
+        nested::explain(&self.exprs, source, plan)?;
         self.input.explain(source, plan)
     }
 }
@@ -707,7 +777,7 @@ pub struct Filter {
 impl Step for Filter {
     fn next(&mut self, source: &mut Source) -> Result<Option<Row>> {
         while let Some(row) = self.input.next(source)? {
-            if expr::is_true(&self.filter, &row)? {
+            if expr::is_true(&self.filter, &row, source)? {
                 return Ok(Some(row));
             }
         }
@@ -716,6 +786,7 @@ impl Step for Filter {
 
     fn explain(&self, source: &mut Source, plan: &mut Plan) -> Result<()> {
         plan.add(format_args!("keep the {}", self.what));
+        nested::explain([&self.filter], source, plan)?;
         self.input.explain(source, plan)
     }
 }
@@ -730,7 +801,7 @@ impl Step for Group {
     fn next(&mut self, source: &mut Source) -> Result<Option<Row>> {
         if let Some(mut input) = self.input.take() {
             while let Some(row) = input.next(source)? {
-                self.groups.push(source.pager, &row)?;
+                self.groups.push(source, &row)?;
             }
             self.groups.finish(source.pager)?;
         }
@@ -742,6 +813,7 @@ impl Step for Group {
             true => "make groups in a hash table, and summarize each",
             false => "summarize all rows",
         });
+        self.groups.explain(source, plan)?;
         match &self.input {
             Some(input) => input.explain(source, plan),
             None => Ok(()),

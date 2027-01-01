@@ -2226,6 +2226,29 @@ fn explain_says_how_a_statement_works() {
             "SELECT 1 FROM t WHERE a = NULL",
             "read nothing of table 't', because no row can meet the condition",
         ),
+        (
+            "SELECT (SELECT MAX(a) FROM t) FROM t u WHERE c = (SELECT 1 WHERE u.b = 'x')",
+            "run a subquery once
+  summarize all rows
+    follow the key (a) backwards until a row is found in table 't'; if that takes too long, \
+             read all of table 't'
+read all of table 't', and check the condition
+  run a subquery for each row with other values
+    calculate one row, and check the condition",
+        ),
+        (
+            "SELECT 1 FROM t WHERE a IN (SELECT c FROM t)",
+            "find rows of table 't' through 1 part of the key (a), and check the condition
+  run a subquery once
+    read all of table 't'",
+        ),
+        (
+            "SELECT 1 FROM t JOIN (SELECT c FROM t) u ON u.c = a WHERE u.c > 1",
+            "find what fits to each row, or, if that takes too long, use a hash table
+  keep the rows that meet the condition
+    read all of table 't'
+  find rows of table 't' through 1 part of the key (a)",
+        ),
     ] {
         let plan = read(&mut db, &format!("EXPLAIN {sql}"));
         let lines = plan.iter().map(|row| match &row[..] {
@@ -2473,5 +2496,259 @@ fn joins_that_make_no_sense_are_refused() {
     assert_eq!(
         error.to_string(),
         "type error: TEXT can't be compared with INTEGER"
+    );
+}
+
+#[test]
+fn queries_can_be_inside_of_others() {
+    let file = TempFile::new("subqueries");
+    let mut db = ports_and_ships(&file);
+    for (sql, expected) in [
+        // As a value, with and without columns of the query around it.
+        (
+            "SELECT name FROM ports WHERE id = (SELECT MAX(port) - 7 FROM ships)",
+            &["Macau"][..],
+        ),
+        (
+            "SELECT name, (SELECT COUNT(*) FROM ships WHERE port = ports.id) FROM ports",
+            &["Lisbon 2", "Macau 1", "Porto 0"],
+        ),
+        (
+            "SELECT (SELECT name FROM ports WHERE id = 7), 1 + (SELECT 2)",
+            &["NULL 3"],
+        ),
+        (
+            "SELECT p.name FROM ports p WHERE (SELECT COUNT(*) FROM ships s WHERE s.port = p.id) = 1",
+            &["Macau"],
+        ),
+        // Only what is needed is evaluated, so more than one row does no harm.
+        (
+            "SELECT CASE WHEN id > 0 THEN 1 ELSE (SELECT id FROM ships) END FROM ports",
+            &["1", "1", "1"],
+        ),
+        (
+            "SELECT name FROM ports WHERE EXISTS (SELECT 1 FROM ships WHERE port = ports.id)",
+            &["Lisbon", "Macau"],
+        ),
+        (
+            "SELECT name FROM ports p WHERE NOT EXISTS (SELECT * FROM ships s WHERE s.port = p.id)",
+            &["Porto"],
+        ),
+        (
+            "SELECT name FROM ports WHERE id IN (SELECT port FROM ships)",
+            &["Lisbon", "Macau"],
+        ),
+        // One of the ports is NULL, so it isn't known whether 3 is among them.
+        ("SELECT name FROM ports WHERE id NOT IN (SELECT port FROM ships)", &[]),
+        (
+            "SELECT name FROM ports WHERE id NOT IN (SELECT port FROM ships WHERE port > 0)",
+            &["Porto"],
+        ),
+        (
+            "SELECT id FROM ships WHERE port NOT IN (SELECT id FROM ports WHERE FALSE)",
+            &["1", "2", "3", "4", "5"],
+        ),
+        (
+            "SELECT s.name, s.port IN (SELECT id FROM ports) FROM ships s WHERE id > 2",
+            &["Dora NULL", "Eva FALSE", "Macau TRUE"],
+        ),
+        (
+            "SELECT id FROM ships WHERE name IN (SELECT name FROM ports WHERE id = ships.port)",
+            &["3"],
+        ),
+        // Columns go to the closest query that has them, through any number.
+        (
+            "SELECT name FROM ports p WHERE EXISTS (SELECT 1 FROM ships WHERE name =
+                 (SELECT name FROM ports WHERE id = p.id AND ships.port = p.id))",
+            &["Macau"],
+        ),
+        // In place of a table.
+        (
+            "SELECT * FROM (SELECT country, COUNT(*) AS n FROM ports GROUP BY country) c
+             WHERE n > 1",
+            &["PT 2"],
+        ),
+        (
+            "SELECT p.name, n FROM ports p LEFT JOIN
+                 (SELECT port, COUNT(*) n FROM ships GROUP BY port) AS s ON s.port = p.id",
+            &["Lisbon 2", "Macau 1", "Porto NULL"],
+        ),
+        (
+            "SELECT a.x + b.x FROM (SELECT 1 AS x) a, (SELECT 2 AS x) b",
+            &["3"],
+        ),
+        (
+            "SELECT p.id, (SELECT SUM(x) FROM (SELECT s.id AS x FROM ships s WHERE s.port = p.id) q)
+             FROM ports p",
+            &["1 3", "2 3", "3 NULL"],
+        ),
+        // With groups, and as something to group or sort by.
+        (
+            "SELECT port, (SELECT name FROM ports WHERE id = port) FROM ships GROUP BY port
+             HAVING (SELECT COUNT(*) FROM ports WHERE id = port) = 1",
+            &["1 Lisbon", "2 Macau"],
+        ),
+        (
+            "SELECT (SELECT country FROM ports WHERE id = port) AS c, COUNT(*) FROM ships GROUP BY c",
+            &["NULL 3", "PT 2"],
+        ),
+        (
+            "SELECT name FROM ships ORDER BY (SELECT p.name FROM ports p WHERE p.id = port) DESC,
+             id DESC LIMIT 1",
+            &["Macau"],
+        ),
+        (
+            "SELECT COUNT(*) FROM ports JOIN ships ON port = (SELECT MIN(q.id) FROM ports q
+                 WHERE q.country = ports.country)",
+            &["4"],
+        ),
+        // A value of the other query isn't taken for the number of a column.
+        (
+            "SELECT p.id, (SELECT s.id FROM ships s ORDER BY p.id, s.id DESC LIMIT 1) FROM ports p",
+            &["1 5", "2 5", "3 5"],
+        ),
+        (
+            "SELECT p.id, (SELECT COUNT(*) FROM ships GROUP BY p.id) FROM ports p",
+            &["1 5", "2 5", "3 5"],
+        ),
+        ("SELECT id FROM ports LIMIT (SELECT 1)", &["1"]),
+        (
+            "SELECT p.id, (SELECT MAX(s.id) FROM ships s LIMIT 10 / p.id) FROM ports p",
+            &["1 5", "2 5", "3 5"],
+        ),
+        (
+            "SELECT p.id, (SELECT s.id FROM ships s ORDER BY s.id LIMIT 1 OFFSET p.id - 1) FROM ports p",
+            &["1 1", "2 2", "3 3"],
+        ),
+        // A subquery that no row needs does no harm, also if an index is used.
+        (
+            "SELECT name FROM ports WHERE id = (SELECT MIN(id) FROM ports)
+                 AND (id > 0 OR name = (SELECT name FROM ships))",
+            &["Lisbon"],
+        ),
+        ("SELECT 1 FROM ports WHERE id = 7 AND id = (SELECT id FROM ships)", &[]),
+        (
+            "SELECT (SELECT COUNT(*) FROM ships s WHERE s.name = q.x) FROM (SELECT NULL AS x) q",
+            &["0"],
+        ),
+        (
+            "SELECT (SELECT (SELECT COUNT(*) FROM ships WHERE name = q.x)
+                 FROM (SELECT p.country AS x) q) FROM ports p",
+            &["0", "0", "0"],
+        ),
+        (
+            "SELECT p.id FROM ports p WHERE p.id IN (SELECT DISTINCT p.id FROM ships ORDER BY p.id)",
+            &["1", "2", "3"],
+        ),
+    ] {
+        assert_eq!(lines(&mut db, sql), expected, "{sql}");
+    }
+    // The result doesn't depend on what is done first.
+    let names = db.query(
+        "SELECT name FROM ports WHERE id IN (SELECT port FROM ships WHERE id > ?) AND id < ?",
+        &[Value::Integer(2), Value::Integer(5)],
+    );
+    let names: Vec<_> = names.unwrap().map(Result::unwrap).collect();
+    assert_eq!(names.len(), 1);
+    assert_eq!(names[0].values(), [text("Macau")]);
+}
+
+#[test]
+fn changes_can_use_subqueries() {
+    let file = TempFile::new("subquery-changes");
+    let mut db = ports_and_ships(&file);
+    // Every row is changed by what was there before the statement.
+    db.execute("UPDATE ships SET port = (SELECT COUNT(*) FROM ships s WHERE s.port = ships.port)")
+        .unwrap();
+    assert_eq!(
+        lines(&mut db, "SELECT id, port FROM ships"),
+        ["1 2", "2 2", "3 1", "4 0", "5 1"]
+    );
+    db.execute("INSERT INTO ships VALUES ((SELECT MAX(id) + 1 FROM ships), 'F', 0), (7, (SELECT MAX(name) FROM ships), 0)")
+        .unwrap();
+    assert_eq!(
+        lines(&mut db, "SELECT id, name FROM ships WHERE id > 5"),
+        ["6 F", "7 Macau"]
+    );
+    assert_eq!(
+        lines(
+            &mut db,
+            "DELETE FROM ships WHERE id > (SELECT AVG FROM (SELECT SUM(id) / COUNT(*) AS avg FROM ships) q)
+             RETURNING id, (SELECT COUNT(*) FROM ships)"
+        ),
+        ["5 7", "6 7", "7 7"]
+    );
+    assert_eq!(lines(&mut db, "SELECT COUNT(*) FROM ships"), ["4"]);
+}
+
+#[test]
+fn subqueries_that_make_no_sense_are_refused() {
+    let file = TempFile::new("subquery-errors");
+    let mut db = ports_and_ships(&file);
+    for (sql, expected) in [
+        (
+            "SELECT (SELECT id FROM ships)",
+            "a subquery that is used as a value has more than one row",
+        ),
+        (
+            "SELECT (SELECT id, name FROM ships)",
+            "a subquery that is used as a value has to have one column, but this one has 2",
+        ),
+        (
+            "SELECT 1 WHERE 1 IN (SELECT * FROM ships)",
+            "a subquery that is used as a value has to have one column, but this one has 3",
+        ),
+        (
+            "SELECT 1 FROM ports WHERE id IN (SELECT name FROM ships)",
+            "INTEGER can't be compared with TEXT",
+        ),
+        (
+            "SELECT 1 FROM ports WHERE (SELECT name FROM ships)",
+            "WHERE needs BOOLEAN, but was given TEXT",
+        ),
+        (
+            "SELECT (SELECT missing FROM ships) FROM ports",
+            "table 'ships' has no column 'missing'",
+        ),
+        (
+            "SELECT 1 FROM ports WHERE EXISTS (SELECT 1 FROM missing)",
+            "there is no table 'missing'",
+        ),
+        (
+            "SELECT 1 FROM ports p, (SELECT p.id) q",
+            "there is no table 'p' in this statement",
+        ),
+        (
+            "SELECT 1 FROM (SELECT 1)",
+            "expected a name for the table, found the end of the statement",
+        ),
+        (
+            "SELECT country, (SELECT COUNT(*) FROM ships WHERE port = ports.id) FROM ports
+             GROUP BY country",
+            "'id' has to be in GROUP BY or in an aggregate",
+        ),
+        (
+            "SELECT (SELECT SUM(ports.id) FROM ships) FROM ports",
+            "SUM in a subquery can't only be about columns of the query around it",
+        ),
+        (
+            "SELECT 1 FROM (SELECT id, id FROM ports) p WHERE id = 1",
+            "'id' could be a column of any of these tables: p, p",
+        ),
+        (
+            "INSERT INTO ports (id) VALUES ((SELECT id FROM ships WHERE id = ports.id))",
+            "there is no table 'ports' in this statement",
+        ),
+    ] {
+        let error = db.execute(sql).unwrap_err().to_string();
+        assert!(error.contains(expected), "{sql}: {error}");
+    }
+    let nested =
+        |count: usize| format!("{}SELECT 1{}", "SELECT (".repeat(count), ")".repeat(count));
+    assert_eq!(lines(&mut db, &nested(10)), ["1"]);
+    let error = db.execute(&nested(11)).unwrap_err().to_string();
+    assert!(
+        error.contains("the queries and expressions are nested too deeply"),
+        "{error}"
     );
 }
