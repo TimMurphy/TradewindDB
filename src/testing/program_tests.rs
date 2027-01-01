@@ -1628,15 +1628,101 @@ fn a_new_index_is_not_a_timeout() {
     assert!(refused > 20 && refused < 280, "{refused}");
 }
 
+/// Others change rows after the entries of a snapshot have been sorted, and between all
+/// commits after that.
+#[test]
+fn sorted_entries_are_corrected() {
+    let (mut again, mut refused, mut steps) = (0, 0, 0);
+    for seed in 0..300 {
+        let mut random = Random::new(seed);
+        let disk = SimDisk::new();
+        let (mut db, mut other) = (session(&disk), session(&disk));
+        other
+            .execute("CREATE TABLE t (n INTEGER, text TEXT)")
+            .unwrap();
+        let rows: Vec<_> = (0..30).map(|n| format!("({}, 'a')", n * 7 % 30)).collect();
+        other
+            .execute(&format!("INSERT INTO t VALUES {}", rows.join(", ")))
+            .unwrap();
+        let unique = ["", "UNIQUE "][random.below(2) as usize];
+        begin_build(&mut db, &format!("CREATE {unique}INDEX i ON t (n)"));
+        db.build_rows = 1 + random.below(20) as usize;
+        db.unsorted_rows = 0;
+        db.pager
+            .set_memory([200, 1 << 20][random.below(2) as usize]);
+        let (mut progress, mut was_double, mut new) = (None, false, 1000);
+        let result = loop {
+            match db.build_part("i", &mut progress) {
+                Ok(true) => break Ok(()),
+                Ok(false) => {}
+                Err(e) => break Err(e),
+            }
+            steps += 1;
+            for _ in 0..random.below(4) {
+                let (a, b) = (random.below(32), random.below(32));
+                // No other row has had this.
+                new += 1;
+                let sql = match random.below(6) {
+                    0 => format!("INSERT INTO t VALUES ({new}, 'b')"),
+                    1 => format!("UPDATE t SET n = {new} WHERE n = {a}"),
+                    2 => format!("DELETE FROM t WHERE n = {a}"),
+                    // The last rows, so that their ids are used again.
+                    3 => "DELETE FROM t WHERE n > 90".into(),
+                    // Two rows swap what they have, if both are there.
+                    _ => format!(
+                        "UPDATE t SET n = {a} + {b} - n WHERE n IN ({a}, {b})
+                           AND (SELECT COUNT(*) FROM t WHERE n IN ({a}, {b})) = 2"
+                    ),
+                };
+                other.execute(&sql).unwrap();
+            }
+            if random.below(40) == 0 {
+                was_double = true;
+                other
+                    .execute("INSERT INTO t SELECT * FROM t LIMIT 1")
+                    .unwrap();
+            }
+            assert_eq!(other.check().unwrap(), [], "{seed}");
+        };
+        again += u32::from(progress.unwrap().has_started_again());
+        match result {
+            Ok(()) => db.pager.end(),
+            Err(Error::Constraint(_)) => {
+                db.rollback();
+                refused += 1;
+                // Nothing else is a reason, such as an entry that is out of date.
+                assert!(!unique.is_empty() && was_double, "{seed}");
+            }
+            Err(e) => panic!("{seed}: {e}"),
+        }
+        assert_eq!(other.check().unwrap(), [], "{seed}");
+        check_indexes(&mut other);
+        drop(db);
+        assert!(unfinished(&disk).is_empty());
+    }
+    assert!(
+        again > 20 && refused > 3 && steps > 2000,
+        "{again} {refused} {steps}"
+    );
+}
+
 /// A disk error at each operation in turn. Either there is a whole index
 /// afterwards, or nothing is left of it.
 #[test]
 fn a_build_that_fails_leaves_nothing_behind() {
+    fail_at_each_operation(usize::MAX);
+    fail_at_each_operation(0);
+}
+
+fn fail_at_each_operation(unsorted_rows: usize) {
     let (mut operation, mut failed) = (0, 0);
     loop {
         let disk = disk_with_numbers();
         let mut db = session(&disk);
         db.build_rows = 2;
+        db.unsorted_rows = unsorted_rows;
+        // The entries need a temporary file then.
+        db.pager.set_memory(100);
         let fault = disk.operations() + operation;
         disk.set_fault(fault, Fault::Error);
         let result = db.execute("CREATE INDEX i ON t (n)");
@@ -1687,6 +1773,9 @@ fn indexes_are_built_while_programs_change_rows() {
                 let mut db = Database::open_on(Box::new(disk.clone()))?;
                 db.pager.set_checkpoint_size(20_000);
                 db.build_rows = 1 + random.below(8) as usize;
+                db.unsorted_rows = [0, 20, usize::MAX][random.below(3) as usize];
+                db.pager
+                    .set_memory([300, 1 << 20][random.below(2) as usize]);
                 for _ in 0..6 {
                     if index < 2 {
                         let name = ["i", "j"][random.below(2) as usize];
@@ -1828,6 +1917,9 @@ fn tables_are_altered_while_programs_change_rows() {
                 let mut db = Database::open_on(Box::new(disk.clone()))?;
                 db.pager.set_checkpoint_size(20_000);
                 db.build_rows = 1 + random.below(8) as usize;
+                db.unsorted_rows = [0, 20, usize::MAX][random.below(3) as usize];
+                db.pager
+                    .set_memory([300, 1 << 20][random.below(2) as usize]);
                 for _ in 0..8 {
                     let table = ["t", "u"][random.below(2) as usize];
                     let n = random.below(100);
@@ -2215,7 +2307,7 @@ fn a_database_that_another_version_has_open_is_refused() {
     let mut state = vec![0; length];
     file.read(FileId::State, 0, &mut state).unwrap();
 
-    assert_eq!(state[..12], *b"TRADEWST\x0a\0\0\0");
+    assert_eq!(state[..12], *b"TRADEWST\x0b\0\0\0");
     // The first version had its slots where the version number is now.
     let mut without_number = state.clone();
     without_number.drain(8..16);

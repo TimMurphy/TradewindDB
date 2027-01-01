@@ -2496,6 +2496,16 @@ pub fn set_build(pager: &mut Pager, table: &Table, index: &Index, build: Build) 
     Ok(())
 }
 
+/// Takes all entries out of an index that is being built.
+pub fn start_build_again(pager: &mut Pager, table: &Table, index: &Index) -> Result<()> {
+    btree::destroy::<Vec<u8>>(pager, index.root)?;
+    let empty = Index {
+        root: btree::create::<Vec<u8>>(pager)?,
+        ..index.clone()
+    };
+    set_build(pager, table, &empty, Build::To(0))
+}
+
 /// Reads how far an index has been built.
 pub fn read_build(pager: &mut Pager, index: &Index) -> Result<Build> {
     let entry = btree::get(pager, pager.catalog_root(), &index.key)?;

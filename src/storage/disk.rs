@@ -5,7 +5,7 @@
 
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -223,9 +223,28 @@ fn open_main(path: &Path, creates: bool) -> io::Result<File> {
     Ok(main)
 }
 
+/// Every statement reads something from the lock folder, so it makes a difference that this
+/// needs only one system call on Unix.
+#[cfg(unix)]
 pub fn read_at(file: &mut File, offset: u64, buffer: &mut [u8]) -> io::Result<()> {
-    file.seek(SeekFrom::Start(offset))?;
+    std::os::unix::fs::FileExt::read_exact_at(file, buffer, offset)
+}
+
+#[cfg(unix)]
+fn write_at(file: &mut File, offset: u64, bytes: &[u8]) -> io::Result<()> {
+    std::os::unix::fs::FileExt::write_all_at(file, bytes, offset)
+}
+
+#[cfg(not(unix))]
+pub fn read_at(file: &mut File, offset: u64, buffer: &mut [u8]) -> io::Result<()> {
+    io::Seek::seek(file, io::SeekFrom::Start(offset))?;
     file.read_exact(buffer)
+}
+
+#[cfg(not(unix))]
+fn write_at(file: &mut File, offset: u64, bytes: &[u8]) -> io::Result<()> {
+    io::Seek::seek(file, io::SeekFrom::Start(offset))?;
+    io::Write::write_all(file, bytes)
 }
 
 /// Lets the same people use a new file as the main one.
@@ -544,9 +563,7 @@ impl Disk for RealDisk {
     }
 
     fn write(&mut self, file: FileId, offset: u64, bytes: &[u8]) -> io::Result<()> {
-        let file = self.file(file)?;
-        file.seek(SeekFrom::Start(offset))?;
-        file.write_all(bytes)
+        write_at(self.file(file)?, offset, bytes)
     }
 
     fn truncate(&mut self, file: FileId, length: u64) -> io::Result<()> {

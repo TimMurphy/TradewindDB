@@ -9,13 +9,14 @@
 //! the other, and the first is copied. That has to wait for snapshots from
 //! before the switch, which may need what the main file has now.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::io::Write;
 use std::ops::RangeInclusive;
 use std::time::Duration;
 
+use super::cache::Cache;
 use super::checksum::crc32c;
 use super::claims::{Claims, Kind};
 use super::disk::{Disk, FileId, LOGS, Lock, LockKind};
@@ -33,11 +34,11 @@ pub type Page = [u8; PAGE_SIZE];
 pub type PageNo = u32;
 
 pub const MAGIC: &[u8; 8] = b"TRADEWND";
-const VERSION: u32 = 8;
+const VERSION: u32 = 9;
 /// The oldest version that can still be opened. It has zeros in place of the
 /// fields that were added in version 3. Version 4 added the second log,
-/// version 5 indexes, version 6 large values, version 7 numbers for tables, and
-/// version 8 rules for rows.
+/// version 5 indexes, version 6 large values, version 7 numbers for tables,
+/// version 8 rules for rows, and version 9 whole trees in the list of free pages.
 const OLDEST_VERSION: u32 = 2;
 
 /// How much memory each step of a query can use before it uses a file.
@@ -46,8 +47,8 @@ pub const MEMORY: usize = 16 << 20;
 /// How long a log can get before commits go to the other one.
 pub const CHECKPOINT_SIZE: u64 = 4 * 1024 * 1024;
 
-/// How many unchanged pages to keep in memory (4 MiB).
-pub const CACHE_PAGES: usize = 1024;
+/// How many unchanged pages to keep in memory (16 MiB).
+pub const CACHE_PAGES: usize = 4096;
 
 /// Where page 0 has its checksum: next to the header rather than at the end.
 /// The rest of the page is zeros, so all that matters is in one disk sector,
@@ -183,11 +184,8 @@ pub struct Pager {
     view: u64,
     /// The header in that state, with any changes since.
     header: Header,
-    /// Unchanged pages, by number and version. A version is the commit that
-    /// wrote the page, or 0 if it is from the main file.
-    clean: HashMap<(PageNo, u64), Box<Page>>,
-    /// The most pages to keep there.
-    cache_pages: usize,
+    /// Unchanged pages.
+    clean: Cache,
     /// Pages changed since the last commit.
     dirty: BTreeMap<PageNo, Box<Page>>,
     /// Whether the database is new and nothing has been committed yet.
@@ -200,6 +198,10 @@ pub struct Pager {
     syncing: bool,
     /// Whether this holds [`Lock::Commit`].
     writing: bool,
+    /// When this got that lock.
+    writing_since: Duration,
+    /// For how long the last commit had it.
+    commit_time: Duration,
     snapshot: Option<Snapshot>,
     claims: Claims,
     /// Data of the current statement that doesn't fit in memory.
@@ -243,16 +245,17 @@ impl Pager {
             disk,
             wal: Wal::new(),
             checkpoint_size: CHECKPOINT_SIZE,
-            cache_pages: CACHE_PAGES,
             view: 0,
             header: Header::default(),
-            clean: HashMap::new(),
+            clean: Cache::new(CACHE_PAGES),
             dirty: BTreeMap::new(),
             new: false,
             failed: false,
             gate: true,
             syncing: false,
             writing: false,
+            writing_since: Duration::ZERO,
+            commit_time: Duration::ZERO,
             snapshot: None,
             claims: Claims::default(),
             temporary: None,
@@ -635,7 +638,7 @@ impl Pager {
                     }
                 }
             }
-            MainFile::Changed => self.clean.retain(|&(_, version), _| version != 0),
+            MainFile::Changed => self.clean.forget_main(),
         }
         debug_assert!(
             self.dirty.is_empty() || before == state.last_commit,
@@ -662,6 +665,7 @@ impl Pager {
     fn try_start_writing(&mut self) -> Result<bool> {
         self.disk.lock(Lock::Commit, LockKind::Exclusive)?;
         self.writing = true;
+        self.writing_since = self.disk.now();
         let result = self.catch_up();
         if !matches!(result, Ok(true)) {
             self.stop_writing();
@@ -678,6 +682,11 @@ impl Pager {
         if std::mem::take(&mut self.writing) {
             self.disk.unlock(Lock::Commit);
         }
+    }
+
+    /// For how long the last commit kept others from making theirs.
+    pub fn commit_time(&self) -> Duration {
+        self.commit_time
     }
 
     /// Does something while nobody else syncs commits.
@@ -822,8 +831,14 @@ impl Pager {
         self.header.first_free
     }
 
+    /// How many pages have been changed since the last commit.
+    #[cfg(test)]
+    pub fn changed_pages(&self) -> usize {
+        self.dirty.len()
+    }
+
     pub fn set_cache_pages(&mut self, count: usize) {
-        self.cache_pages = count;
+        self.clean.set_pages(count);
     }
 
     pub fn set_checkpoint_size(&mut self, size: u64) {
@@ -881,11 +896,11 @@ impl Pager {
             return Ok(&self.dirty[&no]);
         }
         let key = (no, self.wal.version(no, self.view));
-        if !self.clean.contains_key(&key) {
+        if !self.clean.find(&key) {
             let page = self.read(no, self.view)?;
-            self.cache(key, page);
+            self.clean.insert(key, page);
         }
-        Ok(&self.clean[&key])
+        Ok(self.clean.get(&key))
     }
 
     /// Returns a page to change. The change is written by the next commit.
@@ -906,21 +921,60 @@ impl Pager {
     /// Finds a page to use: a free one, or else a new one at the end of the
     /// file. It is filled with zeros.
     pub fn allocate(&mut self) -> Result<PageNo> {
-        let no = if self.header.first_free != 0 {
-            let no = self.header.first_free;
-            let page = self.page(no)?;
-            if node::kind(page)? != node::Kind::Free {
-                return Err(Error::corrupt("a page in use is listed as free"));
+        let no = match self.take_free()? {
+            Some(no) => no,
+            None => {
+                let no = self.header.page_count;
+                self.header.page_count = no.checked_add(1).ok_or_else(too_many_pages)?;
+                no
             }
-            self.header.first_free = node::link(page);
-            no
-        } else {
-            let no = self.header.page_count;
-            self.header.page_count = no.checked_add(1).ok_or_else(too_many_pages)?;
-            no
         };
         self.dirty.insert(no, Box::new([0; PAGE_SIZE]));
         Ok(no)
+    }
+
+    /// Takes a page out of the list of free ones, if there is one.
+    fn take_free(&mut self) -> Result<Option<PageNo>> {
+        loop {
+            let no = self.header.first_free;
+            if no == 0 {
+                return Ok(None);
+            }
+            let page = self.page(no)?;
+            let next = node::link(page);
+            let child = match node::kind(page)? {
+                node::Kind::Free => None,
+                node::Kind::FreeTree => node::last_child(page)?,
+                _ => return Err(Error::corrupt("a page in use is listed as free")),
+            };
+            let Some(child) = child else {
+                self.header.first_free = next;
+                return Ok(Some(no));
+            };
+            let children = node::children(self.page(child)?)?;
+            node::remove_last_child(self.page_mut(no)?)?;
+            if children.is_empty() {
+                return Ok(Some(child));
+            }
+            self.list_tree(child, &children)?;
+        }
+    }
+
+    /// Makes all pages of a tree available to [`Pager::allocate`]. Nothing may refer to any
+    /// of them any more. Only the root is changed now. Its children come into the list one
+    /// after the other, once they are needed, so that a large tree takes no longer than a
+    /// small one.
+    pub fn free_tree(&mut self, root: PageNo) -> Result<()> {
+        let children = node::children(self.page(root)?)?;
+        self.list_tree(root, &children)
+    }
+
+    /// Puts a page of a tree at the start of the list of free pages, with its children.
+    fn list_tree(&mut self, no: PageNo, children: &[PageNo]) -> Result<()> {
+        let next = self.header.first_free;
+        node::init_free(self.page_mut(no)?, children, next);
+        self.header.first_free = no;
+        Ok(())
     }
 
     /// Makes a page available to [`Pager::allocate`]. Nothing may refer to it
@@ -967,9 +1021,10 @@ impl Pager {
         }
         let last = self.wal.last_commit();
         for (no, page) in std::mem::take(&mut self.dirty) {
-            self.cache((no, self.wal.version(no, last)), page);
+            self.clean.insert((no, self.wal.version(no, last)), page);
         }
         self.stop_writing();
+        self.commit_time = self.disk.now().saturating_sub(self.writing_since);
         // The rows stay claimed until others can see the commit.
         self.end_snapshot();
         if self.wal.state().synced < last
@@ -1034,14 +1089,6 @@ impl Pager {
         }
         check_seal(no, &page)?;
         Ok(page)
-    }
-
-    fn cache(&mut self, key: (PageNo, u64), page: Box<Page>) {
-        if self.clean.len() >= self.cache_pages {
-            // Crude, but it bounds memory, and the hot pages soon return.
-            self.clean.clear();
-        }
-        self.clean.insert(key, page);
     }
 
     /// Commits by adding the changed pages to the log.
@@ -1415,6 +1462,7 @@ fn too_short() -> Error {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 
     use super::*;

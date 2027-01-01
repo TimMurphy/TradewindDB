@@ -75,6 +75,7 @@ pub use rows::{Column, Row, Rows};
 pub use time::{Date, Timestamp};
 pub use value::{DataType, Digits, FromValue, Value};
 
+use build::Progress;
 use catalog::Catalog;
 use changes::Changes;
 use query::{Query, Source, Step};
@@ -118,8 +119,10 @@ pub struct Database {
     /// Whether a conflict has undone the last transaction.
     conflicted: bool,
     wait_limit: Option<Duration>,
-    /// How many rows each commit adds to an index that is being built.
+    /// The most rows that a commit adds to an index that is being built.
     build_rows: usize,
+    /// The most rows in a table to which an index is added without sorting them all.
+    unsorted_rows: usize,
 }
 
 /// A table, as [`Database::tables`] lists it.
@@ -240,7 +243,8 @@ impl Database {
             in_sequence: false,
             conflicted: false,
             wait_limit: Some(WAIT_LIMIT),
-            build_rows: build::ROWS,
+            build_rows: usize::MAX,
+            unsorted_rows: build::ROWS,
         };
         if !read_only {
             db.remove_abandoned_indexes();
@@ -858,8 +862,9 @@ impl Database {
     /// Adds all rows of its table to an index that has just been created, and
     /// whose name is still claimed.
     fn build(&mut self, name: &str) -> Result<()> {
+        let mut progress = None;
         loop {
-            match self.build_step(name) {
+            match self.build_part(name, &mut progress) {
                 Ok(true) => return Ok(()),
                 Ok(false) => self.pager.pause(build::PAUSE),
                 Err(e) => {
@@ -873,22 +878,34 @@ impl Database {
         }
     }
 
-    /// Makes one commit of a build. Returns whether it was the last.
-    fn build_step(&mut self, name: &str) -> Result<bool> {
+    /// Begins a build, or makes one commit of it. Returns whether it was the last.
+    fn build_part(&mut self, name: &str, progress: &mut Option<Progress>) -> Result<bool> {
         // The table may have got its first large values since the last step.
         self.begin()?;
         let Some((table, index)) = self.catalog.index(name) else {
             return Err(Error::corrupt("an index has gone missing"));
         };
+        let Some(progress) = progress else {
+            let progress = progress.insert(Progress::new(self.build_rows));
+            progress.sort(&mut self.pager, table, index, self.unsorted_rows)?;
+            self.pager.end_snapshot();
+            return Ok(false);
+        };
         self.pager.start_writing()?;
-        let step = build::step(&mut self.pager, table, index, self.build_rows)?;
+        let step = progress.step(&mut self.pager, table, index)?;
         self.pager
             .commit_part(matches!(step, build::Step::Partial))?;
+        progress.adapt(self.pager.commit_time());
         match step {
             build::Step::Partial => Ok(false),
             build::Step::Finished => Ok(true),
             build::Step::Removed(e) => Err(e),
         }
+    }
+
+    #[cfg(test)]
+    fn build_step(&mut self, name: &str) -> Result<bool> {
+        self.build_part(name, &mut Some(Progress::new(self.build_rows)))
     }
 
     /// Takes a snapshot of the database as it is now.

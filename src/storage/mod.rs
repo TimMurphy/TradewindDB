@@ -2,6 +2,7 @@
 
 pub mod btree;
 pub mod bulk;
+mod cache;
 pub mod check;
 pub mod checksum;
 pub mod claims;

@@ -174,7 +174,7 @@ cargo run -q --bin tradewind -- new.tradewind < ports.sql
 
 - It is young software, so keep backups of anything that matters.
 - A text can have up to 1 GB. A row can take up at most 8,160 bytes without its large texts, which are compressed and stored separately, and a table can have up to 1,600 columns. The values of a key or an index can take up at most 1,000 bytes, and the name of a column with its default about 950, or half of that if the column is added later.
-- The changes of a transaction are held in memory until it ends. So are all pages of a table or an index while it is dropped.
+- The changes of a transaction are held in memory until it ends.
 - A database file only gets smaller with `Database::compact`, or `.compact` in the shell, which needs the database to itself. Otherwise, the space of deleted rows is used again once a whole page is empty, or for changes to rows on the same page.
 - Each commit waits for the disk. Sessions that commit at the same time share that wait, but a single one doesn't get faster.
 - The file format can still change. Databases made by the first version have to be recreated. Later ones are upgraded when they are opened, and older versions can't open them after that.
@@ -188,6 +188,7 @@ cargo run -q --bin tradewind -- new.tradewind < ports.sql
 - `src/storage/`: pages, B+trees, the write-ahead logs, and the locks that sessions share
 - `src/bin/tradewind.rs`: the shell
 - `src/testing/`: a simulated disk, and tests in which programs crash or run at the same time
+- `benches/`: measurements of typical work, which `cargo bench` runs
 - `tests/`: tests of the public API and of the shell, and stress tests in which several programs use a database and some are killed
 
 ## License

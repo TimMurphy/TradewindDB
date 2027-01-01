@@ -36,9 +36,10 @@ pub const MAGIC: &[u8; 8] = b"TRADEWST";
 /// lock folder, when which lock is taken, the formats of the logs and of the
 /// main file, and what a commit has to keep up to date. The first version
 /// had its slots right after the magic bytes, and no number. From version 9 on,
-/// indexes can get other root pages, and from version 10 on, another file can take the
-/// place of the main one while somebody waits to open the database.
-const VERSION: u32 = 10;
+/// indexes can get other root pages. From version 10 on, another file can take the
+/// place of the main one while somebody waits to open the database, and from version 11
+/// on, the list of free pages can have whole trees.
+const VERSION: u32 = 11;
 
 /// The magic bytes, the version, and a checksum of both.
 const START: usize = MAGIC.len() + 8;

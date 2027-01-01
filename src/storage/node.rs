@@ -2,7 +2,7 @@
 //!
 //! | Bytes | Contents |
 //! | --- | --- |
-//! | 0..2 | Kind: 1 for a leaf and 2 for an interior page of a table, 4 and 5 for those of an index, 6 and 7 for those of large values |
+//! | 0..2 | Kind: 1 for a leaf and 2 for an interior page of a table, 4 and 5 for those of an index, 6 and 7 for those of large values, 3 and 8 for free pages |
 //! | 2..4 | Number of cells |
 //! | 4..6 | Offset of the lowest cell |
 //! | 6..8 | Unused |
@@ -19,6 +19,10 @@
 //! In a leaf the payload is the value. In an interior page it is the number of
 //! the child page whose keys are no greater than the cell's key; the last child
 //! has the rest.
+//!
+//! A free page isn't part of a tree, and its link leads to the next one. One of kind 8 was
+//! the root of a tree whose other pages are free too. Instead of slots and cells it has the
+//! numbers of its children, the first one last. These still have what they had in the tree.
 //!
 //! Pages come from a file that may be damaged, so every offset is checked.
 
@@ -40,6 +44,8 @@ pub enum Kind {
     IndexInterior = 5,
     PieceLeaf = 6,
     PieceInterior = 7,
+    /// Like [`Kind::Free`], and the pages below it are free, too.
+    FreeTree = 8,
 }
 
 /// What a tree's entries are ordered by. Each type of key has its own kinds of
@@ -273,6 +279,7 @@ pub fn kind(page: &Page) -> Result<Kind> {
         5 => Ok(Kind::IndexInterior),
         6 => Ok(Kind::PieceLeaf),
         7 => Ok(Kind::PieceInterior),
+        8 => Ok(Kind::FreeTree),
         _ => Err(damaged()),
     }
 }
@@ -332,6 +339,69 @@ pub fn child<K: Key>(page: &Page, index: usize) -> Result<PageNo> {
 pub fn child_of(payload: &[u8]) -> Result<PageNo> {
     let bytes = payload.try_into().map_err(|_| damaged())?;
     Ok(PageNo::from_le_bytes(bytes))
+}
+
+/// The children of a page of any kind of tree, from the first to the last. A leaf has none.
+pub fn children(page: &Page) -> Result<Vec<PageNo>> {
+    fn of<K: Key>(page: &Page) -> Result<Vec<PageNo>> {
+        let count = count(page)?;
+        if count >= MAX_CHILDREN {
+            return Err(damaged());
+        }
+        (0..=count).map(|index| child::<K>(page, index)).collect()
+    }
+    match kind(page)? {
+        Kind::Leaf | Kind::IndexLeaf | Kind::PieceLeaf => Ok(Vec::new()),
+        Kind::Interior => of::<u64>(page),
+        Kind::IndexInterior => of::<Vec<u8>>(page),
+        Kind::PieceInterior => of::<Piece>(page),
+        Kind::Free | Kind::FreeTree => Err(Error::corrupt("a page is in the list twice")),
+    }
+}
+
+/// The most children that an interior page can have.
+const MAX_CHILDREN: usize = CAPACITY / (SLOT + 4 + CHILD) + 1;
+/// The size of the number of a child.
+const CHILD: usize = size_of::<PageNo>();
+const _: () = assert!(MAX_CHILDREN * CHILD <= CAPACITY);
+
+/// Makes `page` a free one, with the children that it had in a tree.
+pub fn init_free(page: &mut Page, children: &[PageNo], next: PageNo) {
+    if children.is_empty() {
+        return init(page, Kind::Free, next);
+    }
+    init(page, Kind::FreeTree, next);
+    write_u16(page, 2, children.len());
+    // The last is taken first, and pages are best used in order.
+    for (place, child) in children.iter().rev().enumerate() {
+        let at = HEADER + place * CHILD;
+        page[at..at + CHILD].copy_from_slice(&child.to_le_bytes());
+    }
+}
+
+/// The children that are left of a free tree, in the opposite order.
+pub fn free_children(page: &Page) -> Result<Vec<PageNo>> {
+    let bytes = page.get(HEADER..HEADER + read_u16(page, 2) * CHILD);
+    let bytes = bytes.filter(|bytes| bytes.len() <= CAPACITY);
+    bytes
+        .ok_or_else(damaged)?
+        .chunks(CHILD)
+        .map(child_of)
+        .collect()
+}
+
+/// The next child to take from a free tree, if there are any left.
+pub fn last_child(page: &Page) -> Result<Option<PageNo>> {
+    Ok(free_children(page)?.pop())
+}
+
+/// Takes out the child that [`last_child`] returns.
+pub fn remove_last_child(page: &mut Page) -> Result<()> {
+    let count = read_u16(page, 2).checked_sub(1).ok_or_else(damaged)?;
+    write_u16(page, 2, count);
+    let at = HEADER + count * CHILD;
+    page.get_mut(at..at + CHILD).ok_or_else(damaged)?.fill(0);
+    Ok(())
 }
 
 /// Changes the child page at `index`, which is as for [`child`].
