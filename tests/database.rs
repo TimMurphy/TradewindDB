@@ -226,6 +226,23 @@ fn update_changes_matching_rows() {
     assert_eq!(zeros.len(), 3);
 }
 
+/// Otherwise a large value would be held in memory once for every row.
+#[test]
+fn an_update_stops_at_the_first_row_that_is_too_large() {
+    let file = TempFile::new("update-size");
+    let mut db = file.open();
+    db.execute("CREATE TABLE t (a INTEGER, name TEXT)").unwrap();
+    // Negating the second row's number is an error too.
+    db.execute("INSERT INTO t VALUES (1, 'x'), (-9223372036854775808, 'y')")
+        .unwrap();
+    let long = "z".repeat(1000);
+    let error = db
+        .execute(&format!("UPDATE t SET a = -a, name = '{long}'"))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("bytes"), "{error}");
+}
+
 #[test]
 fn delete_removes_matching_rows() {
     let file = TempFile::new("delete");

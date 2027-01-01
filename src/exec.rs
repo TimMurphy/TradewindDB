@@ -171,7 +171,10 @@ fn update(
             new[*index] = expr::evaluate(value, row)?;
         }
         check_not_null(table, &new)?;
-        rows.push((key, row::encode(&new)?));
+        let new = row::encode(&new)?;
+        // Checked here so that rows that can't be stored don't pile up.
+        btree::check_size(&new)?;
+        rows.push((key, new));
         Ok(())
     })?;
     for (key, row) in &rows {
