@@ -470,7 +470,7 @@ fn constant(expr: &Expr<usize>) -> Option<Value> {
         return None;
     }
     // If it has none, that is an error when it is evaluated for a row.
-    expr::evaluate(expr, &[]).ok()
+    expr::evaluate(expr, &[], &mut ()).ok()
 }
 
 /// The entries that start with `prefix`, and whose next column meets all of these
@@ -731,7 +731,7 @@ mod tests {
                         let row = [value(a), value(b), value(c), Value::Null];
                         let (key, _) = index.entry(&row, u64::MAX).unwrap();
                         let inside = lookup.contains(&key);
-                        let meets = expr::truth(&condition, &row).unwrap() == Some(true);
+                        let meets = expr::truth(&condition, &row, &mut ()).unwrap() == Some(true);
                         assert_eq!(inside, meets, "{sql}: {row:?}");
                         count += u32::from(inside);
                     }

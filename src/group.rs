@@ -5,7 +5,8 @@ use std::collections::{HashMap, HashSet};
 
 use crate::error::{Error, Result};
 use crate::expr;
-use crate::query::Row;
+use crate::nested;
+use crate::query::{Plan, Row, Source};
 use crate::runs::{Parts, Run, size};
 use crate::sql::ast::{Aggregate, Expr, Summary};
 use crate::storage::pager::Pager;
@@ -107,6 +108,12 @@ impl Groups {
         !self.keys.is_empty()
     }
 
+    /// Shows the subqueries in what this evaluates.
+    pub fn explain(&self, source: &mut Source, plan: &mut Plan) -> Result<()> {
+        let operands = self.aggregates.iter().flat_map(|a| &a.operand);
+        nested::explain(self.keys.iter().chain(operands), source, plan)
+    }
+
     fn start(&mut self, keys: Row) -> usize {
         self.used += size(&keys) + ENTRY + self.aggregates.len() * size_of::<Total>();
         self.places.insert(keys, self.totals.len());
@@ -116,16 +123,16 @@ impl Groups {
     }
 
     /// Adds a row of the query.
-    pub fn push(&mut self, pager: &mut Pager, row: &[Value]) -> Result<()> {
+    pub fn push(&mut self, source: &mut Source, row: &[Value]) -> Result<()> {
         let mut changed = Vec::with_capacity(self.keys.len() + 1 + self.aggregates.len());
         for key in &self.keys {
-            changed.push(expr::evaluate(key, row)?);
+            changed.push(expr::evaluate(key, row, source)?);
         }
         changed.push(Value::Null);
         let mut distinct = Vec::new();
         for (number, aggregate) in self.aggregates.iter().enumerate() {
             let value = match &aggregate.operand {
-                Some(operand) => expr::evaluate(operand, row)?,
+                Some(operand) => expr::evaluate(operand, row, source)?,
                 None => Value::Null,
             };
             if !is_distinct(aggregate) {
@@ -139,10 +146,10 @@ impl Groups {
                 distinct.push(row);
             }
         }
-        self.add(pager, changed)?;
+        self.add(source.pager, changed)?;
         for row in distinct {
-            if let Some(row) = self.distinct.push(pager, row)? {
-                self.add(pager, row)?;
+            if let Some(row) = self.distinct.push(source.pager, row)? {
+                self.add(source.pager, row)?;
             }
         }
         Ok(())

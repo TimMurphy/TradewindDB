@@ -1,11 +1,13 @@
 use std::ops::Range;
+use std::sync::Arc;
 
 use super::ast::{
-    Aggregate, Column, Command, CompareOp, Expr, Function, Item, JoinCondition, Joined, Name,
-    Operator, OrderBy, Select, Statement, Summary, UniqueKey,
+    Aggregate, Column, Command, CompareOp, Expr, From, Function, Item, JoinCondition, Joined, Kind,
+    Name, Operator, OrderBy, Select, Statement, Subquery, Summary, UniqueKey,
 };
 use super::lexer::{MAX_PARAMETERS, Token, syntax_error, tokenize};
 use crate::error::Result;
+use crate::nested::Nested;
 use crate::value::{DataType, Value};
 
 /// How deeply expressions can nest. Parsing, evaluating and dropping an
@@ -14,6 +16,10 @@ const MAX_DEPTH: usize = 100;
 
 /// How many tables a query can join. Joins are nested in each other too.
 const MAX_TABLES: usize = 64;
+
+/// As how many levels of an expression a query inside of one counts. It takes up
+/// more of the stack, because running it goes through all its steps.
+const QUERY_DEPTH: usize = 10;
 
 /// Words that can't be used as the name of a table or column.
 const RESERVED: &[&str] = &[
@@ -76,6 +82,10 @@ struct Parser<'a> {
     tokens: Vec<(Token, usize)>,
     pos: usize,
     depth: usize,
+    /// Whether this place is in a query.
+    is_nested: bool,
+    /// How many tables there are so far in the queries that this place is in.
+    tables: usize,
     /// How many values the program has to give, as far as is known.
     parameters: usize,
     /// Whether the parameters have numbers, once there is one.
@@ -90,6 +100,8 @@ impl<'a> Parser<'a> {
             tokens: tokenize(sql)?,
             pos: 0,
             depth: 0,
+            is_nested: false,
+            tables: 0,
             parameters: 0,
             numbered: None,
             is_script: false,
@@ -330,6 +342,48 @@ impl<'a> Parser<'a> {
     }
 
     fn select(&mut self) -> Result<Select> {
+        let depth = self.depth;
+        if self.is_nested {
+            self.depth += QUERY_DEPTH;
+        }
+        if self.depth > MAX_DEPTH {
+            return Err(self.error("the queries and expressions are nested too deeply"));
+        }
+        let is_nested = std::mem::replace(&mut self.is_nested, true);
+        let select = self.select_parts();
+        (self.is_nested, self.depth) = (is_nested, depth);
+        select
+    }
+
+    /// Whether a query in parentheses comes next.
+    fn is_subquery(&self, place: usize) -> bool {
+        let next = |place: usize| self.tokens.get(self.pos + place).map(|(token, _)| token);
+        next(place) == Some(&Token::LeftParen)
+            && matches!(next(place + 1), Some(Token::Word(w)) if w == "select")
+    }
+
+    fn subquery(&mut self) -> Result<Select> {
+        self.expect(&Token::LeftParen)?;
+        self.expect_word("select")?;
+        let select = self.select()?;
+        self.expect(&Token::RightParen)?;
+        Ok(select)
+    }
+
+    fn subquery_expr(&mut self, kind: Kind, operand: Option<Expr>) -> Result<Expr> {
+        let tables = self.tables;
+        let select = self.subquery()?;
+        // Unlike one in `FROM`, it isn't a part of the joins around it.
+        self.tables = tables;
+        Ok(Expr::Subquery(Box::new(Subquery {
+            kind,
+            operand,
+            query: Arc::new(Nested::new(select)),
+            outer: Vec::new(),
+        })))
+    }
+
+    fn select_parts(&mut self) -> Result<Select> {
         let distinct = self.accept_word("distinct");
         let items = self.list(Self::item)?;
         let mut tables = Vec::new();
@@ -389,9 +443,6 @@ impl<'a> Parser<'a> {
     fn tables(&mut self) -> Result<Vec<Joined>> {
         let mut tables = vec![self.table(false)?];
         loop {
-            if tables.len() > MAX_TABLES {
-                return Err(self.error(format!("a query can join up to {MAX_TABLES} tables")));
-            }
             let has_condition = if self.accept(&Token::Comma) {
                 tables.push(self.table(false)?);
                 false
@@ -431,14 +482,24 @@ impl<'a> Parser<'a> {
 
     /// Parses a table in `FROM`, without a condition.
     fn table(&mut self, keep: bool) -> Result<Joined> {
-        let table = self.identifier("a table name")?;
+        let table = match self.is_subquery(0) {
+            true => From::Query(Box::new(self.subquery()?)),
+            false => From::Table(self.identifier("a table name")?),
+        };
+        if self.tables == MAX_TABLES {
+            return Err(self.error(format!("a query can join up to {MAX_TABLES} tables")));
+        }
+        self.tables += 1;
         let has_as = self.accept_word("as");
         let is_name = matches!(self.peek(), Token::Word(w) if !RESERVED.contains(&&w[..])
             && !CLAUSES.contains(&&w[..])
             && !JOIN_WORDS.contains(&&w[..]));
-        let name = match has_as || is_name {
-            true => self.identifier("a name for the table")?,
-            false => table.clone(),
+        let name = match &table {
+            From::Table(table) if !has_as && !is_name => table.clone(),
+            From::Query(_) if !has_as && !is_name => {
+                return Err(self.expected("a name for the table"));
+            }
+            _ => self.identifier("a name for the table")?,
         };
         Ok(Joined {
             table,
@@ -646,6 +707,13 @@ impl<'a> Parser<'a> {
             self.advance();
         }
         if self.accept_word("in") {
+            if self.is_subquery(0) {
+                let found = self.subquery_expr(Kind::In, Some(operand))?;
+                return Ok(match negated {
+                    true => Expr::Not(Box::new(found)),
+                    false => found,
+                });
+            }
             let list = self.parenthesized_list(|p| p.nested(Self::expr))?;
             return Ok(Expr::In {
                 operand: Box::new(operand),
@@ -747,6 +815,13 @@ impl<'a> Parser<'a> {
             Token::Word(w) if w == "true" => Value::Boolean(true),
             Token::Word(w) if w == "false" => Value::Boolean(false),
             Token::Word(w) if w == "null" => Value::Null,
+            Token::LeftParen if self.is_subquery(0) => {
+                return self.subquery_expr(Kind::Value, None);
+            }
+            Token::Word(w) if w == "exists" && self.is_subquery(1) => {
+                self.advance();
+                return self.subquery_expr(Kind::Exists, None);
+            }
             Token::LeftParen => {
                 self.advance();
                 let expr = self.nested(Self::expr)?;
@@ -1086,7 +1161,7 @@ mod tests {
                     Item::Expr(col("b"), "b".into()),
                 ],
                 tables: vec![Joined {
-                    table: "t".into(),
+                    table: From::Table("t".into()),
                     name: "t".into(),
                     keep: false,
                     condition: JoinCondition::None,
@@ -1112,7 +1187,7 @@ mod tests {
                 distinct: true,
                 items: vec![Item::Expr(col("order"), "order".into())],
                 tables: vec![Joined {
-                    table: "t".into(),
+                    table: From::Table("t".into()),
                     name: "t".into(),
                     keep: false,
                     condition: JoinCondition::None,
@@ -1518,7 +1593,7 @@ mod tests {
             other => panic!("{sql}: {other:?}"),
         };
         let table = |table: &str, name: &str, keep, condition| Joined {
-            table: table.into(),
+            table: From::Table(table.into()),
             name: name.into(),
             keep,
             condition,

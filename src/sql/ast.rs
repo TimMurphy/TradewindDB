@@ -1,6 +1,8 @@
 use std::fmt;
+use std::sync::Arc;
 
 use crate::error::Result;
+use crate::nested::Nested;
 use crate::value::{DataType, Value};
 
 /// Anything that can be executed.
@@ -69,16 +71,68 @@ pub struct Select {
     pub offset: Option<Expr>,
 }
 
+impl Select {
+    /// Replaces each expression, but not those of the queries in `FROM`.
+    pub fn map(mut self, map: &mut dyn FnMut(Expr) -> Result<Expr>) -> Result<Select> {
+        self.items = map_items(self.items, map)?;
+        for joined in &mut self.tables {
+            let condition = std::mem::replace(&mut joined.condition, JoinCondition::None);
+            joined.condition = match condition {
+                JoinCondition::On(condition) => JoinCondition::On(map(condition)?),
+                other => other,
+            };
+        }
+        let order = self.order.into_iter().map(|mut order| {
+            order.expr = map(order.expr)?;
+            Ok(order)
+        });
+        self.order = order.collect::<Result<_>>()?;
+        self.group = map_list(self.group, map)?;
+        self.filter = self.filter.map(&mut *map).transpose()?;
+        self.group_filter = self.group_filter.map(&mut *map).transpose()?;
+        self.limit = self.limit.map(&mut *map).transpose()?;
+        self.offset = self.offset.map(map).transpose()?;
+        Ok(self)
+    }
+
+    /// Replaces each query in `FROM`.
+    pub fn map_queries(mut self, map: &mut dyn FnMut(Select) -> Result<Select>) -> Result<Select> {
+        for joined in &mut self.tables {
+            let table = std::mem::replace(&mut joined.table, From::Table(String::new()));
+            joined.table = match table {
+                From::Query(query) => From::Query(Box::new(map(*query)?)),
+                table => table,
+            };
+        }
+        Ok(self)
+    }
+}
+
+pub fn map_items(items: Vec<Item>, map: &mut dyn FnMut(Expr) -> Result<Expr>) -> Result<Vec<Item>> {
+    let items = items.into_iter().map(|item| match item {
+        Item::All(table) => Ok(Item::All(table)),
+        Item::Expr(expr, name) => Ok(Item::Expr(map(expr)?, name)),
+    });
+    items.collect()
+}
+
 /// A table in `FROM`, and how it is joined with the ones before it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Joined {
-    pub table: String,
+    pub table: From,
     /// What the statement calls it.
     pub name: String,
     /// Whether rows stay that have no partner in this table.
     pub keep: bool,
     /// The first table has none.
     pub condition: JoinCondition,
+}
+
+/// What a query reads from.
+#[derive(Debug, Clone, PartialEq)]
+pub enum From {
+    Table(String),
+    Query(Box<Select>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -186,6 +240,27 @@ pub enum Expr<C = Name> {
         branches: Vec<(Expr<C>, Expr<C>)>,
         otherwise: Option<Box<Expr<C>>>,
     },
+    Subquery(Box<Subquery<C>>),
+}
+
+/// A query in an expression.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Subquery<C = Name> {
+    pub kind: Kind,
+    /// What `IN` looks for.
+    pub operand: Option<Expr<C>>,
+    pub query: Arc<Nested>,
+    /// What the query uses of the one around it: the values of its parameters.
+    pub outer: Vec<Expr<C>>,
+}
+
+/// What an expression uses of a subquery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// The value of its only row, or `NULL` without one.
+    Value,
+    Exists,
+    In,
 }
 
 /// A value that summarizes the rows of a group.
@@ -228,6 +303,10 @@ impl<C> Expr<C> {
                 visit(operand);
                 visit(low);
                 visit(high);
+            }
+            Expr::Subquery(subquery) => {
+                subquery.operand.iter().for_each(&mut *visit);
+                subquery.outer.iter().for_each(visit);
             }
             Expr::Like {
                 operand,
@@ -296,7 +375,7 @@ fn map_option<C, D>(expr: Option<Box<Expr<C>>>, map: Map<C, D>) -> Result<Option
     }
 }
 
-fn map_list<C, D>(list: Vec<Expr<C>>, map: Map<C, D>) -> Result<Vec<Expr<D>>> {
+pub fn map_list<C, D>(list: Vec<Expr<C>>, map: Map<C, D>) -> Result<Vec<Expr<D>>> {
     let mut mapped = Vec::with_capacity(list.len());
     for expr in list {
         mapped.push(map(expr)?);
@@ -336,9 +415,19 @@ fn map_call<C, D>(function: Function, arguments: Vec<Expr<C>>, map: Map<C, D>) -
     Ok(Expr::Call(function, map_list(arguments, map)?))
 }
 
+fn map_subquery<C, D>(subquery: Subquery<C>, map: Map<C, D>) -> Result<Expr<D>> {
+    Ok(Expr::Subquery(Box::new(Subquery {
+        kind: subquery.kind,
+        operand: subquery.operand.map(&mut *map).transpose()?,
+        query: subquery.query,
+        outer: map_list(subquery.outer, map)?,
+    })))
+}
+
 fn map_others<C, D>(expr: Expr<C>, map: Map<C, D>) -> Result<Expr<D>> {
     Ok(match expr {
         Expr::Aggregate(aggregate) => map_aggregate(*aggregate, map)?,
+        Expr::Subquery(subquery) => map_subquery(*subquery, map)?,
         Expr::In {
             operand,
             list,

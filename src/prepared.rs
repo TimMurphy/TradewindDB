@@ -1,8 +1,11 @@
 //! Statements that are parsed once, and the values of their parameters.
 
+use std::sync::Arc;
+
 use crate::error::{Error, Result};
+use crate::nested::Nested;
 use crate::sql;
-use crate::sql::ast::{Command, Expr, Item, JoinCondition, Select, Statement};
+use crate::sql::ast::{Command, Expr, Select, Statement, Subquery, map_items, map_list};
 use crate::value::Value;
 
 /// An SQL statement that has been parsed, to be run any number of times with
@@ -107,7 +110,14 @@ impl private::Sql for &String {
 impl private::Sql for &Prepared {
     fn command(&self, values: &[Value]) -> Result<Command> {
         check_count(self.parameters, values)?;
-        insert_values(self.command.clone(), self.parameters, values)
+        // Also without parameters, because subqueries keep what they have found,
+        // which is only right for one run.
+        match self.command.clone() {
+            Command::Statement(statement) => {
+                insert_into_statement(statement, values).map(Command::Statement)
+            }
+            command => Ok(command),
+        }
     }
 }
 
@@ -129,21 +139,72 @@ fn insert_values(command: Command, parameters: usize, values: &[Value]) -> Resul
     check_count(parameters, values)?;
     match command {
         Command::Statement(statement) if parameters > 0 => {
-            map_statement(statement, &|expr| insert_into(expr, values)).map(Command::Statement)
+            insert_into_statement(statement, values).map(Command::Statement)
         }
         command => Ok(command),
     }
 }
 
-fn insert_into(expr: Expr, values: &[Value]) -> Result<Expr> {
-    match expr {
-        Expr::Parameter(index) => Ok(Expr::Literal(values[index].clone())),
-        expr => expr.map_children(&mut Ok, &mut |operand| insert_into(operand, values)),
+/// Does that in a query, and in those inside of it. The ones that have no
+/// parameters stay what they are, with all that they have found.
+pub(crate) fn insert_into_query(select: Select, values: &[Value]) -> Result<Select> {
+    Inserter {
+        values,
+        count: 0,
+        keep: true,
+    }
+    .query(select)
+}
+
+struct Inserter<'v> {
+    values: &'v [Value],
+    /// How many parameters have been replaced.
+    count: usize,
+    /// Whether subqueries without parameters stay the same, rather than start again.
+    keep: bool,
+}
+
+impl Inserter<'_> {
+    fn query(&mut self, select: Select) -> Result<Select> {
+        let select = select.map_queries(&mut |query| self.query(query))?;
+        select.map(&mut |expr| self.expr(expr))
+    }
+
+    fn expr(&mut self, expr: Expr) -> Result<Expr> {
+        match expr {
+            Expr::Parameter(index) => {
+                self.count += 1;
+                Ok(Expr::Literal(self.values[index].clone()))
+            }
+            Expr::Subquery(subquery) => self.subquery(subquery),
+            expr => expr.map_children(&mut Ok, &mut |operand| self.expr(operand)),
+        }
+    }
+
+    fn subquery(&mut self, mut subquery: Box<Subquery>) -> Result<Expr> {
+        let before = self.count;
+        let select = self.query(subquery.query.select.clone())?;
+        if !self.keep || self.count > before {
+            subquery.query = Arc::new(Nested::new(select));
+        }
+        subquery.operand = match subquery.operand {
+            Some(operand) => Some(self.expr(operand)?),
+            None => None,
+        };
+        Ok(Expr::Subquery(subquery))
     }
 }
 
-/// Replaces each expression of a statement.
-fn map_statement(statement: Statement, map: &dyn Fn(Expr) -> Result<Expr>) -> Result<Statement> {
+fn insert_into_statement(statement: Statement, values: &[Value]) -> Result<Statement> {
+    let mut inserter = Inserter {
+        values,
+        count: 0,
+        keep: false,
+    };
+    if let Statement::Select(select) = statement {
+        return Ok(Statement::Select(Box::new(inserter.query(*select)?)));
+    }
+    let mut map = |expr| inserter.expr(expr);
     Ok(match statement {
         Statement::CreateTable { .. }
         | Statement::CreateIndex { .. }
@@ -154,15 +215,15 @@ fn map_statement(statement: Statement, map: &dyn Fn(Expr) -> Result<Expr>) -> Re
             rows,
             returning,
         } => {
-            let rows = rows.into_iter().map(|row| map_all(row, map));
+            let rows = rows.into_iter().map(|row| map_list(row, &mut map));
             Statement::Insert {
                 table,
                 columns,
                 rows: rows.collect::<Result<_>>()?,
-                returning: map_items(returning, map)?,
+                returning: map_items(returning, &mut map)?,
             }
         }
-        Statement::Select(select) => Statement::Select(Box::new(map_select(*select, map)?)),
+        Statement::Select(_) => unreachable!("this is above"),
         Statement::Update {
             table,
             changes,
@@ -174,8 +235,8 @@ fn map_statement(statement: Statement, map: &dyn Fn(Expr) -> Result<Expr>) -> Re
             Statement::Update {
                 table,
                 changes: changes.collect::<Result<_>>()?,
-                filter: filter.map(map).transpose()?,
-                returning: map_items(returning, map)?,
+                filter: filter.map(&mut map).transpose()?,
+                returning: map_items(returning, &mut map)?,
             }
         }
         Statement::Delete {
@@ -184,45 +245,11 @@ fn map_statement(statement: Statement, map: &dyn Fn(Expr) -> Result<Expr>) -> Re
             returning,
         } => Statement::Delete {
             table,
-            filter: filter.map(map).transpose()?,
-            returning: map_items(returning, map)?,
+            filter: filter.map(&mut map).transpose()?,
+            returning: map_items(returning, &mut map)?,
         },
         Statement::Explain(statement) => {
-            Statement::Explain(Box::new(map_statement(*statement, map)?))
+            Statement::Explain(Box::new(insert_into_statement(*statement, values)?))
         }
     })
-}
-
-fn map_select(mut select: Select, map: &dyn Fn(Expr) -> Result<Expr>) -> Result<Select> {
-    select.items = map_items(select.items, map)?;
-    for joined in &mut select.tables {
-        let condition = std::mem::replace(&mut joined.condition, JoinCondition::None);
-        joined.condition = match condition {
-            JoinCondition::On(condition) => JoinCondition::On(map(condition)?),
-            other => other,
-        };
-    }
-    let order = select.order.into_iter().map(|mut order| {
-        order.expr = map(order.expr)?;
-        Ok(order)
-    });
-    select.order = order.collect::<Result<_>>()?;
-    select.group = map_all(select.group, map)?;
-    select.filter = select.filter.map(map).transpose()?;
-    select.group_filter = select.group_filter.map(map).transpose()?;
-    select.limit = select.limit.map(map).transpose()?;
-    select.offset = select.offset.map(map).transpose()?;
-    Ok(select)
-}
-
-fn map_items(items: Vec<Item>, map: &dyn Fn(Expr) -> Result<Expr>) -> Result<Vec<Item>> {
-    let items = items.into_iter().map(|item| match item {
-        Item::All(table) => Ok(Item::All(table)),
-        Item::Expr(expr, name) => Ok(Item::Expr(map(expr)?, name)),
-    });
-    items.collect()
-}
-
-fn map_all(exprs: Vec<Expr>, map: &dyn Fn(Expr) -> Result<Expr>) -> Result<Vec<Expr>> {
-    exprs.into_iter().map(map).collect()
 }

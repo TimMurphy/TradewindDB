@@ -4,11 +4,26 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 
 use crate::error::{Error, Result};
-use crate::sql::ast::{Aggregate, CompareOp, Expr, Function, Name, Operator, Summary};
+use crate::sql::ast::{
+    Aggregate, CompareOp, Expr, Function, Kind, Name, Operator, Subquery, Summary,
+};
 use crate::value::{DataType, Value};
 
 /// Finds the place and type of a column.
-pub type Resolve<'r> = dyn Fn(&Name) -> Result<(usize, DataType)> + 'r;
+pub type Resolve<'r> = dyn Fn(&Name) -> Result<(usize, ExprType)> + 'r;
+
+/// Runs the subqueries of an expression while that is evaluated.
+pub trait Runner {
+    /// The value of a subquery for a row of the query around it.
+    fn run(&mut self, subquery: &Subquery<usize>, row: &[Value]) -> Result<Value>;
+}
+
+/// For expressions that can't have any.
+impl Runner for () {
+    fn run(&mut self, _: &Subquery<usize>, _: &[Value]) -> Result<Value> {
+        unreachable!("there is no subquery here")
+    }
+}
 
 /// An expression's type, or `None` if it is always `NULL`.
 pub type ExprType = Option<DataType>;
@@ -55,7 +70,7 @@ pub fn bind_with_aggregates(expr: Expr, resolve: &Resolve) -> Result<(Expr<usize
         },
     )?;
     let data_type = match column_type {
-        Some(data_type) => Some(data_type),
+        Some(data_type) => data_type,
         None => type_of(&bound, &types)?,
     };
     Ok((bound, data_type))
@@ -112,6 +127,14 @@ fn type_of(expr: &Expr<usize>, types: &[ExprType]) -> Result<ExprType> {
             }
             Some(data_type)
         }
+        Expr::Subquery(subquery) => match subquery.kind {
+            Kind::Exists => boolean,
+            Kind::Value => subquery.query.data_type,
+            Kind::In => {
+                check_comparable(types[0], subquery.query.data_type)?;
+                boolean
+            }
+        },
         Expr::Call(function, _) => type_of_call(*function, types)?,
         Expr::Aggregate(aggregate) => type_of_aggregate(aggregate, types)?,
         Expr::Like { escape, .. } => {
@@ -242,17 +265,21 @@ fn unify(common: &mut ExprType, other: ExprType, what: &str) -> Result<()> {
     }
 }
 
-/// Whether an expression has the same value for every row.
+/// Whether an expression has the same value for every row, and can be evaluated
+/// without running a subquery.
 pub fn is_constant(expr: &Expr<usize>) -> bool {
-    let mut constant = !matches!(expr, Expr::Column(_) | Expr::Aggregate(_));
+    let mut constant = !matches!(
+        expr,
+        Expr::Column(_) | Expr::Aggregate(_) | Expr::Subquery(_)
+    );
     expr.for_each_child(&mut |operand| constant = constant && is_constant(operand));
     constant
 }
 
 /// Evaluates a bound expression for a row, which must have the columns that
 /// the expression was bound to.
-pub fn evaluate(expr: &Expr<usize>, row: &[Value]) -> Result<Value> {
-    value(expr, row).map(Cow::into_owned)
+pub fn evaluate(expr: &Expr<usize>, row: &[Value], runner: &mut dyn Runner) -> Result<Value> {
+    value(expr, row, runner).map(Cow::into_owned)
 }
 
 /// Like [`evaluate`], but doesn't copy values that are there already.
@@ -260,55 +287,72 @@ pub fn evaluate(expr: &Expr<usize>, row: &[Value]) -> Result<Value> {
 /// Each kind of expression has a function of its own, because without
 /// optimizations, a function takes as much of the stack as all of its branches
 /// together.
-pub fn value<'a>(expr: &'a Expr<usize>, row: &'a [Value]) -> Result<Cow<'a, Value>> {
+pub fn value<'a>(
+    expr: &'a Expr<usize>,
+    row: &'a [Value],
+    runner: &mut dyn Runner,
+) -> Result<Cow<'a, Value>> {
     match expr {
         Expr::Literal(value) => Ok(Cow::Borrowed(value)),
         Expr::Column(index) => Ok(Cow::Borrowed(&row[*index])),
-        Expr::Calculate(first, rest) => calculate_all(first, rest, row),
-        Expr::Call(Function::Coalesce, arguments) => coalesce(arguments, row),
-        Expr::Call(function, arguments) => call(*function, arguments, row).map(Cow::Owned),
+        Expr::Calculate(first, rest) => calculate_all(first, rest, row, runner),
+        Expr::Call(Function::Coalesce, arguments) => coalesce(arguments, row, runner),
+        Expr::Call(function, arguments) => call(*function, arguments, row, runner).map(Cow::Owned),
         Expr::Case {
             operand,
             branches,
             otherwise,
-        } => case(operand.as_deref(), branches, otherwise.as_deref(), row),
-        Expr::Negate(operand) => negate(operand, row).map(Cow::Owned),
-        _ => truth_value(expr, row),
+        } => case(
+            operand.as_deref(),
+            branches,
+            otherwise.as_deref(),
+            row,
+            runner,
+        ),
+        Expr::Negate(operand) => negate(operand, row, runner).map(Cow::Owned),
+        Expr::Subquery(subquery) => runner.run(subquery, row).map(Cow::Owned),
+        _ => truth_value(expr, row, runner),
     }
 }
 
 /// The value of an expression that is always `BOOLEAN` or `NULL`.
-fn truth_value<'a>(expr: &'a Expr<usize>, row: &[Value]) -> Result<Cow<'a, Value>> {
+fn truth_value<'a>(
+    expr: &'a Expr<usize>,
+    row: &[Value],
+    runner: &mut dyn Runner,
+) -> Result<Cow<'a, Value>> {
     let truth = match expr {
-        Expr::IsNull { operand, negated } => is_null(operand, row)?.map(|null| null != *negated),
-        Expr::Compare(op, left, right) => compare(*op, left, right, row)?,
-        Expr::Not(operand) => truth(operand, row)?.map(|b| !b),
-        Expr::And(terms) => chain(terms, row, false)?,
-        Expr::Or(terms) => chain(terms, row, true)?,
+        Expr::IsNull { operand, negated } => {
+            is_null(operand, row, runner)?.map(|null| null != *negated)
+        }
+        Expr::Compare(op, left, right) => compare(*op, left, right, row, runner)?,
+        Expr::Not(operand) => truth(operand, row, runner)?.map(|b| !b),
+        Expr::And(terms) => chain(terms, row, runner, false)?,
+        Expr::Or(terms) => chain(terms, row, runner, true)?,
         Expr::In {
             operand,
             list,
             negated,
-        } => is_in(operand, list, row)?.map(|found| found != *negated),
+        } => is_in(operand, list, row, runner)?.map(|found| found != *negated),
         Expr::Between {
             operand,
             low,
             high,
             negated,
-        } => is_between(operand, low, high, row)?.map(|inside| inside != *negated),
+        } => is_between(operand, low, high, row, runner)?.map(|inside| inside != *negated),
         Expr::Like {
             operand,
             pattern,
             escape,
             negated,
-        } => like(operand, pattern, escape.as_deref(), row)?.map(|fits| fits != *negated),
+        } => like(operand, pattern, escape.as_deref(), row, runner)?.map(|fits| fits != *negated),
         _ => unreachable!("the caller takes care of the rest"),
     };
     Ok(Cow::Owned(truth.map_or(Value::Null, Value::Boolean)))
 }
 
-fn negate(operand: &Expr<usize>, row: &[Value]) -> Result<Value> {
-    Ok(match *value(operand, row)? {
+fn negate(operand: &Expr<usize>, row: &[Value], runner: &mut dyn Runner) -> Result<Value> {
+    Ok(match *value(operand, row, runner)? {
         Value::Integer(i) => {
             let negated = i.checked_neg();
             Value::Integer(negated.ok_or_else(|| out_of_range(format_args!("-({i})")))?)
@@ -317,8 +361,8 @@ fn negate(operand: &Expr<usize>, row: &[Value]) -> Result<Value> {
     })
 }
 
-fn is_null(operand: &Expr<usize>, row: &[Value]) -> Result<Option<bool>> {
-    Ok(Some(*value(operand, row)? == Value::Null))
+fn is_null(operand: &Expr<usize>, row: &[Value], runner: &mut dyn Runner) -> Result<Option<bool>> {
+    Ok(Some(*value(operand, row, runner)? == Value::Null))
 }
 
 fn compare(
@@ -326,9 +370,10 @@ fn compare(
     left: &Expr<usize>,
     right: &Expr<usize>,
     row: &[Value],
+    runner: &mut dyn Runner,
 ) -> Result<Option<bool>> {
-    let left = value(left, row)?;
-    let ordering = left.sql_cmp(&*value(right, row)?);
+    let left = value(left, row, runner)?;
+    let ordering = left.sql_cmp(&*value(right, row, runner)?);
     Ok(ordering.map(|ordering| matches(op, ordering)))
 }
 
@@ -336,18 +381,23 @@ fn calculate_all<'a>(
     first: &'a Expr<usize>,
     rest: &[(Operator, Expr<usize>)],
     row: &'a [Value],
+    runner: &mut dyn Runner,
 ) -> Result<Cow<'a, Value>> {
-    let mut result = value(first, row)?;
+    let mut result = value(first, row, runner)?;
     for (operator, operand) in rest {
-        let operand = value(operand, row)?;
+        let operand = value(operand, row, runner)?;
         result = Cow::Owned(calculate(*operator, result, &operand)?);
     }
     Ok(result)
 }
 
-fn coalesce<'a>(arguments: &'a [Expr<usize>], row: &'a [Value]) -> Result<Cow<'a, Value>> {
+fn coalesce<'a>(
+    arguments: &'a [Expr<usize>],
+    row: &'a [Value],
+    runner: &mut dyn Runner,
+) -> Result<Cow<'a, Value>> {
     for argument in arguments {
-        let value = value(argument, row)?;
+        let value = value(argument, row, runner)?;
         if *value != Value::Null {
             return Ok(value);
         }
@@ -355,11 +405,16 @@ fn coalesce<'a>(arguments: &'a [Expr<usize>], row: &'a [Value]) -> Result<Cow<'a
     Ok(Cow::Owned(Value::Null))
 }
 
-fn is_in(operand: &Expr<usize>, list: &[Expr<usize>], row: &[Value]) -> Result<Option<bool>> {
-    let operand = value(operand, row)?;
+fn is_in(
+    operand: &Expr<usize>,
+    list: &[Expr<usize>],
+    row: &[Value],
+    runner: &mut dyn Runner,
+) -> Result<Option<bool>> {
+    let operand = value(operand, row, runner)?;
     let mut found = Some(false);
     for other in list {
-        match operand.sql_cmp(&*value(other, row)?) {
+        match operand.sql_cmp(&*value(other, row, runner)?) {
             Some(Ordering::Equal) => return Ok(Some(true)),
             Some(_) => {}
             None => found = None,
@@ -373,10 +428,15 @@ fn is_between(
     low: &Expr<usize>,
     high: &Expr<usize>,
     row: &[Value],
+    runner: &mut dyn Runner,
 ) -> Result<Option<bool>> {
-    let operand = value(operand, row)?;
-    let above = operand.sql_cmp(&*value(low, row)?).map(Ordering::is_ge);
-    let below = operand.sql_cmp(&*value(high, row)?).map(Ordering::is_le);
+    let operand = value(operand, row, runner)?;
+    let above = operand
+        .sql_cmp(&*value(low, row, runner)?)
+        .map(Ordering::is_ge);
+    let below = operand
+        .sql_cmp(&*value(high, row, runner)?)
+        .map(Ordering::is_le);
     Ok(match (above, below) {
         (Some(false), _) | (_, Some(false)) => Some(false),
         (Some(true), Some(true)) => Some(true),
@@ -389,10 +449,13 @@ fn like(
     pattern: &Expr<usize>,
     escape: Option<&Expr<usize>>,
     row: &[Value],
+    runner: &mut dyn Runner,
 ) -> Result<Option<bool>> {
-    let operand = value(operand, row)?;
-    let pattern = value(pattern, row)?;
-    let escape = escape.map(|escape| value(escape, row)).transpose()?;
+    let operand = value(operand, row, runner)?;
+    let pattern = value(pattern, row, runner)?;
+    let escape = escape
+        .map(|escape| value(escape, row, runner))
+        .transpose()?;
     let escape = match escape.as_deref() {
         None => None,
         Some(Value::Text(escape)) => Some(single_char(escape)?),
@@ -411,22 +474,25 @@ fn case<'a>(
     branches: &'a [(Expr<usize>, Expr<usize>)],
     otherwise: Option<&'a Expr<usize>>,
     row: &'a [Value],
+    runner: &mut dyn Runner,
 ) -> Result<Cow<'a, Value>> {
     let operand = match operand {
-        Some(operand) => Some(value(operand, row)?),
+        Some(operand) => Some(value(operand, row, runner)?),
         None => None,
     };
     for (condition, result) in branches {
         let applies = match &operand {
-            None => truth(condition, row)? == Some(true),
-            Some(operand) => operand.sql_cmp(&*value(condition, row)?) == Some(Ordering::Equal),
+            None => truth(condition, row, runner)? == Some(true),
+            Some(operand) => {
+                operand.sql_cmp(&*value(condition, row, runner)?) == Some(Ordering::Equal)
+            }
         };
         if applies {
-            return value(result, row);
+            return value(result, row, runner);
         }
     }
     match otherwise {
-        Some(result) => value(result, row),
+        Some(result) => value(result, row, runner),
         None => Ok(Cow::Owned(Value::Null)),
     }
 }
@@ -478,10 +544,15 @@ fn calculate(operator: Operator, left: Cow<Value>, right: &Value) -> Result<Valu
 }
 
 /// Calls any function but `COALESCE`. All of these give `NULL` for a `NULL`.
-fn call(function: Function, arguments: &[Expr<usize>], row: &[Value]) -> Result<Value> {
+fn call(
+    function: Function,
+    arguments: &[Expr<usize>],
+    row: &[Value],
+    runner: &mut dyn Runner,
+) -> Result<Value> {
     let mut values = Vec::with_capacity(arguments.len());
     for argument in arguments {
-        values.push(value(argument, row)?);
+        values.push(value(argument, row, runner)?);
     }
     apply(function, &values)
 }
@@ -602,8 +673,8 @@ fn is_like(text: &str, pattern: &[Part]) -> bool {
 }
 
 /// Evaluates a condition. `None` stands for unknown.
-pub fn truth(expr: &Expr<usize>, row: &[Value]) -> Result<Option<bool>> {
-    Ok(match *value(expr, row)? {
+pub fn truth(expr: &Expr<usize>, row: &[Value], runner: &mut dyn Runner) -> Result<Option<bool>> {
+    Ok(match *value(expr, row, runner)? {
         Value::Boolean(b) => Some(b),
         _ => None,
     })
@@ -611,12 +682,12 @@ pub fn truth(expr: &Expr<usize>, row: &[Value]) -> Result<Option<bool>> {
 
 /// Whether a condition is true. Unlike [`truth`], this doesn't go on after a term
 /// that is unknown, which makes no difference for rows that are kept only then.
-pub fn is_true(expr: &Expr<usize>, row: &[Value]) -> Result<bool> {
+pub fn is_true(expr: &Expr<usize>, row: &[Value], runner: &mut dyn Runner) -> Result<bool> {
     let Expr::And(terms) = expr else {
-        return Ok(truth(expr, row)? == Some(true));
+        return Ok(truth(expr, row, runner)? == Some(true));
     };
     for term in terms {
-        if !is_true(term, row)? {
+        if !is_true(term, row, runner)? {
             return Ok(false);
         }
     }
@@ -625,10 +696,15 @@ pub fn is_true(expr: &Expr<usize>, row: &[Value]) -> Result<bool> {
 
 /// Evaluates AND or OR. One term equal to `decisive` (false for AND, true for
 /// OR) settles the result; otherwise one unknown term makes it unknown.
-fn chain(terms: &[Expr<usize>], row: &[Value], decisive: bool) -> Result<Option<bool>> {
+fn chain(
+    terms: &[Expr<usize>],
+    row: &[Value],
+    runner: &mut dyn Runner,
+    decisive: bool,
+) -> Result<Option<bool>> {
     let mut result = Some(!decisive);
     for term in terms {
-        match truth(term, row)? {
+        match truth(term, row, runner)? {
             Some(b) if b == decisive => return Ok(Some(decisive)),
             Some(_) => {}
             None => result = None,

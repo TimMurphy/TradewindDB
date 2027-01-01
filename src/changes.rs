@@ -716,6 +716,9 @@ impl FoundRows {
     }
 }
 
+/// Is given each row that is found, and decides whether to go on.
+pub type Found<'f> = dyn FnMut(&mut Pager, Vec<Value>) -> Result<ControlFlow<()>> + 'f;
+
 /// Reads rows in the order of an index, without those that the transaction has
 /// changed. Returns `false` if it stopped because it has looked at `most`
 /// entries, rather than because `found` said so or there are no more.
@@ -725,7 +728,7 @@ pub fn read_in_order(
     table: TableId,
     part: &Ordered,
     mut most: u64,
-    found: &mut dyn FnMut(Vec<Value>) -> Result<ControlFlow<()>>,
+    found: &mut Found,
 ) -> Result<bool> {
     let TableId::Stored(root) = table else {
         return Ok(true);
@@ -758,7 +761,7 @@ pub fn read_in_order(
         if index.entry(&row, id)?.0 != key {
             return Err(disagrees());
         }
-        if found(row)?.is_break() {
+        if found(pager, row)?.is_break() {
             return Ok(true);
         }
     }
