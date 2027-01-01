@@ -309,29 +309,6 @@ fn readers_and_writers_take_turns() {
     assert_eq!(count(&mut db), Value::Integer(2000 - writes));
 }
 
-/// It isn't upgraded, which would change it.
-#[test]
-fn old_files_that_cannot_be_written_are_read() {
-    let folder = TempFolder::new("old");
-    let path = folder.file("a");
-    std::fs::write(&path, include_bytes!("data/version-5")).unwrap();
-    set_writable(&path, false);
-    if can_write_anyway(&path) {
-        return;
-    }
-    let mut db = read_only().open(&path).unwrap();
-    let names: Vec<_> = db.tables().unwrap().into_iter().map(|t| t.name).collect();
-    assert_eq!(names, ["ports", "ships"]);
-    db.execute("SELECT * FROM ports JOIN ships ON port = ports.id")
-        .unwrap();
-    assert_eq!(db.check().unwrap(), []);
-    drop(db);
-    assert_eq!(
-        std::fs::read(&path).unwrap(),
-        include_bytes!("data/version-5")
-    );
-}
-
 /// On a read-only file system, the file may be writable, but not the directory.
 #[cfg(unix)]
 #[test]

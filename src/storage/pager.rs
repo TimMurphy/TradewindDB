@@ -34,12 +34,8 @@ pub type Page = [u8; PAGE_SIZE];
 pub type PageNo = u32;
 
 pub const MAGIC: &[u8; 8] = b"TRADEWND";
-const VERSION: u32 = 9;
-/// The oldest version that can still be opened. It has zeros in place of the
-/// fields that were added in version 3. Version 4 added the second log,
-/// version 5 indexes, version 6 large values, version 7 numbers for tables,
-/// version 8 rules for rows, and version 9 whole trees in the list of free pages.
-const OLDEST_VERSION: u32 = 2;
+/// The version of the file format.
+const VERSION: u32 = 1;
 
 /// How much memory each step of a query can use before it uses a file.
 pub const MEMORY: usize = 16 << 20;
@@ -100,12 +96,7 @@ impl Header {
             return Err(Error::corrupt("this is not a TradewindDB file"));
         }
         let field = |i: usize| read_u32(page, 8 + i * 4);
-        if field(0) == 1 {
-            return Err(Error::corrupt(
-                "it was made by an early version of TradewindDB, and has to be recreated",
-            ));
-        }
-        if !(OLDEST_VERSION..=VERSION).contains(&field(0)) {
+        if field(0) != VERSION {
             return Err(Error::corrupt(format!(
                 "format version {} is not supported",
                 field(0)
@@ -269,12 +260,9 @@ impl Pager {
             closed: true,
         };
         if pager.disk.try_lock(Lock::Open, LockKind::Exclusive)? {
-            // An older version may have it open. It doesn't know about the lock
-            // folder, and keeps the main file locked. Once the file has this
-            // version's format, older ones refuse it, but one could still
-            // create a database in an empty file.
-            // Somebody who can't write to it may be finding out just now whether anybody
-            // has it open, which takes no time.
+            // Somebody who can't write to it may have it open, and then keeps the main file
+            // locked. Or they may be finding out just now whether anybody has it open, which
+            // takes no time.
             let mut locked = pager.disk.try_lock(Lock::Main, LockKind::Exclusive);
             for _ in 0..10 {
                 if !matches!(locked, Ok(false)) {
@@ -288,9 +276,7 @@ impl Pager {
                 Ok(false) => Err(Error::Locked),
                 Err(e) => Err(e.into()),
             };
-            if result.is_err() || !pager.new {
-                pager.disk.unlock(Lock::Main);
-            }
+            pager.disk.unlock(Lock::Main);
             if let Err(e) = result {
                 pager.disk.remove_folder();
                 return Err(e);
@@ -344,12 +330,6 @@ impl Pager {
         } else {
             let main = Header::decode(&page)?;
             self.wal = Wal::recover(disk, Some(main.id))?;
-            if read_u32(&page, 8) != VERSION && disk.can_write() {
-                // Before anything else, because an older program wouldn't
-                // notice a second log, or keep indexes up to date.
-                disk.write(FileId::Main, 0, &main.encode()[..])?;
-                disk.sync(FileId::Main)?;
-            }
             let last = self.wal.last_commit();
             if let Place::Gone(log) = self.wal.read(disk, 0, last, &mut page)? {
                 return Err(damaged(disk, LOGS[log]));
@@ -1135,7 +1115,6 @@ impl Pager {
             return Err(e);
         }
         self.new = false;
-        self.disk.unlock(Lock::Main);
         let header = self.header;
         let published = self.wal.publish(self.disk.as_mut(), |state| {
             state.header = header;
@@ -1407,9 +1386,6 @@ impl Pager {
         let last = self.disk.try_lock(Lock::Open, LockKind::Exclusive)?;
         let mut result = self.check_usable();
         if last {
-            if self.new {
-                self.disk.unlock(Lock::Main);
-            }
             if result.is_ok() && !self.new {
                 result = self.remove_logs();
             }

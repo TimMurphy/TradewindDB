@@ -36,10 +36,8 @@
 //! had when the view was created, with `NULL`, its position, its name then, and whether
 //! the view uses it. For a view that it uses, there is a row with `NULL` and `FALSE`.
 //!
-//! The row with the key 0 has the last number that was given. Before version 7
-//! of the format, there were no numbers, and tables and indexes from then have
-//! their root page as their number. It is left out whenever the two are the same.
-//! Before version 6, the row of an index didn't say whether it is the primary key.
+//! The row with the key 0 has the last number that was given. It is there as soon as
+//! there is anything else.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -183,8 +181,7 @@ pub struct Index {
     /// The positions of its columns in the table.
     pub columns: Vec<usize>,
     pub unique: bool,
-    /// Whether it belongs to the primary key. Isn't known if an older version has
-    /// created the table, and then this is `false`.
+    /// Whether it belongs to the primary key.
     pub primary: bool,
     pub build: Build,
     /// The key of its first row in the catalog.
@@ -658,22 +655,26 @@ impl Catalog {
         let mut views: Vec<StoredView> = Vec::new();
         // The key after the last row that belongs to a table or view.
         let mut end = 0;
+        let mut last_number = 0;
         let root = pager.catalog_root();
         let mut cursor = Cursor::<u64>::new(pager, root)?;
         while let Some((key, entry)) = cursor.next(pager)? {
             match row::decode(entry)?.as_slice() {
-                [Value::Integer(_)] if key == LAST_NUMBER => {}
-                [Value::Text(name), Value::Integer(roots), number @ ..]
-                    if matches!(number, [] | [Value::Integer(_)]) =>
-                {
+                [Value::Integer(last)] if key == LAST_NUMBER => {
+                    last_number = decode_number(*last)?;
+                }
+                [
+                    Value::Text(name),
+                    Value::Integer(roots),
+                    Value::Integer(number),
+                ] => {
                     let roots = roots.cast_unsigned();
-                    let root = roots as PageNo;
-                    let number = decode_number(number, root)?;
+                    let number = decode_number(*number)?;
                     tables.push(Table {
                         name: name.clone(),
                         id: TableId::Stored(number),
                         number,
-                        root,
+                        root: roots as PageNo,
                         columns: Vec::new(),
                         indexes: Vec::new(),
                         checks: Vec::new(),
@@ -785,24 +786,19 @@ impl Catalog {
                     Value::Integer(root),
                     Value::Boolean(unique),
                     build,
-                    rest @ ..,
+                    Value::Boolean(primary),
+                    Value::Integer(number),
                 ] => {
-                    let (primary, number) = match rest {
-                        [] => (false, rest),
-                        [Value::Boolean(primary), number @ ..] => (*primary, number),
-                        _ => return Err(damaged()),
-                    };
-                    let root = decode_root(*root)?;
                     let index = Index {
                         name: match name {
                             Value::Text(name) => Some(name.clone()),
                             _ => None,
                         },
-                        number: decode_number(number, root)?,
-                        root,
+                        number: decode_number(*number)?,
+                        root: decode_root(*root)?,
                         columns: Vec::new(),
                         unique: *unique,
-                        primary,
+                        primary: *primary,
                         build: Build::decode(build)?,
                         key,
                         dropped: false,
@@ -874,6 +870,10 @@ impl Catalog {
                 return Err(damaged());
             }
             views_by_name.insert(view.name.clone(), Arc::new(view));
+        }
+        if numbers.iter().any(|&number| number > last_number) {
+            // New ones could get a number that is there already.
+            return Err(damaged());
         }
         Ok(Catalog {
             tables: by_name,
@@ -1983,15 +1983,9 @@ fn check_identity(columns: &[Column]) -> Result<()> {
 }
 
 /// Makes sure that the definition of a table fits in the catalog. Its number and
-/// root page may not be known yet, but any take up the same space, unless they
-/// are equal.
+/// root page may not be known yet, but any take up the same space.
 fn check_table(table: &Table) -> Result<()> {
-    let table = Table {
-        number: 1,
-        root: 0,
-        ..table.clone()
-    };
-    let entries = encode_table(&table, 0)?;
+    let entries = encode_table(table, 0)?;
     entries.iter().try_for_each(|entry| check_entry(entry))
 }
 
@@ -2004,12 +1998,7 @@ fn check_entry(entry: &[u8]) -> Result<()> {
 }
 
 fn check_index(index: &Index) -> Result<()> {
-    let index = Index {
-        number: 1,
-        root: 0,
-        ..index.clone()
-    };
-    check_entry(&encode_index(0, &index, index.build)?)
+    check_entry(&encode_index(0, index, index.build)?)
 }
 
 /// The error for a transaction that needs a table as it was in its snapshot.
@@ -2023,10 +2012,8 @@ fn new_number(pager: &mut Pager) -> Result<u32> {
     let last = btree::get(pager, root, &LAST_NUMBER)?;
     let last = last.map(row::decode).transpose()?;
     let old = match last.as_deref() {
-        // What is there has its root page as its number, and no number has been
-        // given yet.
-        None => pager.page_count(),
-        Some([Value::Integer(last)]) => u32::try_from(*last).map_err(|_| damaged())?,
+        None => 0,
+        Some([Value::Integer(last)]) => decode_number(*last)?,
         Some(_) => return Err(damaged()),
     };
     let new = old.checked_add(1).ok_or_else(|| {
@@ -2040,20 +2027,10 @@ fn new_number(pager: &mut Pager) -> Result<u32> {
     Ok(new)
 }
 
-/// The value for a number in the row of something with this root page, or none.
-fn encode_number(number: u32, root: PageNo) -> Option<Value> {
-    (number != root).then_some(Value::Integer(i64::from(number)))
-}
-
-fn decode_number(value: &[Value], root: PageNo) -> Result<u32> {
-    let number = match value {
-        [] => root,
-        [Value::Integer(number)] => u32::try_from(*number).map_err(|_| damaged())?,
-        _ => return Err(damaged()),
-    };
-    match number {
-        CATALOG => Err(damaged()),
-        _ => Ok(number),
+fn decode_number(number: i64) -> Result<u32> {
+    match u32::try_from(number) {
+        Ok(CATALOG) | Err(_) => Err(damaged()),
+        Ok(number) => Ok(number),
     }
 }
 
@@ -2083,15 +2060,13 @@ pub fn read_last_number(pager: &mut Pager, table: &Table) -> Result<i64> {
 
 /// The first row of the catalog that defines a table.
 fn encode_name(table: &Table) -> Result<Vec<u8>> {
-    // Both are in one number, so that the entry always has the same length. Older
-    // versions have a 0 in the upper half.
+    // Both are in one number, so that the entry always has the same length.
     let roots = u64::from(table.values) << 32 | u64::from(table.root);
-    let mut values = vec![
+    row::encode(&[
         Value::Text(table.name.clone()),
         Value::Integer(roots.cast_signed()),
-    ];
-    values.extend(encode_number(table.number, table.root));
-    row::encode(&values)
+        Value::Integer(i64::from(table.number)),
+    ])
 }
 
 /// The rows of the catalog that define a table. `last` is the last number that a
@@ -2277,16 +2252,15 @@ const MAX_PIECE: usize = 500;
 /// The first of the rows of the catalog that define an index. `table` is the
 /// number of its table.
 fn encode_index(table: u32, index: &Index, build: Build) -> Result<Vec<u8>> {
-    let mut values = vec![
+    row::encode(&[
         index.name.clone().map_or(Value::Null, Value::Text),
         Value::Integer(i64::from(table)),
         Value::Integer(i64::from(index.root)),
         Value::Boolean(index.unique),
         build.encode(),
         Value::Boolean(index.primary),
-    ];
-    values.extend(encode_number(index.number, index.root));
-    row::encode(&values)
+        Value::Integer(i64::from(index.number)),
+    ])
 }
 
 /// Gives a table that has a number a root page, and adds it to the catalog in the
@@ -2419,17 +2393,6 @@ pub fn replace_index(pager: &mut Pager, table: &Table, number: u32, new: &Index)
     )
 }
 
-/// Entries from before version 7 can become longer in a copy, which adds their numbers.
-fn check_copied(name: &str, entry: Vec<u8>) -> Result<Vec<u8>> {
-    let too_long = || {
-        Error::Limit(format!(
-            "the name '{name}' is too long for a compact database; rename it first"
-        ))
-    };
-    btree::check_size(&entry).map_err(|_| too_long())?;
-    Ok(entry)
-}
-
 /// Copies all trees to the compact copy that the pager makes, and returns the root page of
 /// the catalog there. `catalog` is as of the pager's snapshot.
 pub fn copy(pager: &mut Pager, catalog: &Catalog) -> Result<PageNo> {
@@ -2444,34 +2407,21 @@ pub fn copy(pager: &mut Pager, catalog: &Catalog) -> Result<PageNo> {
             },
             ..table.clone()
         };
-        changed.insert(table.key, check_copied(&table.name, encode_name(&copy)?)?);
+        changed.insert(table.key, encode_name(&copy)?);
         for index in &table.indexes {
             let root = bulk::copy::<Vec<u8>>(pager, index.root)?;
             let copy = Index {
                 root,
                 ..index.clone()
             };
-            let entry = encode_index(table.number, &copy, index.build)?;
-            let name = index.name.as_ref().unwrap_or(&table.name);
-            changed.insert(index.key, check_copied(name, entry)?);
+            changed.insert(index.key, encode_index(table.number, &copy, index.build)?);
         }
     }
     let root = pager.catalog_root();
-    if btree::get(pager, root, &LAST_NUMBER)?.is_none() {
-        // What is there has its old root page as its number, which the number of pages
-        // doesn't tell any more.
-        let last = Value::Integer(i64::from(pager.page_count()));
-        changed.insert(LAST_NUMBER, row::encode(&[last])?);
-    }
     let mut builder = Builder::new(pager)?;
     let mut cursor = Cursor::<u64>::new(pager, root)?;
     while let Some((key, entry)) = cursor.next(pager)? {
         let entry = entry.to_vec();
-        if key != LAST_NUMBER
-            && let Some(number) = changed.remove(&LAST_NUMBER)
-        {
-            builder.add(pager, LAST_NUMBER, &number)?;
-        }
         builder.add(pager, key, changed.get(&key).unwrap_or(&entry))?;
     }
     builder.finish(pager)
@@ -2620,12 +2570,21 @@ mod tests {
         pager
     }
 
-    /// Adds these rows to the catalog.
+    /// Adds these rows to the catalog. What they define has numbers up to 100.
     fn append(disk: &SimDisk, entries: &[Vec<u8>]) {
+        let last = row::encode(&[Value::Integer(100)]).unwrap();
+        change(disk, |pager, root| {
+            btree::replace(pager, root, &LAST_NUMBER, &last).unwrap();
+            changes::append(pager, root, entries).unwrap();
+        });
+    }
+
+    /// Changes the catalog, whose root page `change` gets.
+    fn change(disk: &SimDisk, change: impl FnOnce(&mut Pager, PageNo)) {
         let mut pager = open(disk);
         pager.start_writing().unwrap();
         let root = pager.catalog_root();
-        changes::append(&mut pager, root, entries).unwrap();
+        change(&mut pager, root);
         pager.schema_changed();
         pager.commit().unwrap();
         pager.close().unwrap();
@@ -2738,54 +2697,24 @@ mod tests {
         assert!(roots.len() < 10, "{roots:?}");
     }
 
-    /// Before version 7, there were no numbers.
+    /// Otherwise something new could get the number of what is there.
     #[test]
-    fn older_definitions_get_numbers() {
-        let disk = SimDisk::new();
-        let mut db = Database::open_on(Box::new(disk.clone())).unwrap();
-        let sql = "CREATE TABLE t (a INTEGER PRIMARY KEY, b TEXT)";
-        db.execute(sql).unwrap();
-        db.execute("CREATE INDEX i ON t (b)").unwrap();
-        db.execute("INSERT INTO t VALUES (1, 'one')").unwrap();
-        db.begin().unwrap();
-        db.pager.start_writing().unwrap();
-        let (catalog, pager) = (&db.catalog, &mut db.pager);
-        let root = pager.catalog_root();
-        btree::remove(pager, root, &LAST_NUMBER).unwrap();
-        let table = catalog.table("t").unwrap();
-        let old_table = Table {
-            number: table.root,
-            ..Table::clone(table)
-        };
-        let entry = encode_name(&old_table).unwrap();
-        btree::replace(pager, root, &table.key, &entry).unwrap();
-        for index in &table.indexes {
-            let old = Index {
-                number: index.root,
-                ..index.clone()
-            };
-            let entry = encode_index(table.root, &old, Build::Finished).unwrap();
-            btree::replace(pager, root, &index.key, &entry).unwrap();
+    fn a_wrong_last_number_is_noticed() {
+        let (good, [a, b]) = disk_with_tables();
+        assert_eq!([a, b], [1, 2]);
+        let open = |disk: SimDisk| Database::open_on(Box::new(disk));
+        for (last, works) in [(3, true), (2, true), (1, false), (0, false), (-1, false)] {
+            let disk = good.fork();
+            let entry = row::encode(&[Value::Integer(last)]).unwrap();
+            change(&disk, |pager, root| {
+                btree::replace(pager, root, &LAST_NUMBER, &entry).unwrap();
+            });
+            assert_eq!(open(disk).is_ok(), works, "{last}");
         }
-        pager.schema_changed();
-        pager.commit().unwrap();
-
-        let old = definitions(&mut db);
-        assert_eq!(old.len(), 3);
-        assert!(
-            old.iter().all(|(_, number, root)| number == root),
-            "{old:?}"
-        );
-        db.execute("INSERT INTO t VALUES (2, 'two')").unwrap();
-        db.execute("DROP TABLE t").unwrap();
-        db.execute(sql).unwrap();
-        db.execute("CREATE INDEX i ON t (b)").unwrap();
-        let new = definitions(&mut db);
-        assert_eq!(new.len(), 3);
-        for (_, number, _) in new {
-            assert!(old.iter().all(|old| number != old.1 && number != old.2));
-        }
-        crate::changes::tests::check_indexes(&mut db);
+        change(&good, |pager, root| {
+            btree::remove(pager, root, &LAST_NUMBER).unwrap();
+        });
+        assert!(matches!(open(good), Err(Error::Corrupt(_))));
     }
 
     #[test]
@@ -2845,7 +2774,12 @@ mod tests {
         let fine = || table(vec![key(p, &[0, 0], &[0, 1])]);
         let mut without_name = fine();
         without_name.remove(2);
-        let other = row::encode(&[Value::Text("x".into()), Value::Integer(95)]).unwrap();
+        let other = [
+            Value::Text("x".into()),
+            Value::Integer(95),
+            Value::Integer(94),
+        ];
+        let other = row::encode(&other).unwrap();
         let mut in_other = fine();
         in_other.insert(3, other);
         let cases = [

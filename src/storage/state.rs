@@ -35,12 +35,8 @@ pub const MAGIC: &[u8; 8] = b"TRADEWST";
 
 /// Has to change with anything that sessions have to agree on: the files in the
 /// lock folder, when which lock is taken, the formats of the logs and of the
-/// main file, and what a commit has to keep up to date. The first version
-/// had its slots right after the magic bytes, and no number. From version 9 on,
-/// indexes can get other root pages. From version 10 on, another file can take the
-/// place of the main one while somebody waits to open the database, and from version 11
-/// on, the list of free pages can have whole trees.
-const VERSION: u32 = 11;
+/// main file, and what a commit has to keep up to date.
+const VERSION: u32 = 1;
 
 /// The magic bytes, the version, and a checksum of both.
 const START: usize = MAGIC.len() + 8;
@@ -63,8 +59,6 @@ pub enum LogStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct LogState {
     pub status: LogStatus,
-    /// The version of its format.
-    pub version: u32,
     pub generation: u64,
     /// The number of the last commit before it.
     pub start: u64,
@@ -158,7 +152,7 @@ impl State {
         ];
         for log in &self.logs {
             fields.extend([
-                u64::from(log.version) << 32 | u64::from(log.entry_synced) << 8 | log.status as u64,
+                u64::from(log.entry_synced) << 8 | log.status as u64,
                 log.generation,
                 log.start,
                 log.last_commit,
@@ -204,7 +198,7 @@ impl State {
         (synced.page_count, synced.catalog_root) = halves(next());
         (synced.first_free, synced.schema_version) = halves(next());
         for log in &mut state.logs {
-            let (version, flags) = halves(next());
+            let flags = next();
             *log = LogState {
                 status: match flags & 0xFF {
                     0 => LogStatus::Absent,
@@ -212,7 +206,6 @@ impl State {
                     2 => LogStatus::InUse,
                     _ => LogStatus::Retired,
                 },
-                version,
                 entry_synced: flags >> 8 != 0,
                 generation: next(),
                 start: next(),
@@ -328,7 +321,6 @@ mod tests {
                 LogState::default(),
                 LogState {
                     status: LogStatus::InUse,
-                    version: 2,
                     generation: 9,
                     start: 3,
                     last_commit: sequence,

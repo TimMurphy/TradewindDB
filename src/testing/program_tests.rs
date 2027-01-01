@@ -2278,25 +2278,6 @@ fn a_session_that_cannot_start_claims_nothing() {
     assert!(failed > 3, "{failed}");
 }
 
-/// An older version only looks at whether the file itself is locked.
-#[test]
-fn a_new_file_stays_locked_until_it_is_a_database() {
-    use crate::storage::disk::RealDisk;
-    use crate::storage::pager::Pager;
-    let name = format!("tradewind-new-{}.tradewind", std::process::id());
-    let path = std::env::temp_dir().join(name);
-    let _ = std::fs::remove_file(&path);
-    let is_locked = || std::fs::File::open(&path).unwrap().try_lock().is_err();
-    let pager = Pager::open(Box::new(RealDisk::open(&path).unwrap())).unwrap();
-    assert!(is_locked());
-    drop(pager);
-    assert!(!is_locked());
-    let db = Database::open(&path).unwrap();
-    assert!(!is_locked());
-    db.close().unwrap();
-    std::fs::remove_file(&path).unwrap();
-}
-
 /// Sessions of other versions may take locks, write files or keep indexes in
 /// another way, so they must not share a database with this one.
 #[test]
@@ -2309,13 +2290,10 @@ fn a_database_that_another_version_has_open_is_refused() {
     let mut state = vec![0; length];
     file.read(FileId::State, 0, &mut state).unwrap();
 
-    assert_eq!(state[..12], *b"TRADEWST\x0b\0\0\0");
-    // The first version had its slots where the version number is now.
-    let mut without_number = state.clone();
-    without_number.drain(8..16);
+    assert_eq!(state[..12], *b"TRADEWST\x01\0\0\0");
     let mut newer = state.clone();
     newer[8] += 1;
-    for other in [without_number, newer, state[..8].to_vec()] {
+    for other in [newer, state[..8].to_vec()] {
         file.truncate(FileId::State, 0).unwrap();
         file.write(FileId::State, 0, &other).unwrap();
         let result = Database::open_on(Box::new(disk.program(None)));

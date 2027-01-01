@@ -110,7 +110,7 @@ Many readers and writers can use a database at once, from threads of one program
 ### Steps
 
 1. Transactions hold rows, and replay them at commit. Done.
-2. The new log format, with two logs, reading of earlier states, and recovery. Done.
+2. The log format, with two logs, reading of earlier states, and recovery. Done.
 3. A simulated disk with several programs, locks, kills and repeatable random interleaving. Done.
 4. The lock folder, and opening, closing and cleaning up after a killed program. Done.
 5. Waiting for rows, detecting circles, and `Conflict`. Done. From here on, a database can be opened more than once.
@@ -161,7 +161,6 @@ Tables can have primary keys and indexes, so that finding a few rows doesn't mea
 - The key of an entry is the values of its columns, encoded so that comparing the bytes gives the order of the values, with `NULL` first. The row's id follows, except in a unique index without a `NULL` among the values, where it is the entry's value.
 - A key can be at most 1,000 bytes, including the id. A row with a longer one is refused with an error.
 - The catalog has an entry for each index, with its name, table, root page, columns, whether it is unique, and how far it has been built.
-- The format version becomes 5. Older files are upgraded when they are opened, because an older program would change tables without their indexes.
 - The lock folder says which version of the engine uses it. A version that would understand it differently is refused, even if the database is open already.
 - An index that doesn't agree with its table is damage, and produces an error when that is noticed.
 
@@ -251,7 +250,7 @@ The library is safe and quick to use from a program.
 - **Shell:** lists tables and indexes, shows how a table was created, and prints results as a table or as CSV.
   - Its own commands start with a dot, and are on a line of their own between statements: `.tables`, `.indexes`, `.schema [table]`, `.mode csv`, `.mode table`, `.help` and `.quit`. The option `--csv` is the same as `.mode csv`.
   - As CSV, only rows are printed, after a line with the names of the columns. `NULL` is an empty field, and an empty text has quotes. As in PostgreSQL, a `NULL` in a result with only one column is therefore an empty line, which some programs skip. Prompts go to the error output. Values are printed as they are, without escaping control characters, because this is for other programs. These rows don't all have to fit in memory.
-  - `Database::tables` gives programs the same list. A statement that creates a table is made from its definition. It isn't saved which key is the primary one, so until the file format changes in milestone 9, that is shown as `NOT NULL` and `UNIQUE`.
+  - `Database::tables` gives programs the same list. A statement that creates a table is made from its definition. From milestone 9 on, it also says which key is the primary one.
 
 ### Steps
 
@@ -310,7 +309,7 @@ Measured on one Linux computer with an NVMe disk, with 200,000 rows in each tabl
 
 ## Milestone 9
 
-Rows can be large, and there are more types of values. This changes the file format, to version 6, which also saves which key of a table is the primary one. This milestone is done, and with it version 6: files from builds between its steps may not work in older ones of the same version. Later milestones raise the version again if they need to, and older files are upgraded when they are opened, as before.
+Rows can be large, and there are more types of values. The file also says which key of a table is the primary one. This milestone is done.
 
 ### Large rows
 
@@ -345,7 +344,7 @@ The limits, and how large rows are handled, are the same as in PostgreSQL, which
 
 ### Steps
 
-1. Format version 6, upgrading, and the trees for large values. Done.
+1. The trees for large values. Done.
 2. Compression. Done. It takes about 4 seconds for a gigabyte, and source code gets half as large.
 3. `REAL` and `CAST`. Done.
 4. `DECIMAL`, `AVG` and `ROUND`. Done.
@@ -423,7 +422,7 @@ The engine can be looked after and relied on, and is released as version 1.0.
 - To compare an index with its table, it adds up a hash of each entry on both sides, so that it needs no memory for them, and reads both in the order in which they are stored. Only if the sums differ does it look up each row to count what is missing.
 - If the catalog is damaged, the database can't be opened, and the error says so.
 - `REINDEX INDEX name` and `REINDEX TABLE name` build an index again, or all those of a table with the ones of its keys, one after the other. If one can't be built, it goes on with the rest before it fails. Like `CREATE INDEX`, this isn't allowed in a transaction, and others can go on. The new index is built beside the old one, which stays in use, and takes its place in the last commit. If that session is killed, the old index stays, and the unfinished one is removed like any other. If two rows turn out to have the same key in a unique index, because it was damaged, `REINDEX` fails with `Constraint`, and the old index stays.
-- While it is built, the new index has a name with upper-case letters, `REINDEX` and the number of the old one, which no statement can have. The number of an index stays the same when it is built again, and its root page changes. Versions from before that can't share a database with this one.
+- While it is built, the new index has a name with upper-case letters, `REINDEX` and the number of the old one, which no statement can have. The number of an index stays the same when it is built again, and its root page changes.
 - A damaged index or table can be dropped. Its pages are only freed if nothing is wrong with its whole tree, because otherwise some could belong to another one. If not, they are lost, which does no harm, until the database is compacted.
 
 Measured with a million rows and two indexes in a file of 145 MB: checking took 0.8 seconds.
@@ -435,7 +434,7 @@ Measured with a million rows and two indexes in a file of 145 MB: checking took 
 - `Database::compact`, or `.compact` in the shell, writes the database again without free pages, and with full pages in the order of the keys, so that the file gets as small as it can be. If anybody else has the database open, it fails with the error `InUse`. While it works, others wait to open it.
 - The new file is written in the lock folder and synced, and then takes the place of the old one in one step by renaming it. If that is interrupted at any point, there is either the old database or the new one, whole. What is left of an unfinished one is removed by the next to open the database. It needs as much free disk space as the new file.
 - On Unix, the new file must be able to have the same owner, group and permissions as the old one, or compacting fails and changes nothing. Access control lists are neither copied nor noticed, because the standard library knows nothing of them.
-- A session that waits for its turn to open the database opens the main file again once it has it, because it may have been replaced meanwhile. Versions from before this, which weren't released, don't. They can't have a database open together with this one, but one that waits just while the database is compacted and closed would still use the old file.
+- A session that waits for its turn to open the database opens the main file again once it has it, because it may have been replaced meanwhile.
 - If the files can't be read again after that, the session fails until it is closed, and gives up the lock folder at once, so that others don't go on with what was known about the old file.
 - Neither is allowed in a transaction. A database that is damaged isn't compacted, and stays as it was.
 
@@ -455,8 +454,8 @@ Measured with 250,000 rows of three columns and two indexes: writing 13 MB of SQ
 
 - `Options` opens a database with other settings than `Database::open`: `Options::new().cache_size(bytes).open(path)`. They are only for that session, and not saved in the file. Any size is accepted, also 0.
 - `cache_size` is how much of the file is kept in memory once it has been read, 16 MiB by default. `log_size` is how large a log gets before it is copied to the file, 4 MiB. Each session goes by its own after its commits. `statement_memory` is how much a step of a query uses before it needs a temporary file, 16 MiB.
-- `read_only` makes everything that would change the database fail with the error `ReadOnly`, or abort the transaction that it is in. The shell has `--read-only` for it. The database has to exist. The session still takes part in everything that sessions do together: it can recover the database, upgrade an old file, copy a log, and remove the files at the end.
-- If the program can't write to the file or its directory, which also is the case on a read-only file system or a full disk, `read_only` still works, in another way: there is no lock folder, and the session keeps the main file locked as the oldest versions did. Any number of these sessions can have the database open, but whoever wants to write gets the error `Locked` meanwhile. Others who open it with `read_only` then do it in this way too, even if they could write. Nothing is changed, and an old file isn't upgraded. What would be in temporary files is in memory.
+- `read_only` makes everything that would change the database fail with the error `ReadOnly`, or abort the transaction that it is in. The shell has `--read-only` for it. The database has to exist. The session still takes part in everything that sessions do together: it can recover the database, copy a log, and remove the files at the end.
+- If the program can't write to the file or its directory, which also is the case on a read-only file system or a full disk, `read_only` still works, in another way: there is no lock folder, and the session keeps the main file locked. Any number of these sessions can have the database open, but whoever wants to write gets the error `Locked` meanwhile. Others who open it with `read_only` then do it in this way too, even if they could write. Nothing is changed. What would be in temporary files is in memory.
 - This needs a database that was closed properly. If there is a log or a lock folder, somebody may be writing, or the logs have to be recovered first, so opening it fails and says why.
 
 ### Speed
@@ -471,7 +470,7 @@ Measured with a million rows on the same computer: building a unique index on ra
 
 - [docs/guide.md](docs/guide.md) is the guide to the library and the shell, [docs/sql.md](docs/sql.md) describes all of the SQL, and [docs/format.md](docs/format.md) the format of the file and of the logs. The README only says what TradewindDB is, and leads to them.
 - The examples are run as tests. Those in Rust are in a test that runs them all as one program, and fails if the guide or the README has one that isn't in it. Those in SQL are run in the shell, whose output has to be what the document says.
-- A test has a reader of files that shares nothing with the engine, and only follows the document about the format. It compares a new file, and one of version 9 that was saved, with what the engine says. The saved file has to stay as it is. Each later version of the format gets another.
+- A test has a reader of files that shares nothing with the engine, and only follows the document about the format. It compares a new file, and one of version 1 that was saved, with what the engine says. The saved file has to stay as it is. Each later version of the format gets another.
 - Every public item has documentation, and the compiler warns if one doesn't.
 
 ### Promises
@@ -509,13 +508,13 @@ These aren't planned in detail, and may never come: a server, recursive `WITH`, 
 - By convention, the name of a database file ends in `.tradewind`. This isn't enforced.
 - A database is one file of 4,096-byte pages, with up to two more files for the write-ahead logs while it is in use. Integers are little-endian.
 - Page 0 is the header: magic bytes, format version, page size, page count, the root page of the catalog, a random id that every checkpoint changes, a checksum, the first free page, and a counter that changes with every table definition. A file with the wrong magic, version or page size is refused.
-- The format version is 9. Files of versions 2 to 8 can still be opened, and are upgraded at once, because an older program wouldn't notice the second log, keep indexes up to date, find large values, know the numbers of tables, follow the rules for rows, or understand free trees. Files of version 1 are refused with advice to recreate them.
+- The format version is 1. Files of any other version are refused, and left as they are.
 - Every page has a CRC-32C checksum of its number and contents, which is checked whenever the page is read from disk. It is in the last 4 bytes, except in page 0, where it follows the header so that both are in one disk sector.
 - Every table is a B+tree, and so is every index. Leaf pages hold keys with their rows or values, and link to the next leaf. Interior pages hold keys and child page numbers.
 - A table's rows are keyed by hidden, increasing 64-bit ids.
 - A tree's root page never moves. An index that is built again gets a new tree.
 - A page that becomes empty is taken out of its tree, except for the root, and put on the list of free pages. New pages are taken from that list first. A tree that is dropped goes there as a whole: only its root page is changed, which then has the numbers of its children. They are taken one after the other, and one that has children itself is then put on the list in the same way. Pages that are only partly empty aren't merged. The file only gets shorter when the database is [compacted](#backup-and-compacting).
-- The catalog, which holds the definitions of tables and indexes, is itself a B+tree. Each table and index has a number, and the row with the key 0 has the last one that was given. What is from before version 7 has its root page as its number, and the first new number is larger than any page then. An index refers to its table by the table's number, and to its columns by their positions. The entry of a table has the root page of its tree for large values, if it has one, and that of a key says whether it is the primary one. That of a column has the SQL of its default, if there is one, and what it has in rows from before it was added, which are shorter. Both together can take up about 950 bytes with the name. The `CHECK`s of a table follow its columns, and can have any length. A dropped column has an empty name. That isn't known for tables from before version 6, whose primary keys are shown as `NOT NULL UNIQUE`.
+- The catalog, which holds the definitions of tables and indexes, is itself a B+tree. Each table and index has a number, and the row with the key 0 has the last one that was given. If something has a larger number, the database is damaged. An index refers to its table by the table's number, and to its columns by their positions. The entry of a table has the root page of its tree for large values, if it has one, and that of a key says whether it is the primary one. That of a column has the SQL of its default, if there is one, and what it has in rows from before it was added, which are shorter. Both together can take up about 950 bytes with the name. The `CHECK`s of a table follow its columns, and can have any length. A dropped column has an empty name.
 - An encoded row takes up to 1,000 bytes in the tree of its table. Large values of a longer one are compressed, or moved to the table's tree for them, and a row that is still longer is moved there as a whole, as described under [Large rows](#large-rows). That tree is made by the first commit that needs it.
 - The tree for large values holds pieces of up to 1,000 bytes, with the value's number and the piece's position as the key. It also has the next number, under the number 0. A transaction only gives its values their final numbers when it commits, so sessions don't have to agree on them before that.
 - A damaged file never causes a panic. Damage produces an error when the page it is in is read. A scan also checks that the leaf links agree with the interior pages.
@@ -524,7 +523,7 @@ These aren't planned in detail, and may never come: a server, recursive `WITH`, 
 
 - There are two logs, used in turn, so that commits can go on while one is waiting to be copied to the main file. They are files named after the database file with `-log` and `-log2` added, such as `ports.tradewind-log` and `ports.tradewind-log2`. They are beside the real file when the database is opened through a symbolic link. Each is created by the first commit that needs it, so the directory has to be writable, and on Unix readable, because it has to be synced. On Unix, a log gets the same owner, group and permissions as the database. If it can't get the same group, only its owner can use it. Its owner can always read and write it, even if the database has been made read-only since it was opened, because other sessions may have to open the log after that.
 - A log starts with a header: magic bytes, format version, page size, the id of the main file that it builds on, a random generation number, the number of the last commit before it and a checksum. Copying the log makes its generation number the main file's new id. A log that follows one that hasn't been copied yet builds on that one's generation number. The header is synced before any frame is written.
-- The log format's version is 2. A log of version 1, left behind by an older program, can still be recovered, but isn't added to.
+- The log format's version is 1.
 - Frames follow, one for each page that a commit writes: the page number, whether it is the commit's last frame, the commit's number, the log's generation, the last commit that was known to be synced, a checksum and the page. Commits are numbered from one log to the next.
 - The file grows ahead of its use, filled with zeros, because syncing is about twice as fast when a file's length hasn't changed.
 - A commit appends its changed pages to the log, and is done once the log has been synced. Commits that were written before a sync starts share it. Nobody waits in the hope that more will come. The first commit after opening also syncs the main file and the directory, in case the last program was killed before it did.
@@ -534,7 +533,7 @@ These aren't planned in detail, and may never come: a server, recursive `WITH`, 
 ## Lock folder
 
 - While a database is open, there is a folder named after the database file with `-lock` added, such as `ports.tradewind-lock`. It has the files that sessions lock, and one in which they tell each other the state of the database: how far each log goes, which log commits go to, how much of it has been synced, and the newest header. The last session to close the database removes it. Nothing in it has to survive, and what a killed program leaves is replaced.
-- The file with the state starts with a version number, which changes with anything that sessions have to agree on: the files in the folder, the use of the locks, the formats of the logs and the database, and what a commit has to keep up to date. A session that finds another number while somebody has the database open fails with the error `Locked`, and touches nothing. Versions from before there was a number refuse a folder that has one. What another version left when it was killed is replaced like anything else.
+- The file with the state starts with a version number, which is 1 and changes with anything that sessions have to agree on: the files in the folder, the use of the locks, the formats of the logs and the database, and what a commit has to keep up to date. A session that finds another number while somebody has the database open fails with the error `Locked`, and touches nothing. What another version left when it was killed is replaced like anything else.
 - The state is written to two places in turn, and read without a lock. If either place is incomplete, the other may be outdated, because there can have been two changes during the read. The state is then read again, and if that doesn't help, with the lock for commits. Otherwise a session could miss commits that were there before it began to read, even its own.
 - Something else with the name of the folder, or a file in it that isn't the engine's, is refused and left alone. So are symbolic links.
 - The directory of the database has to be writable, unless it is [opened only for reading](#settings), and the disk needs a little free space. On Unix, the folder is as accessible as the database.
@@ -567,7 +566,7 @@ These aren't planned in detail, and may never come: a server, recursive `WITH`, 
 - This relies on the drive writing each 512-byte sector completely or not at all.
 - A new database is written straight to the main file, with the header last.
 - On Unix, a database file with more than one hard link is refused, because each name would have a log of its own.
-- Any number of sessions can have a file open. Versions before this kept the file itself locked, and can't share it. The first session to open a database refuses it with an error of its own, `Locked`, if one of those has it open. It keeps an empty file locked until it has created the database. Older versions refuse a file of the current format version. `Locked` is also the error if a version that does share files, but in another way, has the database open.
+- Any number of sessions can have a file open. The first session to open a database that it can write fails with the error `Locked` if somebody who can't write to it has it open, because they keep the file itself locked. `Locked` is also the error if a version that shares files in another way has the database open.
 
 ## Open questions
 
@@ -581,16 +580,16 @@ None at the moment.
 | 2027-01-01 | Decided: library first with a shell, no third-party crates, B+tree page storage. Added milestone 1, storage format, and durability and access. |
 | 2027-01-01 | Specified how the shell handles unfinished statements, closed output, control characters and options. Running out of space no longer damages existing data. |
 | 2027-01-01 | Added platforms: tested on Linux, macOS and Windows for every pull request. |
-| 2027-01-01 | Every page has a checksum. Format version 2, which replaces version 1. |
+| 2027-01-01 | Every page has a checksum. |
 | 2027-01-01 | Added the write-ahead log and recovery, which close the gap in which a crash could corrupt a database. |
 | 2027-01-01 | Added transactions. An error aborts the whole transaction. |
 | 2027-01-01 | Decided the direction for concurrency: many readers and writers, in separate programs too, that conflict only on the same row. |
 | 2027-01-01 | Database names end in `.tradewind` by convention, and the write-ahead log's name is the database's with `-log` added. A file with that name that isn't a log is left alone. |
 | 2027-01-01 | Planned milestones 3 and 4. Concurrent transactions get snapshots, wait for each other's rows, and coordinate through files and file locks. |
-| 2027-01-01 | Pages that become empty are used again. Format version 3, which upgrades version 2. |
+| 2027-01-01 | Pages that become empty are used again. |
 | 2027-01-01 | Added `UPDATE` and `DELETE`. |
 | 2027-01-01 | Designed milestone 4: transactions hold rows, two logs, and a folder of lock files. Waiting for a row is limited to 10 seconds, each thread opens the database for itself, and single statements that conflict are run again. |
-| 2027-01-01 | Two logs, used in turn. Format version 4 and log version 2, to which files are upgraded when they are opened. |
+| 2027-01-01 | Two logs, used in turn. |
 | 2027-01-01 | Added the lock folder, through which sessions coordinate. Opening a database now needs a writable directory. |
 | 2027-01-01 | Something else in place of the lock folder or its files is refused and left alone. Opening a database needs a little free disk space. |
 | 2027-01-01 | A database can be opened more than once. Transactions claim the rows that they change in files in the lock folder, wait for each other, and fail with `Conflict` or `Timeout`. |
@@ -598,19 +597,19 @@ None at the moment.
 | 2027-01-01 | Added stress tests with real programs, which also run for a minute on every platform. Milestone 4 is done. |
 | 2027-01-01 | The tests of each platform run in four parts at the same time. |
 | 2027-01-01 | Planned milestone 5: primary keys and indexes, which can have several columns. A primary key is an index of its own, and `CREATE INDEX` doesn't hold up other commits. |
-| 2027-01-01 | Format version 5, with entries for indexes in the catalog. The lock folder has a version number, and sessions of versions that differ in it can't have a database open at the same time. |
+| 2027-01-01 | The catalog has entries for indexes. The lock folder has a version number, and sessions of versions that differ in it can't have a database open at the same time. |
 | 2027-01-01 | Added `PRIMARY KEY` and `UNIQUE` in `CREATE TABLE`. Transactions that use the same key wait for each other. |
 | 2027-01-01 | `SELECT`, `UPDATE` and `DELETE` find rows through the indexes of keys. |
 | 2027-01-01 | Added `CREATE INDEX` and `DROP INDEX`. Any session that opens the database removes abandoned builds, not only one that has it to itself. |
 | 2027-01-01 | Added crash, damage and stress tests with indexes. Milestone 5 is done. |
 | 2027-01-01 | Drafted milestones 6 to 12, which lead to version 1.0: queries on one table, the library's API, joins, large rows and types, changing tables, rules, and upkeep and release. |
 | 2027-01-01 | Decided that the largest row, and the handling of large rows, are the same as in PostgreSQL. |
-| 2027-01-01 | Settled the open questions: temporary files for large sorts, exact decimal numbers in milestone 9, UTC only, `GENERATED ... AS IDENTITY`, a new format version whenever one is needed, no stronger isolation before 1.0, and the release as `tradewinddb` for the current stable Rust. |
+| 2027-01-01 | Settled the open questions: temporary files for large sorts, exact decimal numbers in milestone 9, UTC only, `GENERATED ... AS IDENTITY`, no stronger isolation before 1.0, and the release as `tradewinddb` for the current stable Rust. |
 | 2027-01-01 | Confirmed milestones 6 to 12. |
 | 2027-01-01 | Added arithmetic, functions, `CASE`, `IN`, `BETWEEN`, `LIKE`, names for result columns, and `SELECT` without a table. |
 | 2027-01-01 | Added `ORDER BY`, `LIMIT`, `OFFSET` and `DISTINCT`. |
 | 2027-01-01 | Added aggregates, `GROUP BY` and `HAVING`. `GROUP BY` can use names and numbers of result columns. |
-| 2027-01-01 | Sorting, grouping and `DISTINCT` use temporary files for what doesn't fit in 16 MiB. What doesn't fit in a hash table is divided by its hash, rather than sorted. The lock folder has a new version number. |
+| 2027-01-01 | Sorting, grouping and `DISTINCT` use temporary files for what doesn't fit in 16 MiB. What doesn't fit in a hash table is divided by its hash, rather than sorted. |
 | 2027-01-01 | Indexes help with `IN`, `IS NULL`, `OR`, `MIN`, `MAX`, and with `ORDER BY` if there is a `LIMIT`. Without one, rows are always sorted, which is faster. |
 | 2027-01-01 | Milestone 6 is done. |
 | 2027-01-01 | Added parameters and prepared statements. Names and indexes are looked up at each run, so nothing has to be prepared again when tables change. |
@@ -622,19 +621,19 @@ None at the moment.
 | 2027-01-01 | Added subqueries, as values, in `IN` and `EXISTS`, and in place of a table. |
 | 2027-01-01 | Added `UNION`, `INTERSECT`, `EXCEPT`, `WITH` and `INSERT ... SELECT`. |
 | 2027-01-01 | Plain queries in `FROM` become a part of the query around them. Milestone 8 is done. |
-| 2027-01-01 | Format version 6. Texts can have up to 1 GB, rows 8,160 bytes without their large values, and tables 1,600 columns. |
+| 2027-01-01 | Texts can have up to 1 GB, rows 8,160 bytes without their large values, and tables 1,600 columns. |
 | 2027-01-01 | Large values are compressed. |
 | 2027-01-01 | Random queries are compared with SQLite for every pull request, by a Python script that needs no crate. |
 | 2027-01-01 | Added `REAL` and `CAST`. Numbers of different types can be compared and calculated with. |
 | 2027-01-01 | Added `DECIMAL`, `AVG` and `ROUND`. A number with a point is a `DECIMAL`. |
 | 2027-01-01 | Added `BLOB`, `DATE` and `TIMESTAMP`, with the current time, `EXTRACT` and calculations with days. |
 | 2027-01-01 | Added crash, damage and stress tests with large values. Milestone 9 is done. |
-| 2027-01-01 | Format version 7. Added `DROP TABLE`, `IF EXISTS` and `IF NOT EXISTS`, and numbers for tables and indexes. |
+| 2027-01-01 | Added `DROP TABLE`, `IF EXISTS` and `IF NOT EXISTS`, and numbers for tables and indexes. |
 | 2027-01-01 | Added `DEFAULT`, and names in double quotes. |
 | 2027-01-01 | Added `ALTER TABLE` and `ALTER INDEX`. |
 | 2027-01-01 | Added `GENERATED ... AS IDENTITY`, with `OVERRIDING SYSTEM VALUE`. |
 | 2027-01-01 | Milestone 10 is done. |
-| 2027-01-01 | Format version 8. Added `CHECK` and `ON CONFLICT`. |
+| 2027-01-01 | Added `CHECK` and `ON CONFLICT`. |
 | 2027-01-01 | Added foreign keys, without actions. Claims can be shared. |
 | 2027-01-01 | Added `ON DELETE`, `ON UPDATE`, `ADD CONSTRAINT` and `DROP CONSTRAINT`. |
 | 2027-01-02 | Added views. They keep their meaning when something is renamed. |
@@ -644,8 +643,9 @@ None at the moment.
 | 2027-01-02 | Added `Database::back_up` and `Database::compact`, `.backup` and `.compact`, and the error `InUse`. |
 | 2027-01-02 | Added `Database::dump` and `.dump`, and `START WITH` for numbers that are assigned automatically. |
 | 2027-01-02 | Added `Options`, with the size of the cache, of the logs and of the memory for a statement, and opening only for reading, also without the permission to write. The error `ReadOnly`. |
-| 2027-01-02 | Format version 9, in which whole trees can be free. Indexes are built from sorted rows, and commits of a build are limited by time. The page cache is 16 MiB, and keeps what was used last. Added `cargo bench`. |
+| 2027-01-02 | Whole trees can be free. Indexes are built from sorted rows, and commits of a build are limited by time. The page cache is 16 MiB, and keeps what was used last. Added `cargo bench`. |
 | 2027-01-02 | Added the guide, the reference of the SQL and the description of the format, whose examples are tests. Said what stays the same from version 1.0 on. Renamed `Created`, `Altered` and `Dropped` of `QueryResult` to `TableCreated`, `TableAltered` and `TableDropped`, and marked the public enums as not exhaustive. |
 | 2027-01-02 | Version 1.0.0: how versions are released, `CHANGELOG.md`, and `--version` in the shell. |
 | 2027-01-02 | The state in the lock folder isn't trusted if one of its two places is incomplete. A session could rarely miss a commit, even its own. |
 | 2027-01-02 | A difference from SQLite doesn't fail the run if SQLite agrees without its indexes, because that is a bug in SQLite. |
+| 2027-01-02 | The formats of the file, the logs and the lock folder start at version 1 with the first release. What was made before it can't be opened. Everything in the catalog has its number there. |
