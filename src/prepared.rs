@@ -85,6 +85,8 @@ pub(crate) fn has_rows(command: &Command) -> bool {
         | Statement::AlterIndex { .. }
         | Statement::DropTable { .. }
         | Statement::DropIndex { .. }
+        | Statement::Reindex { .. }
+        | Statement::Rebuild(_)
         | Statement::CreateView { .. }
         | Statement::DropView { .. } => false,
     }
@@ -460,6 +462,8 @@ fn insert_all(statement: Statement, mut inserter: Inserter) -> Result<Statement>
         | Statement::AlterIndex { .. }
         | Statement::DropTable { .. }
         | Statement::DropIndex { .. }
+        | Statement::Reindex { .. }
+        | Statement::Rebuild(_)
         | Statement::CreateView { .. }
         | Statement::DropView { .. } => statement,
         Statement::Insert(statement) => {

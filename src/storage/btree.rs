@@ -1,8 +1,10 @@
 //! B+trees that map keys to byte strings. A table's rows have `u64` keys, and
 //! the entries of an index have byte strings. See [`Key`].
 //!
-//! A tree is identified by its root page, which never moves.
+//! A tree is identified by its root page, which never moves. An index gets another tree
+//! when it is built again.
 
+use super::check::Pages;
 use super::node;
 pub use super::node::Key;
 use super::pager::{Page, PageNo, Pager};
@@ -10,7 +12,7 @@ use crate::error::{Error, Result};
 
 /// Deeper than any real tree can be, so going past it means that damaged
 /// pages form a loop.
-const MAX_DEPTH: usize = 32;
+pub const MAX_DEPTH: usize = 32;
 
 /// Creates an empty tree and returns its root page.
 pub fn create<K: Key>(pager: &mut Pager) -> Result<PageNo> {
@@ -204,24 +206,19 @@ fn find<K: Key>(
     Ok((leaf, index, found))
 }
 
-/// Frees all pages of a tree, the root included.
+/// Frees all pages of a tree, the root included. If the tree is damaged, this frees
+/// none of them, because some may belong to another one. They are lost then, until the
+/// database is compacted.
 pub fn destroy<K: Key>(pager: &mut Pager, root: PageNo) -> Result<()> {
-    let mut left = vec![(root, 0)];
-    while let Some((no, depth)) = left.pop() {
-        let page = pager.page(no)?;
-        let kind = node::kind(page)?;
-        if kind == K::INTERIOR {
-            if depth == MAX_DEPTH {
-                return Err(Error::corrupt("a tree is too deep"));
+    // The disk may only have failed once.
+    for _ in 0..2 {
+        let mut pages = Pages::default();
+        if pages.walk::<K>(pager, root, &|_| {}, &mut |_, _, _| Ok(()))? {
+            for no in pages.seen() {
+                pager.free(no)?;
             }
-            for index in 0..=node::count(page)? {
-                left.push((node::child::<K>(page, index)?, depth + 1));
-            }
-        } else if kind != K::LEAF {
-            // This is also how a page that is in the tree twice is noticed.
-            return Err(wrong_kind());
+            break;
         }
-        pager.free(no)?;
     }
     Ok(())
 }

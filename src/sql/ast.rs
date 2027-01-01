@@ -54,6 +54,14 @@ pub enum Statement {
         name: String,
         if_exists: bool,
     },
+    /// Builds an index again, or all those of a table.
+    Reindex {
+        name: String,
+        /// Whether that is a table.
+        is_table: bool,
+    },
+    /// Builds the index with this number again, which is a part of the above.
+    Rebuild(u32),
     CreateView {
         name: String,
         /// Its query.

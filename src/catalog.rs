@@ -203,6 +203,12 @@ impl Index {
         }
     }
 
+    /// The number of the index that this one takes the place of when it is finished,
+    /// if it is built for that.
+    pub fn replaces(&self) -> Option<u32> {
+        self.name.as_ref()?.strip_prefix(REPLACES)?.parse().ok()
+    }
+
     /// Whether statements can rely on it, and have to keep it unique.
     pub fn is_usable(&self) -> bool {
         self.build == Build::Finished && !self.dropped
@@ -326,7 +332,9 @@ impl Table {
 
     /// Whether a later version of this table lacks one of its unique indexes.
     fn has_lost_key(&self, newest: &Table) -> bool {
-        let mut keys = self.indexes.iter().filter(|index| index.unique);
+        let keys = self.indexes.iter().filter(|index| index.unique);
+        // One that isn't finished is no key yet, and can go at any time.
+        let mut keys = keys.filter(|index| index.is_usable());
         keys.any(|key| {
             let mut others = newest.indexes.iter();
             key.number != 0 && !others.any(|other| other.number == key.number)
@@ -396,7 +404,7 @@ impl Table {
         ))
     }
 
-    fn names_of(&self, columns: &[usize]) -> String {
+    pub fn names_of(&self, columns: &[usize]) -> String {
         let names = columns.iter();
         let names = names.map(|&column| quoted(&self.columns[column].name));
         names.collect::<Vec<_>>().join(", ")
@@ -556,6 +564,7 @@ impl Table {
     }
 }
 
+#[derive(Clone)]
 pub struct Catalog {
     /// Shared, so that a query can keep those that it reads.
     tables: HashMap<String, Arc<Table>>,
@@ -571,6 +580,7 @@ pub struct Catalog {
     created: Option<(String, String)>,
 }
 
+#[derive(Clone)]
 struct Before {
     tables: HashMap<String, Arc<Table>>,
     views: HashMap<String, Arc<View>>,
@@ -1028,6 +1038,26 @@ impl Catalog {
         references(&self.tables, table)
     }
 
+    /// The same definitions, for reading what the newest commit has: it can have the
+    /// first large value of a table, and indexes that were built again.
+    pub fn with_newest_roots(&self, newest: &Catalog) -> Catalog {
+        let mut catalog = self.clone();
+        for table in catalog.tables.values_mut() {
+            let Some(newest) = newest.table_with_id(table.id) else {
+                continue;
+            };
+            let table = Arc::make_mut(table);
+            table.values = newest.values;
+            for index in &mut table.indexes {
+                let mut others = newest.indexes.iter();
+                if let Some(other) = others.find(|other| other.number == index.number) {
+                    index.root = other.root;
+                }
+            }
+        }
+        catalog
+    }
+
     /// The tables to which the transaction has added rules, and how many columns each
     /// had before.
     pub fn with_new_rules(&self) -> impl Iterator<Item = (&Table, usize)> {
@@ -1305,14 +1335,15 @@ impl Catalog {
         Ok(())
     }
 
-    /// Whether an index, which this snapshot has, is still there as of the newest
-    /// commit. To be called after [`Pager::look_for_changes`].
-    pub fn still_has_index(&self, pager: &mut Pager, index: &Index) -> Result<bool> {
+    /// The root page that an index, which this snapshot has, has as of the newest
+    /// commit, or `None` if it is gone. To be called after [`Pager::look_for_changes`].
+    pub fn newest_root(&self, pager: &mut Pager, index: &Index) -> Result<Option<PageNo>> {
         let Some(newest) = self.newest(pager)? else {
-            return Ok(true);
+            return Ok(Some(index.root));
         };
         let mut indexes = newest.tables().flat_map(|table| &table.indexes);
-        Ok(indexes.any(|other| other.number == index.number))
+        let index = indexes.find(|other| other.number == index.number);
+        Ok(index.map(|index| index.root))
     }
 
     /// The last number that rows of a table have got automatically, as of the newest
@@ -1374,6 +1405,42 @@ impl Catalog {
         self.mark_dropped(&name);
         if let Some(table) = self.change().get_mut(&table).map(Arc::make_mut) {
             table.indexes.push(index);
+        }
+        self.created = Some((table, name));
+        Ok(())
+    }
+
+    /// Adds an empty index like the one with this number, whose place it takes once it
+    /// has been built. Until then, the old one stays in use. If that is gone by now,
+    /// this does nothing.
+    pub fn rebuild_index(&mut self, pager: &mut Pager, number: u32) -> Result<()> {
+        let mut tables = self.tables.values();
+        let found = tables.find_map(|table| {
+            let mut indexes = table.indexes.iter();
+            let index = indexes.find(|index| index.number == number && index.is_usable());
+            Some((table.name.clone(), index?.clone()))
+        });
+        let Some((table, old)) = found else {
+            return Ok(());
+        };
+        let name = format!("{REPLACES}{number}");
+        self.claim_index(pager, &name)?;
+        if let Some(name) = &old.name {
+            self.claim_index(pager, name)?;
+        }
+        // Somebody may have been killed while doing the same.
+        self.mark_dropped(&name);
+        let new = Index {
+            name: Some(name.clone()),
+            number: 0,
+            root: 0,
+            primary: false,
+            build: Build::To(0),
+            key: 0,
+            ..old
+        };
+        if let Some(table) = self.change().get_mut(&table).map(Arc::make_mut) {
+            table.indexes.push(new);
         }
         self.created = Some((table, name));
         Ok(())
@@ -1798,6 +1865,11 @@ impl Catalog {
     }
 }
 
+/// What the name of an index starts with that is built to take the place of another,
+/// whose number follows. Statements can't have such a name, because theirs are in lower
+/// case.
+const REPLACES: &str = "REINDEX ";
+
 /// What the names of tables and indexes are claimed under.
 const CATALOG: u32 = 0;
 
@@ -1957,7 +2029,8 @@ pub fn raise_last_number(pager: &mut Pager, table: &Table, last: i64) -> Result<
     Ok(())
 }
 
-fn read_last_number(pager: &mut Pager, table: &Table) -> Result<i64> {
+/// The last number that rows of a table have got automatically.
+pub fn read_last_number(pager: &mut Pager, table: &Table) -> Result<i64> {
     let entry = btree::get(pager, pager.catalog_root(), &table.number_key())?;
     match row::decode(entry.ok_or_else(damaged)?)?[..] {
         [Value::Null, Value::Integer(last)] => Ok(last),
@@ -2277,6 +2350,30 @@ pub fn remove_index(pager: &mut Pager, index: &Index) -> Result<()> {
     }
     pager.schema_changed();
     Ok(())
+}
+
+/// Gives the entries of `new`, which has been built, to the index with this number,
+/// if it is still there. Either way, `new` is gone then.
+pub fn replace_index(pager: &mut Pager, table: &Table, number: u32, new: &Index) -> Result<()> {
+    let root = match table.indexes.iter().find(|index| index.number == number) {
+        Some(old) => {
+            let now = Index {
+                root: new.root,
+                ..old.clone()
+            };
+            let entry = encode_index(table.number, &now, now.build)?;
+            btree::replace(pager, pager.catalog_root(), &old.key, &entry)?;
+            old.root
+        }
+        None => new.root,
+    };
+    remove_index(
+        pager,
+        &Index {
+            root,
+            ..new.clone()
+        },
+    )
 }
 
 /// Saves where the large values of a table are.

@@ -522,6 +522,16 @@ impl<'a> Parser<'a> {
             } else {
                 Err(self.expected("TABLE or INDEX"))
             }
+        } else if self.accept_word("reindex") {
+            let is_table = self.accept_word("table");
+            if !is_table && !self.accept_word("index") {
+                return Err(self.expected("TABLE or INDEX"));
+            }
+            let name = self.identifier(match is_table {
+                true => "a table name",
+                false => "an index name",
+            })?;
+            Ok(Statement::Reindex { name, is_table })
         } else if self.is_word(&["with"]) {
             self.named_queries()?;
             if !self.is_query_or_change() {

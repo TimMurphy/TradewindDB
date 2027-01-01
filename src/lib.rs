@@ -27,6 +27,7 @@ mod actions;
 mod build;
 mod catalog;
 mod changes;
+mod check;
 mod combine;
 mod decimal;
 mod error;
@@ -58,6 +59,7 @@ mod views;
 use std::path::Path;
 use std::time::Duration;
 
+pub use check::Problem;
 pub use decimal::Decimal;
 pub use error::{Error, Result};
 pub use exec::QueryResult;
@@ -638,6 +640,12 @@ impl Database {
             Command::Statement(Statement::CreateIndex { .. }) if open => Err(Error::Semantic(
                 "CREATE INDEX can't be part of a transaction".into(),
             )),
+            Command::Statement(Statement::Reindex { .. }) if open => Err(Error::Semantic(
+                "REINDEX can't be part of a transaction".into(),
+            )),
+            Command::Statement(Statement::Reindex { name, is_table }) => {
+                self.rebuild_indexes(&name, is_table)
+            }
             Command::Statement(statement) if open => self.run_statement(statement),
             Command::Statement(statement) => self.run_alone(statement, again),
             Command::Timed(_) => unreachable!("the time has been inserted"),
@@ -700,6 +708,67 @@ impl Database {
             };
             statement = again;
         }
+    }
+
+    /// Builds an index again, or all those of a table, one after the other.
+    fn rebuild_indexes(&mut self, name: &str, is_table: bool) -> Result<QueryResult> {
+        self.begin()?;
+        let numbers: Vec<_> = if is_table {
+            let indexes = self.catalog.table(name)?.indexes.iter();
+            let usable = indexes.filter(|index| index.is_usable());
+            usable.map(|index| index.number).collect()
+        } else {
+            let index = self.catalog.index(name).map(|(_, index)| index);
+            let index = index
+                .filter(|index| index.is_usable())
+                .ok_or_else(|| Error::Semantic(format!("there is no index '{name}'")))?;
+            vec![index.number]
+        };
+        self.pager.end();
+        let mut failed = None;
+        for number in numbers {
+            self.pager.set_wait(self.wait_limit);
+            let result = self.run_alone(Statement::Rebuild(number), &|| {
+                Ok(Command::Statement(Statement::Rebuild(number)))
+            });
+            match result {
+                Ok(_) => {}
+                // The others can still be repaired.
+                Err(e @ (Error::Constraint(_) | Error::Limit(_) | Error::Corrupt(_))) => {
+                    self.rollback();
+                    failed.get_or_insert(e);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        if let Some(e) = failed {
+            return Err(e);
+        }
+        Ok(QueryResult::Reindexed)
+    }
+
+    /// Goes through the whole database as it is at the moment, and returns what is
+    /// damaged. Others can go on using it. This reads every page, and compares
+    /// indexes with their tables, so it takes a while in a large database. It
+    /// describes at most 100 problems.
+    ///
+    /// `REINDEX` builds a damaged index again. What else is damaged can't be repaired,
+    /// but the rest can still be read.
+    pub fn check(&mut self) -> Result<Vec<Problem>> {
+        self.prepare_to_run()?;
+        match self.transaction {
+            Transaction::None => {}
+            Transaction::Open => {
+                return Err(Error::Semantic(
+                    "a database can't be checked in a transaction".into(),
+                ));
+            }
+            Transaction::Aborted => return Err(Error::Aborted),
+        }
+        let result = self.begin();
+        let result = result.and_then(|()| check::check(&mut self.pager, &self.catalog));
+        self.pager.end();
+        result
     }
 
     /// Adds all rows of its table to an index that has just been created, and

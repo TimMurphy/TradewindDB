@@ -41,7 +41,13 @@ pub fn step(pager: &mut Pager, table: &Table, index: &Index, rows: usize) -> Res
             table.name
         )),
         Ok(build) => {
-            catalog::set_build(pager, table, index, build)?;
+            match index.replaces() {
+                // From here on, the other one has what this has.
+                Some(number) if build == Build::Finished => {
+                    catalog::replace_index(pager, table, number, index)?;
+                }
+                _ => catalog::set_build(pager, table, index, build)?,
+            }
             return Ok(match build {
                 Build::Finished => Step::Finished,
                 _ => Step::Partial,

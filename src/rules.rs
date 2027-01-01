@@ -115,19 +115,16 @@ pub fn check_new(
     catalog: &Catalog,
     newest: Option<&Catalog>,
 ) -> Result<()> {
+    let moved = newest.map(|newest| catalog.with_newest_roots(newest));
+    let catalog = moved.as_ref().unwrap_or(catalog);
     for (table, count) in catalog.with_new_rules() {
-        // Somebody else may have added its first large value.
-        let mut table = table.clone();
-        if let Some(newest) = newest.and_then(|newest| newest.table_with_id(table.id)) {
-            table.values = newest.values;
-        }
         let source = &mut Source {
             pager,
             changes,
             catalog,
             is_sample: false,
         };
-        check(source, &table, count, true).map_err(|e| match e {
+        check(source, table, count, true).map_err(|e| match e {
             Error::Constraint(_) => Error::Conflict(
                 "another transaction has changed rows that a new rule is about".into(),
             ),

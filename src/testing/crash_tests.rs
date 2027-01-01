@@ -117,10 +117,12 @@ fn index_workload() -> Vec<Step> {
             "UPDATE b SET id = 9 WHERE name = 'two'",
         ]),
         insert("a", 20..26, 900),
+        sql("REINDEX TABLE a"),
         sql("CREATE UNIQUE INDEX names ON a (id, name)"),
         Step::Release,
         sql("DROP INDEX ids"),
         sql("UPDATE a SET name = 'short'"),
+        sql("REINDEX INDEX names"),
         sql("CREATE INDEX ids ON a (name)"),
     ]
 }
@@ -1201,7 +1203,10 @@ fn damage(good: &[u8], use_it: impl Fn(&mut Database) -> Result<QueryResult>) ->
             seal(no as u32, page);
         }
         let disk = SimDisk::with_content(bad, Vec::new(), Vec::new());
-        let outcome = open(&disk).and_then(|mut db| use_it(&mut db));
+        let outcome = open(&disk).and_then(|mut db| {
+            db.check()?;
+            use_it(&mut db)
+        });
         refused += u32::from(outcome.is_err());
     }
     refused

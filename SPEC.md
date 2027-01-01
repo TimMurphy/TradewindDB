@@ -409,12 +409,28 @@ The engine can be looked after and relied on, and is released as version 1.0.
 - **Promises:** from 1.0 on, every later version can open the files, and the public API follows semantic versioning.
 - **Release:** published on crates.io as `tradewinddb`, for the current stable version of Rust, with the shell as ready-made programs for the three platforms.
 
+### Checking
+
+- `Database::check` goes through a whole database as it is in one snapshot, and returns a list of problems, each with a message, and the table and the index that it is about. An empty list means that nothing is damaged. Pages that are neither in use nor free are in it too, but marked as harmless. Others can go on using the database meanwhile. It isn't allowed in a transaction. In the shell, it is `.check`.
+- It reads every page from the disk again, not from memory, and goes on after it has found damage: a page that is damaged or can't be read only keeps it from looking at what that page leads to. At most 100 problems are described.
+- Of each tree, it checks the kinds of pages, the order of the keys, the links between leaves, and that no page is used twice. Of each row, it checks that it can be decoded with its large values, that the values have the types of their columns, and `NOT NULL`. It then compares large values and the entries of indexes with the rows, and reports pages that are neither in use nor free. `CHECK` and foreign keys aren't checked.
+- To compare an index with its table, it adds up a hash of each entry on both sides, so that it needs no memory for them, and reads both in the order in which they are stored. Only if the sums differ does it look up each row to count what is missing.
+- If the catalog is damaged, the database can't be opened, and the error says so.
+- `REINDEX INDEX name` and `REINDEX TABLE name` build an index again, or all those of a table with the ones of its keys, one after the other. If one can't be built, it goes on with the rest before it fails. Like `CREATE INDEX`, this isn't allowed in a transaction, and others can go on. The new index is built beside the old one, which stays in use, and takes its place in the last commit. If that session is killed, the old index stays, and the unfinished one is removed like any other. If two rows turn out to have the same key in a unique index, because it was damaged, `REINDEX` fails with `Constraint`, and the old index stays.
+- While it is built, the new index has a name with upper-case letters, `REINDEX` and the number of the old one, which no statement can have. The number of an index stays the same when it is built again, and its root page changes. Versions from before that can't share a database with this one.
+- A damaged index or table can be dropped. Its pages are only freed if nothing is wrong with its whole tree, because otherwise some could belong to another one. If not, they are lost, which does no harm, until the database is compacted.
+
+Measured with a million rows and two indexes in a file of 145 MB: checking took 0.8 seconds.
+
 ### Steps
 
-1. Checking, backup and compacting.
-2. Settings and speed.
-3. Documentation, and a review of the whole public API.
-4. Release.
+1. Checking, and building indexes again. Done.
+2. Backup and compacting.
+3. Dump.
+4. Settings.
+5. Speed.
+6. Documentation, and a review of the whole public API.
+7. Release.
 
 ## After version 1.0
 
@@ -429,7 +445,7 @@ These aren't planned in detail, and may never come: a server, recursive `WITH`, 
 - Every page has a CRC-32C checksum of its number and contents, which is checked whenever the page is read from disk. It is in the last 4 bytes, except in page 0, where it follows the header so that both are in one disk sector.
 - Every table is a B+tree, and so is every index. Leaf pages hold keys with their rows or values, and link to the next leaf. Interior pages hold keys and child page numbers.
 - A table's rows are keyed by hidden, increasing 64-bit ids.
-- A tree's root page never moves.
+- A tree's root page never moves. An index that is built again gets a new tree.
 - A page that becomes empty is taken out of its tree, except for the root, and put on the list of free pages. New pages are taken from that list first. Pages that are only partly empty aren't merged, and the file never gets shorter.
 - The catalog, which holds the definitions of tables and indexes, is itself a B+tree. Each table and index has a number, and the row with the key 0 has the last one that was given. What is from before version 7 has its root page as its number, and the first new number is larger than any page then. An index refers to its table by the table's number, and to its columns by their positions. The entry of a table has the root page of its tree for large values, if it has one, and that of a key says whether it is the primary one. That of a column has the SQL of its default, if there is one, and what it has in rows from before it was added, which are shorter. Both together can take up about 950 bytes with the name. The `CHECK`s of a table follow its columns, and can have any length. A dropped column has an empty name. That isn't known for tables from before version 6, whose primary keys are shown as `NOT NULL UNIQUE`.
 - An encoded row takes up to 1,000 bytes in the tree of its table. Large values of a longer one are compressed, or moved to the table's tree for them, and a row that is still longer is moved there as a whole, as described under [Large rows](#large-rows). That tree is made by the first commit that needs it.
@@ -554,3 +570,4 @@ None at the moment.
 | 2027-01-02 | Added views. They keep their meaning when something is renamed. |
 | 2027-01-02 | The name of a `CHECK` depends on the columns that it uses, not on where it is written. |
 | 2027-01-02 | Added interleaved, crash and stress tests with rules and views. Milestone 11 is done. |
+| 2027-01-02 | Added `Database::check`, `.check` and `REINDEX`. Damaged indexes and tables can be dropped. The steps of milestone 12 are smaller. |

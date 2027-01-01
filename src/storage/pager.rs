@@ -792,7 +792,7 @@ impl Pager {
         self.header.page_count
     }
 
-    #[cfg(test)]
+    /// The first in the list of unused pages, or 0 if there are none.
     pub fn first_free(&self) -> PageNo {
         self.header.first_free
     }
@@ -827,6 +827,19 @@ impl Pager {
             return Err(Error::Io(std::io::Error::other(
                 "an earlier write failed, so the database must be reopened",
             )));
+        }
+        Ok(())
+    }
+
+    /// Makes this read all pages from the disk again.
+    pub fn forget_cache(&mut self) {
+        self.clean.clear();
+    }
+
+    /// Reads the header from the disk again, to see whether it is damaged.
+    pub fn check_header(&mut self) -> Result<()> {
+        if !self.new {
+            Header::decode(&*self.read(0, self.view)?)?;
         }
         Ok(())
     }

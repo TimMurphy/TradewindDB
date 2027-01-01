@@ -35,7 +35,7 @@ pub const MAX_ROW: usize = 8160;
 pub const PENDING: u64 = 1 << 63;
 
 /// Has the number for the next value.
-const NEXT: Piece = Piece {
+pub const NEXT: Piece = Piece {
     number: 0,
     place: 0,
 };
@@ -419,52 +419,9 @@ impl<'c> Writer<'c> {
     }
 }
 
-fn next_number(pager: &mut Pager, root: PageNo) -> Result<u64> {
+/// The number that the next value of a table gets.
+pub fn next_number(pager: &mut Pager, root: PageNo) -> Result<u64> {
     let next = btree::get(pager, root, &NEXT)?.ok_or_else(missing)?;
     let next = next.try_into().map_err(|_| missing())?;
     Ok(u64::from_le_bytes(next))
-}
-
-#[cfg(test)]
-pub mod tests {
-    use super::*;
-
-    /// Makes sure that the tree for the large values of a table has all that its
-    /// rows refer to, each once, and nothing else.
-    pub fn check_values(pager: &mut Pager, table: PageNo, root: PageNo) -> Result<()> {
-        let mut expected = BTreeMap::new();
-        let mut cells = Vec::new();
-        let mut cursor = Cursor::<u64>::new(pager, table)?;
-        while let Some((_, cell)) = cursor.next(pager)? {
-            assert!(cell.len() <= MAX_VALUE);
-            cells.push(cell.to_vec());
-        }
-        let values = Values {
-            root,
-            pending: None,
-        };
-        for cell in cells {
-            let row = values.row(pager, Cow::Borrowed(&cell))?;
-            let moved = row::moved_row(&cell)?;
-            for reference in row::references(&row)?.into_iter().chain(moved) {
-                let old = expected.insert(reference.number, reference.size.stored() as usize);
-                assert!(old.is_none(), "a large value belongs to two rows");
-            }
-        }
-        if root == 0 {
-            assert!(expected.is_empty());
-            return Ok(());
-        }
-        let next = next_number(pager, root)?;
-        assert!(expected.keys().all(|&number| number < next));
-        let mut found = BTreeMap::new();
-        let mut cursor = Cursor::<Piece>::new(pager, root)?;
-        while let Some((key, piece)) = cursor.next(pager)? {
-            if key != NEXT {
-                *found.entry(key.number).or_default() += piece.len();
-            }
-        }
-        assert!(found == expected, "{found:?} rather than {expected:?}");
-        Ok(())
-    }
 }

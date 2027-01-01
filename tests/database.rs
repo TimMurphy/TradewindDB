@@ -1134,6 +1134,41 @@ fn only_drop_index_can_be_part_of_a_transaction() {
     assert!(matches!(db.execute("COMMIT"), Err(Error::Aborted)));
 }
 
+#[test]
+fn indexes_can_be_built_again() {
+    let file = TempFile::new("reindex");
+    let mut db = sample(&file);
+    db.execute("CREATE INDEX \"my index\" ON t (name)").unwrap();
+    db.execute("CREATE TABLE reindex (\"index\" INTEGER PRIMARY KEY, \"table\" INTEGER UNIQUE)")
+        .unwrap();
+    for sql in [
+        "REINDEX INDEX \"my index\"",
+        "reindex table T;",
+        "REINDEX TABLE reindex",
+    ] {
+        assert_eq!(db.execute(sql).unwrap(), QueryResult::Reindexed, "{sql}");
+    }
+    assert_eq!(db.check().unwrap(), []);
+    for sql in [
+        "REINDEX INDEX t",
+        "REINDEX TABLE \"my index\"",
+        "REINDEX INDEX \"REINDEX 3\"",
+    ] {
+        let result = db.execute(sql);
+        assert!(matches!(result, Err(Error::Semantic(_))), "{result:?}");
+    }
+    for sql in ["REINDEX t", "REINDEX", "REINDEX TABLE"] {
+        assert!(
+            matches!(db.execute(sql), Err(Error::Syntax { .. })),
+            "{sql}"
+        );
+    }
+    db.execute("BEGIN").unwrap();
+    let result = db.execute("REINDEX TABLE t");
+    assert!(matches!(result, Err(Error::Semantic(_))), "{result:?}");
+    assert!(matches!(db.execute("COMMIT"), Err(Error::Aborted)));
+}
+
 /// Dropping an index, and failing to create one, gives all of its pages back.
 #[test]
 fn the_space_of_dropped_indexes_is_used_again() {

@@ -609,6 +609,7 @@ fn keys_stay_unique_when_programs_use_them_at_the_same_time() {
                                 format!("INSERT INTO t VALUES ({a}, '{b}', 0), (-{a}, NULL, 0)")
                             }
                             3 => format!("UPDATE t SET b = '{b}' WHERE a = {a}"),
+                            4 if !in_transaction && a < 4 => "REINDEX TABLE t".into(),
                             _ => format!("DELETE FROM t WHERE a = {a} OR a = -{a}"),
                         });
                     }
@@ -1689,7 +1690,9 @@ fn indexes_are_built_while_programs_change_rows() {
                 for _ in 0..6 {
                     if index < 2 {
                         let name = ["i", "j"][random.below(2) as usize];
-                        let sql = match random.below(5) {
+                        let sql = match random.below(7) {
+                            5 => format!("REINDEX INDEX {name}"),
+                            6 => "REINDEX TABLE t".into(),
                             0..=1 => format!("CREATE UNIQUE INDEX {name} ON t (a)"),
                             2 => format!("CREATE INDEX {name} ON t (b, a)"),
                             _ => format!("DROP INDEX {name}"),
@@ -2212,7 +2215,7 @@ fn a_database_that_another_version_has_open_is_refused() {
     let mut state = vec![0; length];
     file.read(FileId::State, 0, &mut state).unwrap();
 
-    assert_eq!(state[..12], *b"TRADEWST\x08\0\0\0");
+    assert_eq!(state[..12], *b"TRADEWST\x09\0\0\0");
     // The first version had its slots where the version number is now.
     let mut without_number = state.clone();
     without_number.drain(8..16);
@@ -2991,6 +2994,7 @@ fn references_stay_right_while_programs_change_rows() {
             let mut random = Random::new(seed * 10 + index as u64);
             let mut db = Database::open_on(Box::new(disk.clone())).unwrap();
             db.set_wait_limit(Some(Duration::from_secs(5)));
+            db.build_rows = 2;
             for _ in 0..4 {
                 let size = random.below(3) + 1;
                 let is_open = random.below(2) == 0;
@@ -3000,6 +3004,7 @@ fn references_stay_right_while_programs_change_rows() {
                     statements.push(match random.below(13) {
                         // Without a transaction, rows can be wrong in between.
                         12 if is_open => change.clone(),
+                        12 => format!("REINDEX TABLE {}", if a < 3 { "c" } else { "p" }),
                         0..=2 => format!("INSERT INTO c VALUES ({}, {b})", random.below(50)),
                         3 => format!("UPDATE c SET p = {a} WHERE id < {}", random.below(50)),
                         4 => format!("DELETE FROM c WHERE p = {a}"),
