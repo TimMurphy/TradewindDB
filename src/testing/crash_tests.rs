@@ -132,14 +132,21 @@ fn large_workload() -> Vec<Step> {
     let values = vec!["7"; 150].join(", ");
     vec![
         sql("CREATE TABLE a (id INTEGER PRIMARY KEY, name TEXT)"),
-        insert("a", 0..2, 9000),
+        sql(&format!(
+            "INSERT INTO a VALUES (0, '{}'), (1, '{}')",
+            Random::new(1).noise(9000),
+            Random::new(2).noise(1500)
+        )),
         Step::Commit(vec![
             "BEGIN".into(),
             format!(
                 "CREATE TABLE b (id INTEGER, name TEXT, {})",
                 columns.join(", ")
             ),
-            format!("INSERT INTO b VALUES (1, '{}', {values})", "z".repeat(3000)),
+            format!(
+                "INSERT INTO b VALUES (1, '{}', {values})",
+                "z".repeat(3000) + &Random::new(3).noise(2000)
+            ),
             "UPDATE a SET id = -id".into(),
             "COMMIT".into(),
         ]),

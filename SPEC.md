@@ -304,7 +304,7 @@ Measured on one Linux computer with an NVMe disk, with 200,000 rows in each tabl
 
 ## Milestone 9
 
-Rows can be large, and there are more types of values. This changes the file format, to version 6, which also saves which key of a table is the primary one. Later milestones raise the version again if they need to, and older files are upgraded when they are opened, as before.
+Rows can be large, and there are more types of values. This changes the file format, to version 6, which also saves which key of a table is the primary one. Version 6 isn't settled until the milestone is done, so a file made by a build from before that may not work in an older one of the same version. Later milestones raise the version again if they need to, and older files are upgraded when they are opened, as before.
 
 ### Large rows
 
@@ -312,8 +312,8 @@ The limits, and how large rows are handled, are the same as in PostgreSQL, which
 
 - A value of `TEXT` or `BLOB` can be up to 1 GB, which is 2^30 - 1 bytes. A table can have up to 1,600 columns.
 - A row can be up to 8,160 bytes, not counting what has been moved out of it. A row that is still larger is refused with an error. There is no other limit for a whole row, so one with many large values can be far larger than 1 GB.
-- Nothing happens to a row of up to a quarter of a page. That is about 2,000 bytes in PostgreSQL, and 1,000 here, because pages are half as large. In a larger row, the largest `TEXT` or `BLOB` value is compressed, then the next largest, until the row is small enough. If that isn't enough, the largest values are moved out of the row, one after the other. A value that is larger than a quarter of a page even when it is compressed is moved out at once.
-- A compressed value is only kept if that saves at least a quarter of its size. The compression is a simple and fast one of the LZ family, written from scratch like everything else.
+- Nothing happens to a row of up to a quarter of a page. That is about 2,000 bytes in PostgreSQL, and 1,000 here, because pages are half as large. In a larger row, the largest `TEXT` or `BLOB` value is compressed, then the next largest, until the row is small enough. If that isn't enough, the largest values are moved out of the row, one after the other. Texts of less than about 30 bytes are only moved if the row would be too large otherwise. A value that is larger than a quarter of a page even when it is compressed is moved out at once.
+- A compressed value is only kept if that saves at least a quarter of its size. The compression is a simple and fast one of the LZ family, written from scratch like everything else. It replaces what has been in the last 64 KiB before by where to find it.
 - What is left of a moved value is a reference of 18 bytes or less, with the value's number, its length, its stored length, and whether it is compressed.
 - Each table with such values has another tree for them. They are cut into pieces, of which four fit in a page, and the key of a piece is the value's number and the position of the piece. The numbers are never used again in the same table.
 - Moved values are only read if a statement needs them. A condition counts as one need: if it uses a large column, the column is read for every row that the condition is checked for. An `UPDATE` that doesn't change a moved value keeps it as it is, and doesn't write it again. One that changes it, and a `DELETE`, remove the old pieces in the same commit.
@@ -334,8 +334,8 @@ The limits, and how large rows are handled, are the same as in PostgreSQL, which
 
 ### Steps
 
-1. Format version 6, upgrading, and the trees for large values. Done. Until values are compressed, a row that is longer than a quarter of a page has its largest values moved out at once.
-2. Compression.
+1. Format version 6, upgrading, and the trees for large values. Done.
+2. Compression. Done. It takes about 4 seconds for a gigabyte, and source code gets half as large.
 3. `REAL` and `CAST`.
 4. `DECIMAL` and `AVG`.
 5. `BLOB`, `DATE` and `TIMESTAMP`.
@@ -421,7 +421,7 @@ These aren't planned in detail, and may never come: a server, recursive `WITH`, 
 - A tree's root page never moves.
 - A page that becomes empty is taken out of its tree, except for the root, and put on the list of free pages. New pages are taken from that list first. Pages that are only partly empty aren't merged, and the file never gets shorter.
 - The catalog, which holds the definitions of tables and indexes, is itself a B+tree. An index refers to its table by the table's root page, and to its columns by their positions. The entry of a table has the root page of its tree for large values, if it has one, and that of a key says whether it is the primary one. That isn't known for tables from before version 6, whose primary keys are shown as `NOT NULL UNIQUE`.
-- An encoded row takes up to 1,000 bytes in the tree of its table. Large values of a longer one are moved to the table's tree for them, and a row that is still longer is moved there as a whole, as described under [Large rows](#large-rows). That tree is made by the first commit that needs it.
+- An encoded row takes up to 1,000 bytes in the tree of its table. Large values of a longer one are compressed, or moved to the table's tree for them, and a row that is still longer is moved there as a whole, as described under [Large rows](#large-rows). That tree is made by the first commit that needs it.
 - The tree for large values holds pieces of up to 1,000 bytes, with the value's number and the piece's position as the key. It also has the next number, under the number 0. A transaction only gives its values their final numbers when it commits, so sessions don't have to agree on them before that.
 - A damaged file never causes a panic. Damage produces an error when the page it is in is read. A scan also checks that the leaf links agree with the interior pages.
 
@@ -527,3 +527,4 @@ None at the moment.
 | 2027-01-01 | Added `UNION`, `INTERSECT`, `EXCEPT`, `WITH` and `INSERT ... SELECT`. |
 | 2027-01-01 | Plain queries in `FROM` become a part of the query around them. Milestone 8 is done. |
 | 2027-01-01 | Format version 6. Texts can have up to 1 GB, rows 8,160 bytes without their large values, and tables 1,600 columns. |
+| 2027-01-01 | Large values are compressed. |

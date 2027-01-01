@@ -6,6 +6,7 @@ mod claims;
 pub mod disk;
 pub mod entry;
 pub mod large;
+mod lz;
 mod node;
 pub mod pager;
 pub mod row;

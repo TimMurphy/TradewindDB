@@ -3123,6 +3123,19 @@ fn tables_can_have_many_columns() {
     assert_eq!(rows(&mut db, "SELECT * FROM t")[0].len(), 1600);
     db.execute("DELETE FROM t").unwrap();
     assert!(rows(&mut db, "SELECT c1 FROM t").is_empty());
+
+    // Short texts can be moved out too, and take 13 bytes then.
+    let columns: Vec<_> = (0..480).map(|i| format!("c{i} TEXT")).collect();
+    db.execute(&format!("CREATE TABLE u ({})", columns.join(", ")))
+        .unwrap();
+    for length in [9, 18, 100] {
+        let values: Vec<_> = (0..480).map(|i| text(&format!("{i:0length$}"))).collect();
+        let marks = vec!["?"; 480].join(", ");
+        db.execute_with(&format!("INSERT INTO u VALUES ({marks})"), &values)
+            .unwrap();
+        assert_eq!(rows(&mut db, "SELECT * FROM u"), [values]);
+        db.execute("DELETE FROM u").unwrap();
+    }
 }
 
 /// This file is from before rows could be large, and before it was saved which

@@ -4,9 +4,11 @@
 //! a `u32` length and UTF-8 bytes for text, and nothing for the rest.
 //!
 //! In a table, a large value isn't in the row itself. Its tag is followed by a
-//! [`Reference`] instead. If a row is still too large for its tree, all that the
+//! [`Reference`] instead. Large values are also compressed if that helps, whether
+//! they are in the row or not. If a row is still too large for its tree, all that the
 //! tree has is a tag and where to find the row.
 
+use super::lz;
 use crate::error::{Error, Result};
 use crate::value::Value;
 
@@ -16,6 +18,8 @@ const TEXT: u8 = 2;
 const FALSE: u8 = 3;
 const TRUE: u8 = 4;
 const MOVED_TEXT: u8 = 5;
+const COMPRESSED_TEXT: u8 = 6;
+const MOVED_COMPRESSED_TEXT: u8 = 7;
 /// Is only at the start of a row.
 const MOVED_ROW: u8 = 255;
 
@@ -27,12 +31,41 @@ pub const MAX_LENGTH: usize = (1 << 30) - 1;
 pub struct Reference {
     /// Where to find it. No other value of the table ever had the same.
     pub number: u64,
-    /// How many bytes it has.
-    pub length: u32,
+    pub size: Size,
 }
 
-/// What a reference takes up in a row, and where in that the number is.
-pub const REFERENCE: usize = 13;
+/// How large a value is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Size {
+    /// How many bytes it has.
+    pub length: u32,
+    /// How many are left of them, if it is compressed.
+    pub compressed: Option<u32>,
+}
+
+impl Size {
+    pub fn stored(self) -> u32 {
+        self.compressed.unwrap_or(self.length)
+    }
+
+    /// What a reference to the value takes up in a row.
+    pub fn reference(self) -> usize {
+        match self.compressed {
+            Some(_) => 17,
+            None => 13,
+        }
+    }
+
+    /// Makes the value out of what is stored.
+    pub fn unpack(self, bytes: Vec<u8>) -> Result<Vec<u8>> {
+        match self.compressed {
+            Some(_) => lz::decompress(&bytes, self.length as usize),
+            None => Ok(bytes),
+        }
+    }
+}
+
+/// Where in a reference the number is.
 pub const NUMBER_AT: usize = 1;
 
 /// A value in an encoded row.
@@ -40,6 +73,8 @@ pub enum Field<'b> {
     /// One without content that could be large.
     Small(Value),
     Text(&'b [u8]),
+    /// A text as it is compressed, and how many bytes it has.
+    Compressed(&'b [u8], u32),
     Moved(Reference),
 }
 
@@ -49,6 +84,7 @@ impl Field<'_> {
         Ok(match self {
             Field::Small(value) => Ok(value),
             Field::Text(bytes) => Ok(text(bytes.to_vec())?),
+            Field::Compressed(bytes, length) => Ok(text(lz::decompress(bytes, length as usize)?)?),
             Field::Moved(reference) => Err(reference),
         })
     }
@@ -88,6 +124,8 @@ pub fn encode_small(value: &Value, bytes: &mut Vec<u8>) {
 
 /// What a text takes up in a row in addition to its bytes.
 pub const TEXT_HEADER: usize = 5;
+/// The same for a compressed one.
+pub const COMPRESSED_HEADER: usize = 9;
 
 pub fn encode_text(text: &[u8], bytes: &mut Vec<u8>) -> Result<()> {
     let length = u32::try_from(text.len())
@@ -98,17 +136,30 @@ pub fn encode_text(text: &[u8], bytes: &mut Vec<u8>) -> Result<()> {
     Ok(())
 }
 
+/// Encodes a text that is compressed, and had this length.
+pub fn encode_compressed(text: &[u8], length: u32, bytes: &mut Vec<u8>) {
+    bytes.push(COMPRESSED_TEXT);
+    bytes.extend(length.to_le_bytes());
+    bytes.extend((text.len() as u32).to_le_bytes());
+    bytes.extend(text);
+}
+
 pub fn encode_reference(reference: Reference, bytes: &mut Vec<u8>) {
-    bytes.push(MOVED_TEXT);
+    let Size { length, compressed } = reference.size;
+    bytes.push(match compressed {
+        Some(_) => MOVED_COMPRESSED_TEXT,
+        None => MOVED_TEXT,
+    });
     bytes.extend(reference.number.to_le_bytes());
-    bytes.extend(reference.length.to_le_bytes());
+    bytes.extend(length.to_le_bytes());
+    bytes.extend(compressed.map(u32::to_le_bytes).iter().flatten());
 }
 
 /// What a tree has for a row that isn't in it.
-pub fn encode_moved_row(reference: Reference) -> Vec<u8> {
+pub fn encode_moved_row(number: u64, length: u32) -> Vec<u8> {
     let mut bytes = vec![MOVED_ROW];
-    bytes.extend(reference.number.to_le_bytes());
-    bytes.extend(reference.length.to_le_bytes());
+    bytes.extend(number.to_le_bytes());
+    bytes.extend(length.to_le_bytes());
     bytes
 }
 
@@ -140,6 +191,18 @@ pub fn take_field<'b>(bytes: &mut &'b [u8]) -> Result<Field<'b>> {
         FALSE => Field::Small(Value::Boolean(false)),
         TRUE => Field::Small(Value::Boolean(true)),
         MOVED_TEXT => Field::Moved(take_reference(bytes)?),
+        COMPRESSED_TEXT => {
+            let length = u32::from_le_bytes(take(bytes)?);
+            let stored = u32::from_le_bytes(take(bytes)?) as usize;
+            let (text, rest) = bytes.split_at_checked(stored).ok_or_else(damaged)?;
+            *bytes = rest;
+            Field::Compressed(text, length)
+        }
+        MOVED_COMPRESSED_TEXT => {
+            let mut reference = take_reference(bytes)?;
+            reference.size.compressed = Some(u32::from_le_bytes(take(bytes)?));
+            Field::Moved(reference)
+        }
         _ => return Err(damaged()),
     })
 }
@@ -200,7 +263,10 @@ pub fn references(mut bytes: &[u8]) -> Result<Vec<Reference>> {
 fn take_reference(bytes: &mut &[u8]) -> Result<Reference> {
     Ok(Reference {
         number: u64::from_le_bytes(take(bytes)?),
-        length: u32::from_le_bytes(take(bytes)?),
+        size: Size {
+            length: u32::from_le_bytes(take(bytes)?),
+            compressed: None,
+        },
     })
 }
 

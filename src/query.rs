@@ -1424,8 +1424,13 @@ mod tests {
         let mut db = Database::open_on(Box::new(disk.clone())).unwrap();
         db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER, a TEXT)")
             .unwrap();
+        let mut random = Random::new(1);
         for id in 0..300 {
-            let values = [id.into(), (id * 7 % 300).into(), "x".repeat(20_000).into()];
+            let values = [
+                id.into(),
+                (id * 7 % 300).into(),
+                random.noise(20_000).into(),
+            ];
             db.execute_with("INSERT INTO t VALUES (?, ?, ?)", &values)
                 .unwrap();
         }
