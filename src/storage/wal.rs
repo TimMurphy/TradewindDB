@@ -90,6 +90,18 @@ struct Version {
     offset: u64,
 }
 
+/// Where a page is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    /// In a log, from which it has been read.
+    Log,
+    /// In the main file.
+    Main,
+    /// It was in this log, but isn't any more. If the log has been copied and
+    /// emptied since, the page is in the main file. Otherwise it is damaged.
+    Gone(usize),
+}
+
 /// What has happened to the main file since this session last looked.
 pub enum MainFile {
     Unchanged,
@@ -217,8 +229,9 @@ impl Wal {
     /// Writes the first state, once the header is known. Nobody else may have
     /// the database open.
     pub fn publish_first(&mut self, disk: &mut dyn Disk, header: MainHeader) -> io::Result<()> {
-        disk.truncate(FileId::State, 0)?;
-        self.publish(disk, |state| state.header = header)
+        self.state.sequence = 1;
+        self.state.header = header;
+        self.state.write_first(disk)
     }
 
     /// Changes the state for every session. Needs the lock for commits.
@@ -360,18 +373,16 @@ impl Wal {
         self.find(no, commit).map_or(0, |version| version.commit)
     }
 
-    /// Reads a page as it was after `commit`, if that is in a log. Otherwise
-    /// it is in the main file, perhaps because the log has just been copied
-    /// and emptied.
+    /// Reads a page as it was after `commit`, if that is in a log.
     pub fn read(
         &self,
         disk: &mut dyn Disk,
         no: PageNo,
         commit: u64,
         page: &mut Page,
-    ) -> Result<bool> {
+    ) -> io::Result<Place> {
         let Some(version) = self.find(no, commit) else {
-            return Ok(false);
+            return Ok(Place::Main);
         };
         let log = &self.state.logs[version.log];
         let (_, frame_header) = header_sizes(log.version);
@@ -387,18 +398,17 @@ impl Wal {
                 });
                 if intact {
                     page.copy_from_slice(&bytes[frame_header..]);
-                    return Ok(true);
+                    return Ok(Place::Log);
                 }
             }
         }
-        // If the log is still in use, nobody had a right to change it.
-        let now = State::read(disk)?.map(|state| state.logs[version.log]);
-        match now {
-            Some(now) if (now.status, now.generation) != (LogStatus::InUse, log.generation) => {
-                Ok(false)
-            }
-            _ => Err(damaged(disk, file)),
-        }
+        Ok(Place::Gone(version.log))
+    }
+
+    /// Whether a log is still what it was when this session last looked.
+    pub fn is_same_log(&self, log: usize, now: &State) -> bool {
+        let (then, now) = (&self.state.logs[log], &now.logs[log]);
+        (then.status, then.generation) == (now.status, now.generation)
     }
 
     /// The index of the log that has to be copied to the main file, if there
@@ -793,7 +803,7 @@ fn check_order(
     Ok(order)
 }
 
-fn damaged(disk: &dyn Disk, file: FileId) -> Error {
+pub fn damaged(disk: &dyn Disk, file: FileId) -> Error {
     Error::corrupt(format!("the log {} is damaged", disk.name(file)))
 }
 
@@ -834,7 +844,7 @@ fn check_is_blank(disk: &mut dyn Disk, file: FileId, file_length: u64) -> Result
     }
     Err(Error::corrupt(format!(
         "{} is damaged or not a TradewindDB log, but has the name of this database's log; \
-         if it is another program's, move it away or rename the database",
+         if it is another program's, move it away",
         disk.name(file)
     )))
 }

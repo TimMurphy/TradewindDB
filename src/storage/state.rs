@@ -9,6 +9,9 @@
 //! while writing one, or that reads one while it is being written, therefore
 //! still has the other. Nothing here has to survive a crash of the system: the
 //! first session to open a database writes it from what is in the logs.
+//!
+//! Before the slots, the file has magic bytes, so that another program's file
+//! isn't taken for it.
 
 use std::io;
 
@@ -19,6 +22,15 @@ use super::pager::Header;
 /// The numbers in a slot, before its checksum.
 const FIELDS: usize = 24;
 const SLOT: usize = FIELDS * 8 + 4;
+
+const MAGIC: &[u8; 8] = b"TRADEWST";
+
+/// Whether a file that starts with these bytes can be a state file, perhaps
+/// one that was never finished. `start` is the first 8 bytes, if there are
+/// that many.
+pub fn is_state_file(start: &[u8]) -> bool {
+    MAGIC.starts_with(start) || start.iter().all(|&byte| byte == 0)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LogStatus {
@@ -161,17 +173,27 @@ impl State {
     /// Reads the newest state. Returns `None` if there is none, or, unless
     /// the caller holds the lock for commits, if it was being changed.
     pub fn read(disk: &mut dyn Disk) -> io::Result<Option<State>> {
-        let mut slots = [0; 2 * SLOT];
-        let length = disk.length(FileId::State)?.min(slots.len() as u64) as usize;
-        disk.read(FileId::State, 0, &mut slots[..length])?;
-        let states = slots.chunks(SLOT).filter_map(State::decode);
+        let mut file = [0; MAGIC.len() + 2 * SLOT];
+        let length = disk.length(FileId::State)?.min(file.len() as u64) as usize;
+        disk.read(FileId::State, 0, &mut file[..length])?;
+        let states = file[MAGIC.len()..].chunks(SLOT).filter_map(State::decode);
         Ok(states.max_by_key(|state| state.sequence))
     }
 
     /// Writes the state over the older of the two slots.
     pub fn write(&self, disk: &mut dyn Disk) -> io::Result<()> {
-        let slot = self.sequence % 2 * SLOT as u64;
+        let slot = MAGIC.len() as u64 + self.sequence % 2 * SLOT as u64;
         disk.write(FileId::State, slot, &self.encode())
+    }
+
+    /// Replaces the whole file, whatever it has. Nobody else may be using it.
+    pub fn write_first(&self, disk: &mut dyn Disk) -> io::Result<()> {
+        disk.truncate(FileId::State, 0)?;
+        let mut file = MAGIC.to_vec();
+        file.resize(MAGIC.len() + 2 * SLOT, 0);
+        let slot = MAGIC.len() + (self.sequence % 2) as usize * SLOT;
+        file[slot..slot + SLOT].copy_from_slice(&self.encode());
+        disk.write(FileId::State, 0, &file)
     }
 }
 
@@ -213,6 +235,7 @@ mod tests {
         let mut disk = SimDisk::new();
         disk.open_folder().unwrap();
         assert_eq!(State::read(&mut disk).unwrap(), None);
+        state(0).write_first(&mut disk).unwrap();
         for sequence in 1..5 {
             state(sequence).write(&mut disk).unwrap();
             assert_eq!(State::read(&mut disk).unwrap(), Some(state(sequence)));

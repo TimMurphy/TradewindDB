@@ -142,8 +142,9 @@ Many readers and writers can use a database at once, from threads of one program
 
 ## Lock folder
 
-- While a database is open, there is a folder named after the database file with `-lock` added, such as `ports.tradewind-lock`. It has the files that sessions lock, and one in which they tell each other the state of the database: how far each log goes, which log commits go to, and the newest header. The last session to close the database removes it. Nothing in it has to survive, and what a killed program leaves is replaced. Other files in it are left alone.
-- The directory of the database has to be writable, even for reading. On Unix, the folder is as accessible as the database.
+- While a database is open, there is a folder named after the database file with `-lock` added, such as `ports.tradewind-lock`. It has the files that sessions lock, and one in which they tell each other the state of the database: how far each log goes, which log commits go to, and the newest header. The last session to close the database removes it. Nothing in it has to survive, and what a killed program leaves is replaced.
+- Something else with the name of the folder, or a file in it that isn't the engine's, is refused and left alone. So are symbolic links.
+- The directory of the database has to be writable, even for reading, and the disk needs a little free space. On Unix, the folder is as accessible as the database.
 - Opening and closing take turns. The first session to open a database recovers it, and the last to close it does the final checkpoint.
 - Commits take turns too. A session marks the log as busy before it writes to it, and tells the others about the commit once it is synced. If the next session to commit finds the log busy, the one before was killed, and its unfinished commit is removed.
 - A snapshot holds a shared lock that belongs to the log that commits go to at the time. A log can be copied to the main file once nobody holds its lock. Commits go on during that.
@@ -190,3 +191,4 @@ Many readers and writers can use a database at once, from threads of one program
 | 2027-01-01 | Designed milestone 4: transactions hold rows, two logs, and a folder of lock files. Waiting for a row is limited to 10 seconds, each thread opens the database for itself, and single statements that conflict are run again. |
 | 2027-01-01 | Two logs, used in turn. Format version 4 and log version 2, to which files are upgraded when they are opened. |
 | 2027-01-01 | Added the lock folder, through which sessions coordinate. Opening a database now needs a writable directory. |
+| 2027-01-01 | Something else in place of the lock folder or its files is refused and left alone. Opening a database needs a little free disk space. |

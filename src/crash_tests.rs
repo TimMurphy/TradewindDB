@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::sim_disk::{Fault, SimDisk, Survival};
 use crate::storage::checksum::crc32c;
-use crate::storage::disk::{FileId, LOGS};
+use crate::storage::disk::{Disk, FileId, LOGS};
 use crate::storage::pager::{PAGE_SIZE, seal};
 use crate::test_util::Random;
 use crate::{Database, Error, QueryResult, Result, Value};
@@ -558,6 +558,34 @@ fn disk_with_log() -> (SimDisk, Vec<Contents>) {
     drop(db);
     disk.revive();
     (disk, states)
+}
+
+/// After a power failure, the state file may be older than the logs. An error
+/// before the logs have been read must not make anything rely on it.
+#[test]
+fn an_error_while_opening_does_not_lose_commits() {
+    for operation in 0..12 {
+        let disk = SimDisk::new();
+        let mut db = open(&disk).unwrap();
+        db.execute("CREATE TABLE a (id INTEGER NOT NULL, name TEXT)")
+            .unwrap();
+        db.execute("INSERT INTO a VALUES (1, 'x')").unwrap();
+        let mut file: Box<dyn Disk> = Box::new(disk.clone());
+        file.open_folder().unwrap();
+        let mut old = vec![0; file.length(FileId::State).unwrap() as usize];
+        file.read(FileId::State, 0, &mut old).unwrap();
+        db.execute("INSERT INTO a VALUES (2, 'x')").unwrap();
+        let expected = contents(&mut db);
+        disk.set_fault(disk.operations(), Fault::Crash);
+        drop(db);
+        disk.revive();
+        file.write(FileId::State, 0, &old).unwrap();
+
+        disk.set_fault(disk.operations() + operation, Fault::Error);
+        drop(open(&disk));
+        let found = contents(&mut open(&disk).or_else(|_| open(&disk)).unwrap());
+        assert_eq!(found, expected, "operation {operation}");
+    }
 }
 
 #[test]

@@ -16,7 +16,7 @@ use super::checksum::crc32c;
 use super::disk::{Disk, FileId, LOGS, Lock, LockKind};
 use super::node;
 use super::state::{LogState, LogStatus, State};
-use super::wal::{AppendError, MainFile, Outcome, Wal};
+use super::wal::{AppendError, MainFile, Outcome, Place, Wal, damaged};
 use crate::error::{Error, Result};
 
 pub const PAGE_SIZE: usize = 4096;
@@ -182,6 +182,7 @@ pub struct Pager {
     writing: bool,
     /// Which of [`Lock::Snapshots`] this holds, if any.
     snapshot: Option<usize>,
+    /// Whether there is nothing to do any more when this is dropped.
     closed: bool,
 }
 
@@ -211,17 +212,19 @@ impl Pager {
             gate: true,
             writing: false,
             snapshot: None,
-            closed: false,
+            // Until the database has been recovered, or somebody else turns
+            // out to have it open, the state file can't be trusted. Closing
+            // the database would rely on it, and could lose commits.
+            closed: true,
         };
         if pager.disk.try_lock(Lock::Open, LockKind::Exclusive)? {
             if let Err(e) = pager.recover() {
-                // There is nothing to close, and nobody else is here.
-                pager.closed = true;
                 pager.disk.remove_folder();
                 return Err(e);
             }
-            // If this fails, because the disk is full for example, the data
-            // can still be read from the logs.
+            pager.closed = false;
+            // If this fails, because there is no space for the main file to
+            // grow for example, the data can still be read from the logs.
             if let Err(e) = pager.checkpoint(0)
                 && (pager.failed || matches!(e, Error::Corrupt(_)))
             {
@@ -231,6 +234,7 @@ impl Pager {
         }
         // Nobody can take it exclusively now, because that needs the gate.
         pager.disk.lock(Lock::Open, LockKind::Shared)?;
+        pager.closed = false;
         if !pager.new {
             pager.open_gate();
             pager.begin()?;
@@ -267,7 +271,10 @@ impl Pager {
                 disk.write(FileId::Main, 0, &main.encode()[..])?;
                 disk.sync(FileId::Main)?;
             }
-            self.wal.read(disk, 0, self.wal.last_commit(), &mut page)?;
+            let last = self.wal.last_commit();
+            if let Place::Gone(log) = self.wal.read(disk, 0, last, &mut page)? {
+                return Err(damaged(disk, LOGS[log]));
+            }
             self.header = Header {
                 id: main.id,
                 ..Header::decode(&page)?
@@ -593,7 +600,19 @@ impl Pager {
     /// be newer than that.
     fn read(&mut self, no: PageNo, commit: u64) -> Result<Box<Page>> {
         let mut page = Box::new([0; PAGE_SIZE]);
-        if !self.wal.read(self.disk.as_mut(), no, commit, &mut page)? {
+        let place = self.wal.read(self.disk.as_mut(), no, commit, &mut page)?;
+        if let Place::Gone(log) = place {
+            // Whoever has the lock for commits can't wait for it, but the
+            // state isn't changing then either.
+            let now = match self.writing {
+                true => State::read(self.disk.as_mut())?.ok_or_else(|| self.state_missing())?,
+                false => self.read_state()?,
+            };
+            if self.wal.is_same_log(log, &now) {
+                return Err(damaged(self.disk.as_ref(), LOGS[log]));
+            }
+        }
+        if place != Place::Log {
             let result = self.disk.read(FileId::Main, offset(no), &mut page[..]);
             result.map_err(|e| match e.kind() {
                 std::io::ErrorKind::UnexpectedEof => too_short(),
@@ -1034,6 +1053,39 @@ mod tests {
             assert_eq!(reader.page(no).unwrap()[7], 1, "page {no}");
         }
         reader.end();
+    }
+
+    /// The state may be changing just when a session looks whether a log has
+    /// been emptied. That is no damage.
+    #[test]
+    fn a_state_that_is_changing_is_read_again() {
+        let disk = SimDisk::new();
+        let mut writer = open(&disk);
+        writer.set_checkpoint_size(0);
+        writer.allocate().unwrap();
+        writer.set_catalog_root(1);
+        writer.commit().unwrap();
+        let mut holder = open(&disk);
+        holder.begin().unwrap();
+        writer.page_mut(1).unwrap()[7] = 1;
+        writer.commit().unwrap();
+        // The page is in the first log, and the snapshot is of the second.
+        let mut reader = open(&disk);
+        reader.begin().unwrap();
+        holder.end();
+        writer.checkpoint(0).unwrap();
+        let mut file: Box<dyn Disk> = Box::new(disk.clone());
+        file.truncate(FileId::Log, 0).unwrap();
+
+        file.open_folder().unwrap();
+        let mut good = vec![0; file.length(FileId::State).unwrap() as usize];
+        file.read(FileId::State, 0, &mut good).unwrap();
+        let torn = vec![0xFF; good.len()];
+        file.write(FileId::State, 0, &torn).unwrap();
+        disk.interrupt(Lock::Commit, move || {
+            file.write(FileId::State, 0, &good).unwrap();
+        });
+        assert_eq!(reader.page(1).unwrap()[7], 1);
     }
 
     /// A session that does nothing for a while may miss that both logs were

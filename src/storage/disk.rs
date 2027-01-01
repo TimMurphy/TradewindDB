@@ -8,6 +8,7 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+use super::state::is_state_file;
 use crate::error::{Error, Result};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -217,7 +218,7 @@ impl RealDisk {
             FileId::State => {
                 let file = match self.state.take() {
                     Some(file) => file,
-                    None => self.open_in_folder("state")?,
+                    None => self.open_state()?,
                 };
                 return Ok(self.state.insert(file));
             }
@@ -246,25 +247,48 @@ impl RealDisk {
                 FILE_SHARE_READ_AND_WRITE,
             );
         }
+        // A link could lead to somebody else's file, and would be followed.
+        let refuse_link = |file| match fs::symlink_metadata(&path) {
+            Ok(found) if !found.is_file() => Err(not_ours(&path)),
+            _ => Ok(file),
+        };
         match options.open(&path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            result => return result,
+            result => return result.and_then(refuse_link),
         }
+        let mut new = options.clone();
+        new.create_new(true);
         #[cfg(unix)]
-        {
-            let mut private = options.clone();
-            std::os::unix::fs::OpenOptionsExt::mode(&mut private, 0o600);
-            match private.create_new(true).open(&path) {
-                Ok(file) => {
-                    share_like(&file, &self.main, false);
-                    return Ok(file);
-                }
-                // Another session was faster.
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(e) => return Err(e),
+        std::os::unix::fs::OpenOptionsExt::mode(&mut new, 0o600);
+        match new.open(&path) {
+            Ok(file) => {
+                #[cfg(unix)]
+                share_like(&file, &self.main, false);
+                Ok(file)
             }
+            // Another session was faster, or this is a link to nowhere.
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => match options.open(&path) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    match fs::symlink_metadata(&path) {
+                        Ok(found) if !found.is_file() => Err(not_ours(&path)),
+                        _ => Err(e),
+                    }
+                }
+                result => result.and_then(refuse_link),
+            },
+            Err(e) => Err(e),
         }
-        options.create(true).truncate(false).open(&path)
+    }
+
+    /// Opens the state file, and makes sure that it is one.
+    fn open_state(&self) -> io::Result<File> {
+        let file = self.open_in_folder("state")?;
+        let mut start = Vec::new();
+        (&file).take(8).read_to_end(&mut start)?;
+        if !is_state_file(&start) {
+            return Err(not_ours(&self.folder.join("state")));
+        }
+        Ok(file)
     }
 
     /// The file of a lock, opened if it hasn't been yet.
@@ -285,6 +309,26 @@ impl RealDisk {
             FileId::Log2 => Ok(&mut self.log2),
         }
     }
+}
+
+/// Whether an open file or folder is what is at this path, and not something
+/// that a symbolic link there leads to.
+#[cfg(unix)]
+fn is_at(file: &File, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let (Ok(ours), Ok(found)) = (file.metadata(), fs::symlink_metadata(path)) else {
+        return false;
+    };
+    (ours.dev(), ours.ino()) == (found.dev(), found.ino())
+}
+
+/// For something in the place of the lock folder or of a file in it.
+fn not_ours(path: &Path) -> io::Error {
+    io::Error::other(format!(
+        "{} is not TradewindDB's, but has the name of something that it needs while the \
+         database is open; move it away",
+        path.display()
+    ))
 }
 
 fn lock_index(lock: Lock) -> usize {
@@ -461,15 +505,24 @@ impl Disk for RealDisk {
         loop {
             self.state = None;
             self.locks = Default::default();
-            match fs::create_dir(&self.folder) {
-                Ok(()) =>
-                {
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+            match builder.create(&self.folder) {
+                Ok(()) => {
                     #[cfg(unix)]
-                    if let Ok(folder) = File::open(&self.folder) {
+                    if let Ok(folder) = File::open(&self.folder)
+                        && is_at(&folder, &self.folder)
+                    {
                         share_like(&folder, &self.main, true);
                     }
                 }
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    match fs::symlink_metadata(&self.folder) {
+                        Ok(found) if !found.is_dir() => return Err(not_ours(&self.folder)),
+                        _ => {}
+                    }
+                }
                 Err(e) => {
                     let message = format!(
                         "can't create the folder {}, which is needed while the database is open: {e}",
@@ -506,13 +559,21 @@ impl Disk for RealDisk {
     }
 
     fn remove_folder(&mut self) {
+        // If it was never opened, it may be somebody else's.
+        let state_is_ours = self.state.is_some();
         // Closed first, because Windows can't always remove an open file.
         self.state = None;
         let gate = self.locks[lock_index(Lock::Gate)].take();
         self.locks = Default::default();
-        let _ = fs::remove_file(self.folder.join("state"));
+        if state_is_ours {
+            let _ = fs::remove_file(self.folder.join("state"));
+        }
         for lock in LOCKS.iter().skip(1) {
-            let _ = fs::remove_file(self.folder.join(lock.name()));
+            // These never have anything in them.
+            let path = self.folder.join(lock.name());
+            if fs::symlink_metadata(&path).is_ok_and(|file| file.is_file() && file.len() == 0) {
+                let _ = fs::remove_file(path);
+            }
         }
         // The gate goes last. On Unix it stays locked until then. On Windows
         // this fails if another session has opened it in the meantime.
@@ -563,4 +624,17 @@ impl Disk for RealDisk {
             *file = None;
         }
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn a_link_is_not_what_it_leads_to() {
+    let name = format!("tradewind-link-{}", std::process::id());
+    let folder = std::env::temp_dir().join(name);
+    let link = folder.join("link");
+    fs::create_dir(&folder).unwrap();
+    std::os::unix::fs::symlink(&folder, &link).unwrap();
+    assert!(is_at(&File::open(&folder).unwrap(), &folder));
+    assert!(!is_at(&File::open(&link).unwrap(), &link));
+    fs::remove_dir_all(&folder).unwrap();
 }

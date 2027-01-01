@@ -593,7 +593,11 @@ fn the_lock_folder_is_only_there_while_it_is_needed() {
 
     // What a killed program left doesn't matter, and nor does damage to it.
     std::fs::create_dir(&folder).unwrap();
-    std::fs::write(folder.join("state"), "x".repeat(1000)).unwrap();
+    std::fs::write(
+        folder.join("state"),
+        format!("TRADEWST{}", "x".repeat(1000)),
+    )
+    .unwrap();
     std::fs::write(folder.join("commit"), "").unwrap();
     assert_eq!(ids(&mut file.open()), [1, 2, 3, -4]);
     assert!(!folder.exists());
@@ -606,11 +610,50 @@ fn the_lock_folder_is_only_there_while_it_is_needed() {
     assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
     std::fs::remove_dir_all(&folder).unwrap();
 
+    // Even if it has the name of one of ours.
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("state"), "important").unwrap();
+    std::fs::write(folder.join("commit"), "important").unwrap();
+    let error = Database::open(&file).err().unwrap().to_string();
+    assert!(error.contains("is not TradewindDB's"), "{error}");
+    for name in ["state", "commit"] {
+        assert_eq!(std::fs::read(folder.join(name)).unwrap(), b"important");
+    }
+    std::fs::remove_dir_all(&folder).unwrap();
+
     // So is a file in place of the folder.
     std::fs::write(&folder, "important").unwrap();
     assert!(matches!(Database::open(&file), Err(Error::Io(_))));
     assert_eq!(std::fs::read(&folder).unwrap(), b"important");
     std::fs::remove_file(&folder).unwrap();
+}
+
+/// Links could lead to other files, or nowhere.
+#[cfg(unix)]
+#[test]
+fn links_in_place_of_the_lock_folder_are_refused() {
+    use std::os::unix::fs::symlink;
+    let file = TempFile::new("links");
+    drop(sample(&file));
+    let folder = file.lock_folder();
+    let target = TempFile::new("links-target");
+    for exists in [false, true] {
+        if exists {
+            std::fs::write(&target, "").unwrap();
+        }
+        symlink(&target, &folder).unwrap();
+        assert!(matches!(Database::open(&file), Err(Error::Io(_))));
+        std::fs::remove_file(&folder).unwrap();
+        for name in ["gate", "state"] {
+            std::fs::create_dir(&folder).unwrap();
+            symlink(&target, folder.join(name)).unwrap();
+            assert!(matches!(Database::open(&file), Err(Error::Io(_))));
+            assert_eq!(target.0.exists(), exists);
+            assert!(!exists || std::fs::read(&target).unwrap().is_empty());
+            std::fs::remove_dir_all(&folder).unwrap();
+        }
+    }
+    assert_eq!(ids(&mut file.open()), [1, 2, 3, -4]);
 }
 
 /// Enough changes to fill a log several times.
