@@ -23,6 +23,7 @@
 
 #![forbid(unsafe_code)]
 
+mod actions;
 mod build;
 mod catalog;
 mod changes;
@@ -746,7 +747,7 @@ impl Database {
         }
         if self.pager.is_outdated() {
             let (pager, changes) = (&mut self.pager, &mut self.changes);
-            foreign::check_new(pager, changes, &self.catalog)?;
+            rules::check_new(pager, changes, &self.catalog, newest.as_ref())?;
         }
         if self.catalog.has_changes() {
             self.catalog.apply(&mut self.pager, newest.as_ref())?;

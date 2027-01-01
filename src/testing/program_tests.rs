@@ -2565,6 +2565,158 @@ fn what_a_new_foreign_key_needs_is_kept() {
     );
 }
 
+/// What somebody else does to rows that refer to a changed or deleted one is waited
+/// for, and noticed.
+#[test]
+fn actions_wait_for_others() {
+    let disk = || {
+        let disk = disk_with_references();
+        let sql = "ALTER TABLE c DROP CONSTRAINT c_p_fkey; ALTER TABLE c ADD FOREIGN KEY (p) \
+                   REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE; INSERT INTO c VALUES (3, 2)";
+        session(&disk).execute_script(sql).unwrap();
+        disk
+    };
+    for (sql, left) in [
+        ("DELETE FROM p WHERE id = 2", "0 rows"),
+        ("UPDATE p SET id = 9 WHERE id = 2", "2 rows"),
+    ] {
+        for (other, left) in [
+            ("INSERT INTO c VALUES (4, 2)", left),
+            ("UPDATE c SET p = 2 WHERE id = 2", left),
+            ("UPDATE c SET p = 1 WHERE id = 3", "0 rows"),
+            ("DELETE FROM c WHERE id = 3", "0 rows"),
+        ] {
+            let disk = disk();
+            take_turns(
+                &disk.fork(),
+                &[
+                    (0, "BEGIN", "fine"),
+                    (0, "SELECT * FROM c", "3 rows"),
+                    (1, other, "fine"),
+                    (0, sql, "conflict"),
+                ],
+            );
+            take_turns(
+                &disk,
+                &[
+                    (0, "BEGIN", "fine"),
+                    (0, other, "fine"),
+                    (1, sql, "timeout"),
+                    (0, "COMMIT", "fine"),
+                    (1, sql, "fine"),
+                    (1, "SELECT * FROM c WHERE p = 2", "0 rows"),
+                    (1, "SELECT * FROM c WHERE p = 9", left),
+                ],
+            );
+            assert_eq!(broken_references(&mut session(&disk)).unwrap(), 0);
+        }
+    }
+}
+
+/// A new rule is also right for the rows that others have committed meanwhile.
+#[test]
+fn new_rules_hold_for_rows_of_others() {
+    let check = "ALTER TABLE c ADD CONSTRAINT few CHECK (id < 10)";
+    let refer = "ALTER TABLE c ADD CONSTRAINT other FOREIGN KEY (p) REFERENCES p";
+    for (rule, other, end) in [
+        (check, "INSERT INTO c VALUES (10, 1)", "conflict"),
+        (check, "UPDATE c SET id = 11 WHERE id = 1", "conflict"),
+        (check, "INSERT INTO c VALUES (9, 1)", "fine"),
+        (refer, "INSERT INTO c VALUES (3, 7)", "conflict"),
+        (refer, "DELETE FROM p WHERE id = 1", "conflict"),
+        (refer, "DELETE FROM p WHERE id = 2", "fine"),
+    ] {
+        let disk = disk_with_references();
+        let sql = "ALTER TABLE c DROP CONSTRAINT c_p_fkey";
+        session(&disk).execute(sql).unwrap();
+        take_turns(
+            &disk.fork(),
+            &[
+                (0, "BEGIN", "fine"),
+                (0, rule, "fine"),
+                (1, other, "fine"),
+                (0, "COMMIT", end),
+            ],
+        );
+        // The other way round, the other doesn't know the rule.
+        let is_about_c = !other.contains(" p ") || rule == refer;
+        take_turns(
+            &disk,
+            &[
+                (0, "BEGIN", "fine"),
+                (0, other, "fine"),
+                (1, rule, "fine"),
+                (0, "COMMIT", if is_about_c { "conflict" } else { "fine" }),
+            ],
+        );
+    }
+    // A foreign key that was dropped and added again isn't the same.
+    take_turns(
+        &disk_with_references(),
+        &[
+            (0, "BEGIN", "fine"),
+            (0, "INSERT INTO c VALUES (5, 2)", "fine"),
+            (1, "BEGIN", "fine"),
+            (1, "ALTER TABLE c DROP CONSTRAINT c_p_fkey", "fine"),
+            (1, "DELETE FROM p WHERE id = 2", "fine"),
+            (1, "ALTER TABLE c ADD FOREIGN KEY (p) REFERENCES p", "fine"),
+            (1, "COMMIT", "fine"),
+            (0, "COMMIT", "conflict"),
+        ],
+    );
+    // A new column's default isn't right for the first row.
+    take_turns(
+        &disk_with_references(),
+        &[
+            (1, "DELETE FROM c", "fine"),
+            (0, "BEGIN", "fine"),
+            (
+                0,
+                "ALTER TABLE c ADD n INTEGER DEFAULT 0 CHECK (n > 0)",
+                "fine",
+            ),
+            (1, "INSERT INTO c VALUES (1, 1)", "fine"),
+            (0, "COMMIT", "conflict"),
+        ],
+    );
+    // Without rows, it doesn't matter.
+    take_turns(
+        &disk_with_references(),
+        &[
+            (1, "DELETE FROM c", "fine"),
+            (0, "BEGIN", "fine"),
+            (
+                0,
+                "ALTER TABLE c ADD n INTEGER DEFAULT 9 REFERENCES p",
+                "fine",
+            ),
+            (1, "INSERT INTO p VALUES (8, 1)", "fine"),
+            (0, "COMMIT", "fine"),
+        ],
+    );
+    // Two rules at once.
+    take_turns(
+        &disk_with_references(),
+        &[
+            (0, "BEGIN", "fine"),
+            (0, "SELECT * FROM c", "2 rows"),
+            (1, check, "fine"),
+            (0, "ALTER TABLE c DROP CONSTRAINT c_p_fkey", "conflict"),
+            (0, "ROLLBACK", "fine"),
+            (0, "BEGIN", "fine"),
+            (0, "ALTER TABLE c DROP CONSTRAINT few", "fine"),
+            (1, "ALTER TABLE c DROP CONSTRAINT few", "timeout"),
+            (
+                1,
+                "INSERT INTO c VALUES (20, 1)",
+                "constraint violated: a row of table 'c' breaks the rule 'few': CHECK (id < 10)",
+            ),
+            (0, "COMMIT", "fine"),
+            (1, "INSERT INTO c VALUES (20, 1)", "fine"),
+        ],
+    );
+}
+
 /// Programs add, change and remove rows that refer to each other, and the tables
 /// with them. At no time does any of them see a reference to nothing.
 #[test]
@@ -2576,6 +2728,16 @@ fn references_stay_right_while_programs_change_rows() {
             let mut db = session(&disk);
             db.execute("CREATE INDEX i ON c (p)").unwrap();
         }
+        let action = match seed % 3 {
+            0 => "",
+            1 => "ON DELETE CASCADE ON UPDATE CASCADE",
+            _ => "ON DELETE SET NULL ON UPDATE SET DEFAULT",
+        };
+        let change = format!(
+            "ALTER TABLE c DROP CONSTRAINT c_p_fkey; ALTER TABLE c ADD FOREIGN KEY (p) \
+             REFERENCES p {action}"
+        );
+        session(&disk).execute_script(&change).unwrap();
         interleave(&disk, seed, 3, |index, disk| {
             let mut random = Random::new(seed * 10 + index as u64);
             let mut db = Database::open_on(Box::new(disk.clone())).unwrap();
@@ -2586,7 +2748,9 @@ fn references_stay_right_while_programs_change_rows() {
                 let mut statements = Vec::new();
                 for _ in 0..size {
                     let (a, b) = (random.below(4) + 1, random.below(4) + 1);
-                    statements.push(match random.below(12) {
+                    statements.push(match random.below(13) {
+                        // Without a transaction, rows can be wrong in between.
+                        12 if is_open => change.clone(),
                         0..=2 => format!("INSERT INTO c VALUES ({}, {b})", random.below(50)),
                         3 => format!("UPDATE c SET p = {a} WHERE id < {}", random.below(50)),
                         4 => format!("DELETE FROM c WHERE p = {a}"),
@@ -2610,7 +2774,7 @@ fn references_stay_right_while_programs_change_rows() {
                 }
                 for sql in statements {
                     result = result.and_then(|()| db.execute_script(&sql));
-                    if sql.starts_with("ALTER") && result.is_ok() {
+                    if sql.ends_with("RENAME TO e") && result.is_ok() {
                         result = db.execute_script("ALTER TABLE e RENAME TO c");
                     }
                 }

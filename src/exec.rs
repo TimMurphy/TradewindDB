@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use crate::actions;
 use crate::catalog::{Catalog, Index, Table};
 use crate::changes::{self, Changes, Columns, KeyChanges, KeyFinder, RowId, Scan};
 use crate::error::{Error, Result};
@@ -13,11 +14,11 @@ use crate::number;
 use crate::order;
 use crate::prepared;
 use crate::query::{self, Plan, Query, Read, Source};
-use crate::rules::Checks;
+use crate::rules::{self, Checks};
 use crate::scope::{Scope, columns_of};
 use crate::sql::ast::{
-    Alteration, Assignments, Column, Expr, Identity, Insert, Item, Name, NewCheck, NewRows,
-    OnConflict, Select, Statement,
+    Alteration, Assignments, Column, Expr, Identity, Insert, Item, Name, NewRows, OnConflict,
+    Select, Statement,
 };
 use crate::storage::large::{NewField, NewRow};
 use crate::storage::pager::Pager;
@@ -268,7 +269,7 @@ fn explain_values(
 }
 
 /// What a statement gives back of the rows that it changes.
-struct Returning {
+pub struct Returning {
     columns: Vec<String>,
     exprs: Vec<Expr<usize>>,
     rows: Vec<Vec<Value>>,
@@ -324,7 +325,7 @@ impl Returning {
 fn alter_table(
     pager: &mut Pager,
     catalog: &mut Catalog,
-    changes: &Changes,
+    changes: &mut Changes,
     table: &str,
     change: Alteration,
 ) -> Result<()> {
@@ -336,51 +337,45 @@ fn alter_table(
         }
         Alteration::AddColumn(mut column, rules) => {
             let value = default_value(&column, now)?;
-            let others = |check: &NewCheck| {
-                let mut found = false;
-                let expr = &check.condition.expr;
-                expr.for_each_column(&mut |name| found |= name.column != column.name);
-                found
-            };
-            let altered = catalog
-                .table(table)?
-                .with_column(column.clone(), rules.clone())?;
-            let place = altered.columns.len() - 1;
-            let checks = Checks::new(&altered, now, |other| other == place)?;
-            let mut row = vec![Value::Null; place];
-            row.push(value.clone());
             let problem = if column.identity.is_some() {
                 Some("its numbers are assigned automatically")
             } else if !rules.keys.is_empty() {
                 Some("it is a key")
             } else if column.not_null && value == Value::Null {
                 Some("it can't be NULL and has no default")
-            } else if rules.checks.iter().any(others) {
-                Some("it has a CHECK with other columns")
-            } else if !rules.foreign_keys.is_empty() && value != Value::Null {
-                Some("it has a default that refers to another row")
-            } else if checks.test(&row).is_err() {
-                Some("its default breaks its CHECK")
             } else {
                 column.added = Some(value);
                 None
             };
+            let has_rows = changes.has_rows(pager, catalog.table(table)?)?;
             if let Some(problem) = problem
-                && changes.has_rows(pager, catalog.table(table)?)?
+                && has_rows
             {
                 return Err(Error::Constraint(format!(
                     "column '{}' can't be added to a table that has rows, because {problem}",
                     column.name
                 )));
             }
-            catalog.add_column(pager, table, column, rules)
+            let count = catalog.table(table)?.columns.len();
+            let has_rules = !rules.checks.is_empty() || !rules.foreign_keys.is_empty();
+            catalog.add_column(pager, table, column, rules)?;
+            match has_rows && has_rules {
+                true => rules::check_rows(pager, changes, catalog, table, count),
+                false => Ok(()),
+            }
         }
+        Alteration::AddRule(rules) => {
+            catalog.add_rules(pager, table, rules)?;
+            let count = catalog.table(table)?.columns.len();
+            rules::check_rows(pager, changes, catalog, table, count)
+        }
+        Alteration::DropRule(name) => catalog.drop_rule(pager, table, &name),
         Alteration::DropColumn(column) => catalog.drop_column(pager, table, &column),
     }
 }
 
 /// What a column has without a value.
-fn default_value(column: &Column, now: Timestamp) -> Result<Value> {
+pub fn default_value(column: &Column, now: Timestamp) -> Result<Value> {
     let Some(default) = &column.default else {
         return Ok(Value::Null);
     };
@@ -515,7 +510,7 @@ impl Inserter<'_> {
         {
             self.numbers.add(number);
         }
-        self.keys.add(self.table, None, Some(row))?;
+        self.keys.add(self.table, None, None, Some(row))?;
         if let Some(returning) = &mut self.returning {
             returning.add(source, row)?;
         }
@@ -603,24 +598,19 @@ fn insert(
     };
     source.pager.remove_temporary();
     let Inserter {
-        mut numbers,
-        keys,
+        numbers,
+        mut keys,
         returning,
         rows,
         ..
     } = inserter;
     let count = (rows.len() + changed.len()) as u64;
-    let ids: Vec<_> = changed.iter().map(|(id, _)| *id).collect();
-    changes::claim(pager, catalog, table, &ids)?;
-    numbers.claim(pager, catalog, table)?;
-    changes.put_numbers(table, numbers);
-    for (id, row) in changed {
-        changes.replace(table.id, id, row)?;
-    }
+    replace_rows(pager, changes, catalog, table, changed, numbers)?;
     for row in rows {
-        changes.insert(table.id, row);
+        let id = changes.insert(table.id, row);
+        keys.references.add_inserted(id);
     }
-    changes::check_keys(pager, changes, catalog, table, &keys)?;
+    actions::finish(pager, changes, catalog, table, keys, now)?;
     let result = QueryResult::Inserted(count);
     Ok(Returning::finish(returning, result))
 }
@@ -637,7 +627,7 @@ struct Conflict<'t> {
 }
 
 /// The places of columns that get new values.
-type NewValues = Vec<(usize, Expr<usize>)>;
+pub type NewValues = Vec<(usize, Expr<usize>)>;
 
 impl<'t> Conflict<'t> {
     fn new(
@@ -719,6 +709,9 @@ impl<'t> Conflict<'t> {
             Result::Ok((updater, filter))
         });
         let mut update = update.transpose()?;
+        if let Some((updater, _)) = &update {
+            inserter.keys.references.set_columns(&updater.is_set);
+        }
         // The keys of the rows that the statement has added or changed.
         let mut seen: Vec<HashSet<Vec<u8>>> = vec![HashSet::new(); self.finders.len()];
         let (mut changed, mut ids) = (Vec::new(), HashSet::new());
@@ -906,19 +899,19 @@ fn select(
 }
 
 /// Gives rows of a table new values.
-struct Updater<'t> {
+pub struct Updater<'t> {
     table: &'t Table,
     values: NewValues,
     /// Whether each column gets one.
     is_set: Vec<bool>,
     checks: Checks<'t>,
     /// The columns that are needed of what rows were before.
-    used: Vec<bool>,
+    pub used: Vec<bool>,
 }
 
 impl Updater<'_> {
     /// `used` has the columns that the new values need.
-    fn new<'t>(
+    pub fn new<'t>(
         table: &'t Table,
         values: NewValues,
         now: Timestamp,
@@ -945,7 +938,7 @@ impl Updater<'_> {
 
     /// The new version of a row. `row` is what the new values are calculated from,
     /// and begins with the old version.
-    fn change(
+    pub fn change(
         &self,
         source: &mut Source,
         numbers: &mut Numbers,
@@ -974,7 +967,7 @@ impl Updater<'_> {
 
     /// The row as it is saved. What stays the same is taken as it is, which leaves
     /// large values where they are.
-    fn encode(&self, new: &[Value], encoded: &[&[u8]]) -> Result<NewRow> {
+    pub fn encode(&self, new: &[Value], encoded: &[&[u8]]) -> Result<NewRow> {
         let fields = self.table.columns.iter().enumerate();
         let fields = fields.map(|(place, column)| match encoded.get(place) {
             _ if self.is_set[place] => NewField::Value(&new[place]),
@@ -1014,7 +1007,7 @@ impl Updater<'_> {
         let new = self.change(source, &mut inserter.numbers, &row)?;
         inserter
             .keys
-            .add(self.table, Some(&row[..width]), Some(&new))?;
+            .add(self.table, Some(id), Some(&row[..width]), Some(&new))?;
         if let Some(returning) = &mut inserter.returning {
             returning.add(source, &new)?;
         }
@@ -1052,14 +1045,16 @@ fn update(
     for (_, value) in &values {
         expr::add_columns(value, &mut used);
     }
+    let mut keys = KeyChanges::new(catalog, table);
     let updater = Updater::new(table, values, now, used, &returning)?;
+    keys.references.set_columns(&updater.is_set);
 
     // Changed only after the scan, which reads `changes`.
-    let (mut rows, mut keys) = (Vec::new(), KeyChanges::new(catalog, table));
+    let mut rows = Vec::new();
     let used = updater.used.clone();
     scan(source, table, filter, used, |source, id, row, encoded| {
         let new = updater.change(source, &mut numbers, row)?;
-        keys.add(table, Some(row), Some(&new))?;
+        keys.add(table, Some(id), Some(row), Some(&new))?;
         if let Some(returning) = &mut returning {
             returning.add(source, &new)?;
         }
@@ -1067,17 +1062,45 @@ fn update(
         Ok(())
     })?;
     source.pager.remove_temporary();
+    let count = rows.len() as u64;
+    replace_rows(pager, changes, catalog, table, rows, numbers)?;
+    actions::finish(pager, changes, catalog, table, keys, now)?;
+    let result = QueryResult::Updated(count);
+    Ok(Returning::finish(returning, result))
+}
+
+/// Changes rows that a statement has found, and keeps the numbers that it gave them.
+pub fn replace_rows(
+    pager: &mut Pager,
+    changes: &mut Changes,
+    catalog: &Catalog,
+    table: &Table,
+    rows: Vec<(RowId, NewRow)>,
+    mut numbers: Numbers,
+) -> Result<()> {
     let ids: Vec<_> = rows.iter().map(|(id, _)| *id).collect();
     changes::claim(pager, catalog, table, &ids)?;
-    let count = rows.len() as u64;
     numbers.claim(pager, catalog, table)?;
     changes.put_numbers(table, numbers);
     for (id, row) in rows {
         changes.replace(table.id, id, row)?;
     }
-    changes::check_keys(pager, changes, catalog, table, &keys)?;
-    let result = QueryResult::Updated(count);
-    Ok(Returning::finish(returning, result))
+    Ok(())
+}
+
+/// Deletes rows that a statement has found.
+pub fn remove_rows(
+    pager: &mut Pager,
+    changes: &mut Changes,
+    catalog: &Catalog,
+    table: &Table,
+    ids: &[RowId],
+) -> Result<()> {
+    changes::claim(pager, catalog, table, ids)?;
+    for &id in ids {
+        changes.remove(table.id, id)?;
+    }
+    Ok(())
 }
 
 /// The place in the table of each column that an UPDATE sets, and its new value.
@@ -1141,21 +1164,18 @@ fn delete(
         if let Some(returning) = &mut returning {
             returning.add(source, row)?;
         }
-        keys.add(table, Some(row), None)
+        keys.add(table, Some(id), Some(row), None)
     })?;
     source.pager.remove_temporary();
-    changes::claim(pager, catalog, table, &ids)?;
-    for &id in &ids {
-        changes.remove(table.id, id)?;
-    }
-    changes::check_keys(pager, changes, catalog, table, &keys)?;
+    remove_rows(pager, changes, catalog, table, &ids)?;
+    actions::finish(pager, changes, catalog, table, keys, Timestamp::now())?;
     let result = QueryResult::Deleted(ids.len() as u64);
     Ok(Returning::finish(returning, result))
 }
 
 /// The columns of changed rows that are needed for the keys, and for what the
 /// statement gives back.
-fn used_columns(table: &Table, returning: &Option<Returning>) -> Vec<bool> {
+pub fn used_columns(table: &Table, returning: &Option<Returning>) -> Vec<bool> {
     let usable = table.indexes.iter().filter(|index| index.is_usable());
     let foreign_keys = table.foreign_keys.iter().map(|key| &key.columns[..]);
     let used = usable.map(|index| &index.columns[..]).chain(foreign_keys);

@@ -375,13 +375,13 @@ The database can keep more rules by itself.
 
 - `CHECK (expr)` for a column or a table. A row is refused if the condition is false, but not if it is `NULL`. The condition can use all columns of the row, but no queries or parameters. `CURRENT_DATE` is when the row is inserted or changed. Each has a name, which errors say: `CONSTRAINT name CHECK (expr)`, or one that is made up as in PostgreSQL, such as `ships_length_check`. The catalog has the SQL of it. An `UPDATE` only looks at those whose columns it sets.
 - `FOREIGN KEY (col, ...) REFERENCES t (col, ...)`, and `REFERENCES` after a column. The columns referred to have to be a primary key or have a unique index, and the same types, where a `DECIMAL` has the same number of digits after the point. Without them, it is the primary key. A foreign key with a `NULL` isn't checked. It gets a name like a `CHECK`, such as `ships_port_fkey`.
-- `ON DELETE` and `ON UPDATE` with `NO ACTION`, which is the default, `RESTRICT`, `CASCADE`, `SET NULL` or `SET DEFAULT`. Changes that these cause are part of the statement.
+- `ON DELETE` and `ON UPDATE` with `NO ACTION`, which is the default, `RESTRICT`, `CASCADE`, `SET NULL` or `SET DEFAULT`. Changes that these cause are part of the statement, but aren't counted or returned. They go by the rows after the statement's own changes. A row follows the key of the row that it referred to before the statement, also if that changes in several steps, unless the statement says itself what it refers to. As in PostgreSQL, the foreign keys of a table take their turns, and its other rules are checked after each of them. So `SET id = id + 1, parent = parent + 1` does what it says. `RESTRICT` doesn't allow it even if another row gets the key.
 - Foreign keys are checked at the end of each statement, like uniqueness.
 - If rows referred to are changed or deleted, an index on the columns of the foreign key is used to find those that refer to them. Without one, the statement reads the whole table once.
 - Two transactions must not break a foreign key together, one by deleting a row and the other by referring to it. Whoever refers to a row claims its key. Several can do that at once, so claims get a second kind that can be shared. Whoever deletes or changes a key claims it alone. A claim ends with its transaction, so after claiming, both sides also look at the newest committed version: whether the key is still there, and whether any row refers to it. If that differs from the snapshot in a way that breaks the foreign key, the transaction fails with `Conflict`.
-- Whoever doesn't know a foreign key yet claims nothing because of it. A transaction can therefore not commit changes of a table to which somebody else's new foreign key refers. A transaction that adds a foreign key checks the rows that it has changed once more when it commits, if anything else was committed meanwhile. It also claims the name of the table that it refers to, as `DROP TABLE` and dropping a unique index do.
+- Whoever doesn't know a foreign key yet claims nothing because of it. A transaction can therefore not commit changes of a table to which somebody else's new foreign key refers. A transaction that adds a foreign key also claims the name of the table that it refers to, as `DROP TABLE` and dropping a unique index do. A foreign key has a number like tables and indexes, so that one that was dropped and added again isn't taken for the same.
 - A table, unique index or column that a foreign key, a view or a `CHECK` uses can't be dropped before that is. Renaming it changes them too.
-- Rules can be added to a table with rows by `ALTER TABLE ... ADD CONSTRAINT`, which checks them, and removed again by `DROP CONSTRAINT`.
+- Rules can be added to a table with rows by `ALTER TABLE ... ADD CONSTRAINT`, which checks them, and removed again by `DROP CONSTRAINT`. Only a `CHECK` and a foreign key have such a name. A unique index can be added as a key, and keys that come with a table stay. If anything was committed since the snapshot, the rows are checked again at the commit, which others have to wait for, and it is a conflict if they break the rule. This isn't necessary for a new column whose rules are only about itself, because all rows have the same there.
 - `INSERT ... ON CONFLICT DO NOTHING` and `DO UPDATE SET ... [WHERE ...]`, for rows whose key is there already. As in PostgreSQL, `ON CONFLICT (columns)` is about one key, which `DO UPDATE` needs, `excluded` has the values of the row that wasn't inserted, and a statement can't change a row twice. Columns of the table need its name in front, because `excluded` has them too. If somebody else has just added a row with the key, that is a conflict, so the statement is run again and finds it.
 - `CREATE VIEW name AS SELECT ...` and `DROP VIEW`. Rows can't be changed through a view.
 
@@ -389,7 +389,7 @@ The database can keep more rules by itself.
 
 1. `CHECK`, and `ON CONFLICT`. Done.
 2. Claims that can be shared, and foreign keys without actions. Done.
-3. Actions, and adding and removing rules.
+3. Actions, and adding and removing rules. Done.
 4. Views.
 5. Interleaved and stress tests.
 
@@ -548,3 +548,4 @@ None at the moment.
 | 2027-01-01 | Milestone 10 is done. |
 | 2027-01-01 | Format version 8. Added `CHECK` and `ON CONFLICT`. |
 | 2027-01-01 | Added foreign keys, without actions. Claims can be shared. |
+| 2027-01-01 | Added `ON DELETE`, `ON UPDATE`, `ADD CONSTRAINT` and `DROP CONSTRAINT`. |
