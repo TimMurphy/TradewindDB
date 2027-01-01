@@ -527,7 +527,8 @@ mod tests {
         let Ok(Command::Statement(Statement::Select(select))) = parse_command(&sql) else {
             unreachable!()
         };
-        expr::bind(select.filter.unwrap(), &|name| table.resolve(name))
+        let scope = crate::scope::Scope::of_table(table);
+        expr::bind(select.filter.unwrap(), &|name| scope.resolve(name))
             .unwrap()
             .0
     }

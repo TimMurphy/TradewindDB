@@ -4,8 +4,11 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 
 use crate::error::{Error, Result};
-use crate::sql::ast::{Aggregate, CompareOp, Expr, Function, Operator, Summary};
+use crate::sql::ast::{Aggregate, CompareOp, Expr, Function, Name, Operator, Summary};
 use crate::value::{DataType, Value};
+
+/// Finds the place and type of a column.
+pub type Resolve<'r> = dyn Fn(&Name) -> Result<(usize, DataType)> + 'r;
 
 /// An expression's type, or `None` if it is always `NULL`.
 pub type ExprType = Option<DataType>;
@@ -13,10 +16,7 @@ pub type ExprType = Option<DataType>;
 /// Resolves the column names in an expression with `resolve`, which returns a
 /// column's index and type, and checks that every operand's type is right.
 /// Aggregates aren't allowed.
-pub fn bind(
-    expr: Expr,
-    resolve: &dyn Fn(&str) -> Result<(usize, DataType)>,
-) -> Result<(Expr<usize>, ExprType)> {
+pub fn bind(expr: Expr, resolve: &Resolve) -> Result<(Expr<usize>, ExprType)> {
     let (expr, data_type) = bind_with_aggregates(expr, resolve)?;
     match find_aggregate(&expr) {
         None => Ok((expr, data_type)),
@@ -38,10 +38,7 @@ pub fn find_aggregate(expr: &Expr<usize>) -> Option<&Aggregate<usize>> {
 }
 
 /// Like [`bind`], but allows aggregates.
-pub fn bind_with_aggregates(
-    expr: Expr,
-    resolve: &dyn Fn(&str) -> Result<(usize, DataType)>,
-) -> Result<(Expr<usize>, ExprType)> {
+pub fn bind_with_aggregates(expr: Expr, resolve: &Resolve) -> Result<(Expr<usize>, ExprType)> {
     // The types of the operands, or of the column if it is one.
     let mut types = Vec::new();
     let mut column_type = None;
@@ -207,7 +204,7 @@ pub fn bind_as(
     expr: Expr,
     expected: DataType,
     user: &str,
-    resolve: &dyn Fn(&str) -> Result<(usize, DataType)>,
+    resolve: &Resolve,
 ) -> Result<Expr<usize>> {
     let (expr, actual) = bind(expr, resolve)?;
     check_type(actual, expected, user)?;
@@ -223,7 +220,7 @@ pub fn check_type(actual: ExprType, expected: DataType, user: &str) -> Result<()
     }
 }
 
-fn check_comparable(left: ExprType, right: ExprType) -> Result<()> {
+pub fn check_comparable(left: ExprType, right: ExprType) -> Result<()> {
     match (left, right) {
         (Some(left), Some(right)) if left != right => Err(Error::Type(format!(
             "{left} can't be compared with {right}"

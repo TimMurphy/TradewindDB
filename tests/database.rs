@@ -2204,6 +2204,15 @@ fn explain_says_how_a_statement_works() {
             "DELETE FROM t",
             "delete rows of table 't'\n  read all of table 't'",
         ),
+        (
+            "SELECT t.b FROM t, t u LEFT JOIN t v ON u.b = v.b WHERE t.b = 'x'",
+            "keep the rows that meet WHERE
+  compare each row with each row, join those that fit, and keep the rest of the first
+    join each row with each row
+      read all of table 't'
+      read all of table 't'
+    read all of table 't'",
+        ),
     ] {
         let plan = read(&mut db, &format!("EXPLAIN {sql}"));
         let lines = plan.iter().map(|row| match &row[..] {
@@ -2258,4 +2267,198 @@ fn tables_can_be_listed() {
     assert!(matches!(db.tables(), Err(Error::Aborted)));
     db.execute("ROLLBACK").unwrap();
     assert_eq!(names(&mut db), ["b"]);
+}
+
+/// Two tables with ports and their ships, where some have none of the other.
+fn ports_and_ships(file: &TempFile) -> Database {
+    let mut db = file.open();
+    db.execute_script(
+        "CREATE TABLE ports (id INTEGER PRIMARY KEY, name TEXT, country TEXT);
+         CREATE TABLE ships (id INTEGER PRIMARY KEY, name TEXT, port INTEGER);
+         INSERT INTO ports VALUES (1, 'Lisbon', 'PT'), (2, 'Macau', NULL), (3, 'Porto', 'PT');
+         INSERT INTO ships VALUES (1, 'Ana', 1), (2, 'Bia', 1), (3, 'Macau', 2), (4, 'Dora', NULL),
+             (5, 'Eva', 9)",
+    )
+    .unwrap();
+    db
+}
+
+/// The rows of a query in a fixed order, as text.
+fn lines(db: &mut Database, sql: &str) -> Vec<String> {
+    let rows = rows(db, sql).into_iter();
+    let rows = rows.map(|row| {
+        let values: Vec<_> = row.iter().map(Value::to_string).collect();
+        values.join(" ")
+    });
+    let mut rows: Vec<_> = rows.collect();
+    rows.sort();
+    rows
+}
+
+#[test]
+fn tables_can_be_joined() {
+    let file = TempFile::new("join");
+    let mut db = ports_and_ships(&file);
+    for (sql, expected) in [
+        (
+            "SELECT ports.name, s.name FROM ports JOIN ships AS s ON port = ports.id",
+            &["Lisbon Ana", "Lisbon Bia", "Macau Macau"][..],
+        ),
+        (
+            "SELECT p.name, s.name FROM ports p LEFT JOIN ships s ON s.port = p.id",
+            &["Lisbon Ana", "Lisbon Bia", "Macau Macau", "Porto NULL"],
+        ),
+        // A condition in ON only decides which rows of the right table fit, and
+        // one in WHERE comes after that.
+        (
+            "SELECT p.name, s.name FROM ports p LEFT JOIN ships s ON s.port = p.id AND p.id > 1",
+            &["Lisbon NULL", "Macau Macau", "Porto NULL"],
+        ),
+        (
+            "SELECT p.name FROM ports p LEFT JOIN ships s ON s.port = p.id WHERE s.id IS NULL",
+            &["Porto"],
+        ),
+        ("SELECT COUNT(*) FROM ports, ships", &["15"]),
+        ("SELECT COUNT(*) FROM ports CROSS JOIN ships, ports AS q", &["45"]),
+        (
+            "SELECT a.name, b.name FROM ports a, ports b WHERE a.country = b.country AND a.id < b.id",
+            &["Lisbon Porto"],
+        ),
+        // With USING, a column is there once, and comes first.
+        (
+            "SELECT * FROM ships JOIN ports USING (name)",
+            &["Macau 3 2 2 NULL"],
+        ),
+        (
+            "SELECT name, ships.name, ports.name, ports.* FROM ships LEFT JOIN ports USING (name, id)
+             WHERE name <> 'Ana' AND ships.id < 4",
+            &["Bia Bia NULL NULL NULL NULL", "Macau Macau NULL NULL NULL NULL"],
+        ),
+        (
+            "SELECT p.country, COUNT(s.id), COUNT(*) FROM ports p LEFT JOIN ships s ON port = p.id
+             GROUP BY p.country HAVING COUNT(*) > 0 ORDER BY p.country",
+            &["NULL 1 1", "PT 2 3"],
+        ),
+        (
+            "SELECT DISTINCT p.name FROM ports p JOIN ships s ON p.id = s.port ORDER BY p.name DESC
+             LIMIT 1",
+            &["Macau"],
+        ),
+        (
+            "SELECT p.id, s.id, t.id FROM ports p LEFT JOIN ships s ON s.port = p.id
+             LEFT JOIN ships t ON t.port = s.port AND t.id > s.id",
+            &["1 1 2", "1 2 NULL", "2 3 NULL", "3 NULL NULL"],
+        ),
+        ("SELECT COUNT(*) FROM ports JOIN ships ON FALSE", &["0"]),
+        ("SELECT COUNT(*) FROM ports LEFT JOIN ships ON NULL", &["3"]),
+    ] {
+        assert_eq!(lines(&mut db, sql), expected, "{sql}");
+    }
+    let result = db
+        .query(
+            "SELECT p.*, s.name, s.id + 1 FROM ports p JOIN ships s ON p.id = s.id",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        result.columns(),
+        ["id", "name", "country", "name", "s.id + 1"]
+    );
+    drop(result);
+    let result = db.query("SELECT * FROM ports JOIN ships USING (id, name)", &[]);
+    assert_eq!(result.unwrap().columns(), ["id", "name", "country", "port"]);
+
+    // A transaction sees its own changes in both.
+    db.execute("BEGIN").unwrap();
+    db.execute("DELETE FROM ships WHERE id = 1").unwrap();
+    db.execute("INSERT INTO ports VALUES (9, 'Faro', 'PT')")
+        .unwrap();
+    let sql = "SELECT p.name, s.name FROM ports p JOIN ships s ON s.port = p.id";
+    assert_eq!(
+        lines(&mut db, sql),
+        ["Faro Eva", "Lisbon Bia", "Macau Macau"]
+    );
+    db.execute("ROLLBACK").unwrap();
+    // The name of the table can be used in any statement.
+    db.execute("UPDATE ships SET name = ships.name || '!' WHERE ships.id = 1 RETURNING ships.*")
+        .unwrap();
+    assert!(db.execute("DELETE FROM ships WHERE ports.id = 1").is_err());
+}
+
+#[test]
+fn joins_that_make_no_sense_are_refused() {
+    let file = TempFile::new("join-errors");
+    let mut db = ports_and_ships(&file);
+    for (sql, message) in [
+        (
+            "SELECT name FROM ports JOIN ships ON TRUE",
+            "'name' could be a column of any of these tables: ports, ships",
+        ),
+        (
+            "SELECT port FROM ships a, ships b",
+            "'port' could be a column of any of these tables: a, b",
+        ),
+        (
+            "SELECT 1 FROM ships, ships",
+            "there are two tables called 'ships' in the query, so one needs another name",
+        ),
+        (
+            "SELECT ships.id FROM ships s",
+            "there is no table 'ships' in this statement",
+        ),
+        (
+            "SELECT x.* FROM ships s",
+            "there is no table 'x' in this statement",
+        ),
+        ("SELECT s.x FROM ships s", "table 's' has no column 'x'"),
+        (
+            "SELECT x FROM ships, ports",
+            "no table in the query has a column 'x'",
+        ),
+        // A condition can't be about a table that comes later.
+        (
+            "SELECT 1 FROM ships a JOIN ships b ON a.id = c.id JOIN ships c ON TRUE",
+            "there is no table 'c' in this statement",
+        ),
+        (
+            "SELECT 1 FROM ships JOIN ports USING (port)",
+            "table 'ports' has no column 'port' for USING",
+        ),
+        (
+            "SELECT 1 FROM ports JOIN ships USING (port)",
+            "no table before 'ships' has a column 'port' for USING",
+        ),
+        (
+            "SELECT 1 FROM ports JOIN ships USING (id, id)",
+            "a column is listed twice in USING",
+        ),
+        (
+            "SELECT 1 FROM ports a JOIN ports b ON TRUE JOIN ships USING (id)",
+            "'id' could be a column of any of these tables: a, b",
+        ),
+        (
+            "SELECT 1 FROM ports JOIN ships ON port",
+            "type error: ON needs BOOLEAN, but was given INTEGER",
+        ),
+        (
+            "SELECT 1 FROM ports JOIN ships ON COUNT(*) > 1",
+            "COUNT can only be used in the result, HAVING and ORDER BY of a query",
+        ),
+        (
+            "SELECT p.id, s.id FROM ports p JOIN ships s ON TRUE GROUP BY p.id",
+            "'s.id' has to be in GROUP BY or in an aggregate",
+        ),
+        ("SELECT * ", "'*' needs a table to read from"),
+        ("SELECT t.a", "there is no table 't' in this statement"),
+    ] {
+        assert_eq!(db.execute(sql).unwrap_err().to_string(), message, "{sql}");
+    }
+    db.execute("CREATE TABLE t (id TEXT)").unwrap();
+    let error = db
+        .execute("SELECT 1 FROM t JOIN ships USING (id)")
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "type error: TEXT can't be compared with INTEGER"
+    );
 }

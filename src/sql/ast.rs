@@ -1,3 +1,5 @@
+use std::fmt;
+
 use crate::error::Result;
 use crate::value::{DataType, Value};
 
@@ -57,7 +59,7 @@ pub struct Select {
     pub distinct: bool,
     pub items: Vec<Item>,
     /// Without a table, the result is calculated once.
-    pub table: Option<String>,
+    pub tables: Vec<Joined>,
     pub filter: Option<Expr>,
     pub group: Vec<Expr>,
     /// The `HAVING` clause.
@@ -65,6 +67,25 @@ pub struct Select {
     pub order: Vec<OrderBy>,
     pub limit: Option<Expr>,
     pub offset: Option<Expr>,
+}
+
+/// A table in `FROM`, and how it is joined with the ones before it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Joined {
+    pub table: String,
+    /// What the statement calls it.
+    pub name: String,
+    /// Whether rows stay that have no partner in this table.
+    pub keep: bool,
+    /// The first table has none.
+    pub condition: JoinCondition,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum JoinCondition {
+    None,
+    On(Expr),
+    Using(Vec<String>),
 }
 
 /// One of the things that a result is sorted by.
@@ -77,8 +98,8 @@ pub struct OrderBy {
 /// What a `SELECT` or `RETURNING` lists.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Item {
-    /// `*`
-    All,
+    /// `*`, or `t.*`
+    All(Option<String>),
     /// An expression, and what the column of the result is called.
     Expr(Expr, String),
 }
@@ -98,6 +119,22 @@ pub struct UniqueKey {
     pub primary: bool,
 }
 
+/// What a statement calls a column.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Name {
+    pub table: Option<String>,
+    pub column: String,
+}
+
+impl fmt::Display for Name {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(table) = &self.table {
+            write!(f, "{table}.")?;
+        }
+        f.write_str(&self.column)
+    }
+}
+
 /// An expression.
 ///
 /// `And`, `Or` and `Calculate` hold all the terms of a chain, so the depth of a
@@ -106,7 +143,7 @@ pub struct UniqueKey {
 /// `C` identifies a column: by name after parsing, and by its index in the
 /// row once the names have been resolved.
 #[derive(Debug, Clone, PartialEq)]
-pub enum Expr<C = String> {
+pub enum Expr<C = Name> {
     Literal(Value),
     /// The place, from 0, of a value that the program gives along with the SQL.
     /// It is a literal by the time the names are resolved.
@@ -153,7 +190,7 @@ pub enum Expr<C = String> {
 
 /// A value that summarizes the rows of a group.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Aggregate<C = String> {
+pub struct Aggregate<C = Name> {
     pub function: Summary,
     /// Whether equal values count only once.
     pub distinct: bool,

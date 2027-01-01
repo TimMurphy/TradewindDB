@@ -11,9 +11,11 @@ use crate::changes::{self, Changes, RowId, Scan, TableId};
 use crate::error::{Error, Result};
 use crate::expr;
 use crate::group::{Distinct, Groups};
+use crate::join;
 use crate::lookup::{self, Ordered};
 use crate::runs::{self, SortKey, Sorted, Sorter};
-use crate::sql::ast::{Aggregate, Column, Expr, Item, OrderBy, Select, Summary};
+use crate::scope::Scope;
+use crate::sql::ast::{Aggregate, Column, Expr, Item, Name, OrderBy, Select, Summary};
 use crate::storage::btree;
 use crate::storage::pager::Pager;
 use crate::value::{DataType, Value};
@@ -40,12 +42,22 @@ pub trait Step: Send + Sync {
 #[derive(Default)]
 pub struct Plan {
     pub lines: Vec<String>,
+    depth: usize,
 }
 
 impl Plan {
     pub fn add(&mut self, line: impl std::fmt::Display) {
-        let indent = "  ".repeat(self.lines.len());
+        let indent = "  ".repeat(self.depth);
         self.lines.push(format!("{indent}{line}"));
+        self.depth += 1;
+    }
+
+    /// Adds one of several steps that give rows to the last one.
+    pub fn branch(&mut self, add: impl FnOnce(&mut Plan) -> Result<()>) -> Result<()> {
+        let depth = self.depth;
+        let result = add(self);
+        self.depth = depth;
+        result
     }
 }
 
@@ -57,25 +69,24 @@ pub struct Query {
 
 /// Checks a query against the catalog, and decides how to run it.
 pub fn plan(catalog: &Catalog, select: Select) -> Result<Query> {
-    let table = select.table.map(|name| catalog.table(&name)).transpose()?;
-    let resolve = |name: &str| match table {
-        Some(table) => table.resolve(name),
-        None => Err(Error::Semantic(format!(
-            "there is no column '{name}' without a table"
-        ))),
+    let (scope, mut tables) = join::bind(catalog, select.tables)?;
+    let resolve = |name: &Name| scope.resolve(name);
+    // With only one table, more can be done while it is read.
+    let table = match tables.len() {
+        1 => tables.pop().map(|part| part.table),
+        _ => None,
     };
 
     let (mut columns, mut exprs) = (Vec::new(), Vec::new());
     for item in select.items {
-        match (item, table) {
-            (Item::All, None) => {
-                return Err(Error::Semantic("'*' needs a table to read from".into()));
+        match item {
+            Item::All(table) => {
+                for (place, name) in scope.all(table.as_deref())? {
+                    exprs.push(Expr::Column(place));
+                    columns.push(name.to_string());
+                }
             }
-            (Item::All, Some(table)) => {
-                columns.extend(table.columns.iter().map(|column| column.name.clone()));
-                exprs.extend((0..table.columns.len()).map(Expr::Column));
-            }
-            (Item::Expr(expr, name), _) => {
+            Item::Expr(expr, name) => {
                 exprs.push(expr::bind_with_aggregates(expr, &resolve)?.0);
                 columns.push(name);
             }
@@ -97,7 +108,7 @@ pub fn plan(catalog: &Catalog, select: Select) -> Result<Query> {
     let offset = plan_count(select.offset, "OFFSET")?.unwrap_or(0);
     // No row after these can be in the result.
     let keep = limit.map(|limit| limit.saturating_add(offset));
-    let keys = plan_keys(select.group, &columns, &exprs, &resolve)?;
+    let keys = plan_keys(select.group, &columns, &exprs, &scope)?;
     let group_filter = match select.group_filter {
         Some(filter) => {
             let (filter, data_type) = expr::bind_with_aggregates(filter, &resolve)?;
@@ -111,7 +122,10 @@ pub fn plan(catalog: &Catalog, select: Select) -> Result<Query> {
         || exprs
             .iter()
             .any(|expr| expr::find_aggregate(expr).is_some());
-    let mut read = table.map(|table| (table, Read::new(table, filter.clone())));
+    let mut read = table.map(|table| {
+        let read = Read::new(&table, filter.clone());
+        (table, read)
+    });
     if let Some((table, read)) = &mut read
         && let Some(keep) = keep
         && !has_groups
@@ -130,10 +144,7 @@ pub fn plan(catalog: &Catalog, select: Select) -> Result<Query> {
     let mut groups = None;
     if has_groups {
         // From here on, expressions use the columns of the groups.
-        let names = |index: usize| match table {
-            Some(table) => &table.columns[index].name[..],
-            None => unreachable!("there are no columns without a table"),
-        };
+        let names = |index: usize| scope.name(index);
         let mut aggregates = Vec::new();
         let mut regrouped = Vec::with_capacity(exprs.len());
         for expr in exprs {
@@ -163,10 +174,20 @@ pub fn plan(catalog: &Catalog, select: Select) -> Result<Query> {
 
     let mut step: Box<dyn Step> = match read {
         Some((_, read)) => Box::new(read),
-        None => Box::new(Once {
-            filter,
-            done: false,
-        }),
+        None => match join::join(tables) {
+            None => Box::new(Once {
+                filter,
+                done: false,
+            }),
+            Some(joined) => match filter {
+                None => joined,
+                Some(filter) => Box::new(Filter {
+                    input: joined,
+                    filter,
+                    what: "rows that meet WHERE",
+                }),
+            },
+        },
     };
     if let Some((groups, filter)) = groups {
         step = Box::new(Group {
@@ -177,15 +198,15 @@ pub fn plan(catalog: &Catalog, select: Select) -> Result<Query> {
             step = Box::new(Filter {
                 input: step,
                 filter,
+                what: "groups that meet HAVING",
             });
         }
     }
 
-    // Often the result is just the rows of the table.
-    let table_width = table.map_or(0, |table| table.columns.len());
+    // Often the result is just the rows as they are read.
     let mut places = exprs.iter().enumerate();
     let is_same = !has_groups
-        && exprs.len() == table_width
+        && exprs.len() == scope.width()
         && places.all(|(place, expr)| matches!(expr, Expr::Column(index) if *index == place));
     let has_more = exprs.len() > width;
     let mut step = match is_same {
@@ -253,7 +274,7 @@ fn plan_keys(
     group: Vec<Expr>,
     columns: &[String],
     exprs: &[Expr<usize>],
-    resolve: &dyn Fn(&str) -> Result<(usize, DataType)>,
+    scope: &Scope,
 ) -> Result<Vec<Expr<usize>>> {
     let mut keys = Vec::with_capacity(group.len());
     for expr in group {
@@ -261,9 +282,10 @@ fn plan_keys(
             Expr::Literal(Value::Integer(number)) => {
                 Some(place_of_number(*number, columns.len(), "GROUP BY")?)
             }
-            Expr::Column(name) if resolve(name).is_err() => {
-                place_of_name(name, columns, exprs, "GROUP BY")?
-            }
+            Expr::Column(Name {
+                table: None,
+                column,
+            }) if !scope.has_column(column) => place_of_name(column, columns, exprs, "GROUP BY")?,
             _ => None,
         };
         let key = match place {
@@ -274,7 +296,7 @@ fn plan_keys(
                 )));
             }
             Some(place) => exprs[place].clone(),
-            None => expr::bind(expr, resolve)?.0,
+            None => expr::bind(expr, &|name| scope.resolve(name))?.0,
         };
         if !keys.contains(&key) {
             keys.push(key);
@@ -286,11 +308,11 @@ fn plan_keys(
 /// Makes an expression use the columns of the groups, which are the keys and
 /// then the aggregates, instead of those of the table. Adds the aggregates that
 /// it needs.
-fn regroup<'n>(
+fn regroup(
     expr: Expr<usize>,
     keys: &[Expr<usize>],
     aggregates: &mut Vec<Aggregate<usize>>,
-    names: &dyn Fn(usize) -> &'n str,
+    names: &dyn Fn(usize) -> String,
 ) -> Result<Expr<usize>> {
     if let Some(place) = keys.iter().position(|key| *key == expr) {
         return Ok(Expr::Column(place));
@@ -368,7 +390,7 @@ fn plan_order(
     distinct: bool,
     columns: &[String],
     exprs: &mut Vec<Expr<usize>>,
-    resolve: &dyn Fn(&str) -> Result<(usize, DataType)>,
+    resolve: &expr::Resolve,
 ) -> Result<Vec<SortKey>> {
     let mut keys = Vec::with_capacity(order.len());
     for OrderBy { expr, descending } in order {
@@ -377,7 +399,10 @@ fn plan_order(
             Expr::Literal(Value::Integer(number)) => {
                 Some(place_of_number(*number, columns.len(), "ORDER BY")?)
             }
-            Expr::Column(name) => place_of_name(name, columns, exprs, "ORDER BY")?,
+            Expr::Column(Name {
+                table: None,
+                column,
+            }) => place_of_name(column, columns, exprs, "ORDER BY")?,
             _ => None,
         };
         let place = match place {
@@ -406,7 +431,7 @@ fn plan_count(count: Option<Expr>, user: &str) -> Result<Option<u64>> {
     let Some(count) = count else {
         return Ok(None);
     };
-    let no_columns = |name: &str| {
+    let no_columns = |name: &Name| {
         Err(Error::Semantic(format!(
             "{user} can't depend on a column, but found '{name}'"
         )))
@@ -670,6 +695,8 @@ impl Step for Calculate {
 struct Filter {
     input: Box<dyn Step>,
     filter: Expr<usize>,
+    /// What this keeps.
+    what: &'static str,
 }
 
 impl Step for Filter {
@@ -683,7 +710,7 @@ impl Step for Filter {
     }
 
     fn explain(&self, source: &mut Source, plan: &mut Plan) -> Result<()> {
-        plan.add("keep the groups that meet HAVING");
+        plan.add(format_args!("keep the {}", self.what));
         self.input.explain(source, plan)
     }
 }
@@ -1185,5 +1212,41 @@ mod tests {
             "SELECT DISTINCT b FROM t ORDER BY b LIMIT 1",
         );
         assert_eq!(found, [[Value::Text(String::new())]]);
+    }
+
+    /// Joins are done in blocks if the rows don't fit in memory.
+    #[test]
+    fn joins_need_little_memory() {
+        let mut db = Database::open_on(Box::new(SimDisk::new())).unwrap();
+        db.execute_script("CREATE TABLE t (a INTEGER, b TEXT); CREATE TABLE u (a INTEGER)")
+            .unwrap();
+        for i in 0..40 {
+            db.execute(&format!("INSERT INTO t VALUES ({i}, 'row {i}')"))
+                .unwrap();
+            db.execute(&format!("INSERT INTO u VALUES ({})", i % 20))
+                .unwrap();
+        }
+        for memory in [0, 500, 1 << 20] {
+            db.pager.set_memory(memory);
+            for (sql, expected) in [
+                (
+                    "SELECT COUNT(*), COUNT(u.a) FROM t LEFT JOIN u ON t.a = u.a",
+                    [60, 40],
+                ),
+                (
+                    "SELECT COUNT(*), COUNT(u.a) FROM t LEFT JOIN u ON t.a < u.a",
+                    [401, 380],
+                ),
+                (
+                    "SELECT COUNT(*), SUM(u.a) FROM t, u WHERE t.a = 1 + u.a",
+                    [40, 380],
+                ),
+            ] {
+                let QueryResult::Rows { rows, .. } = db.execute(sql).unwrap() else {
+                    panic!("{sql}");
+                };
+                assert_eq!(rows, [expected.map(Value::Integer)], "{sql}, {memory}");
+            }
+        }
     }
 }

@@ -2,7 +2,7 @@
 
 use crate::error::{Error, Result};
 use crate::sql;
-use crate::sql::ast::{Command, Expr, Item, Select, Statement};
+use crate::sql::ast::{Command, Expr, Item, JoinCondition, Select, Statement};
 use crate::value::Value;
 
 /// An SQL statement that has been parsed, to be run any number of times with
@@ -195,6 +195,13 @@ fn map_statement(statement: Statement, map: &dyn Fn(Expr) -> Result<Expr>) -> Re
 
 fn map_select(mut select: Select, map: &dyn Fn(Expr) -> Result<Expr>) -> Result<Select> {
     select.items = map_items(select.items, map)?;
+    for joined in &mut select.tables {
+        let condition = std::mem::replace(&mut joined.condition, JoinCondition::None);
+        joined.condition = match condition {
+            JoinCondition::On(condition) => JoinCondition::On(map(condition)?),
+            other => other,
+        };
+    }
     let order = select.order.into_iter().map(|mut order| {
         order.expr = map(order.expr)?;
         Ok(order)
@@ -210,7 +217,7 @@ fn map_select(mut select: Select, map: &dyn Fn(Expr) -> Result<Expr>) -> Result<
 
 fn map_items(items: Vec<Item>, map: &dyn Fn(Expr) -> Result<Expr>) -> Result<Vec<Item>> {
     let items = items.into_iter().map(|item| match item {
-        Item::All => Ok(Item::All),
+        Item::All(table) => Ok(Item::All(table)),
         Item::Expr(expr, name) => Ok(Item::Expr(map(expr)?, name)),
     });
     items.collect()

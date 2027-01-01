@@ -5,7 +5,8 @@ use crate::changes::{self, Changes, KeyChanges, RowId};
 use crate::error::{Error, Result};
 use crate::expr;
 use crate::query::{self, Plan, Query, Read, Source};
-use crate::sql::ast::{Expr, Item, Select, Statement};
+use crate::scope::Scope;
+use crate::sql::ast::{Expr, Item, Name, Select, Statement};
 use crate::storage::btree;
 use crate::storage::pager::Pager;
 use crate::storage::row;
@@ -177,16 +178,17 @@ impl Returning {
             exprs: Vec::new(),
             rows: Vec::new(),
         };
+        let scope = Scope::of_table(table);
         for item in items {
             match item {
-                Item::All => {
-                    let names = table.columns.iter().map(|column| column.name.clone());
-                    returning.columns.extend(names);
-                    let columns = (0..table.columns.len()).map(Expr::Column);
-                    returning.exprs.extend(columns);
+                Item::All(name) => {
+                    for (place, name) in scope.all(name.as_deref())? {
+                        returning.exprs.push(Expr::Column(place));
+                        returning.columns.push(name.to_string());
+                    }
                 }
                 Item::Expr(expr, name) => {
-                    let (expr, _) = expr::bind(expr, &|name| table.resolve(name))?;
+                    let (expr, _) = expr::bind(expr, &|name| scope.resolve(name))?;
                     returning.exprs.push(expr);
                     returning.columns.push(name);
                 }
@@ -263,7 +265,7 @@ fn bind_row(table: &Table, targets: &[usize], exprs: Vec<Expr>) -> Result<Vec<Ex
             exprs.len()
         )));
     }
-    let no_columns = |name: &str| {
+    let no_columns = |name: &Name| {
         Err(Error::Semantic(format!(
             "VALUES can't refer to a column, but found '{name}'"
         )))
@@ -366,6 +368,7 @@ fn bind_assignments(
     table: &Table,
     assignments: Vec<(String, Expr)>,
 ) -> Result<Vec<(usize, Expr<usize>)>> {
+    let scope = Scope::of_table(table);
     let mut bound: Vec<(usize, Expr<usize>)> = Vec::with_capacity(assignments.len());
     for (name, value) in assignments {
         let index = table.column_index(&name)?;
@@ -374,7 +377,7 @@ fn bind_assignments(
         }
         let user = format!("column '{name}'");
         let data_type = table.columns[index].data_type;
-        let value = expr::bind_as(value, data_type, &user, &|name| table.resolve(name))?;
+        let value = expr::bind_as(value, data_type, &user, &|name| scope.resolve(name))?;
         bound.push((index, value));
     }
     Ok(bound)
@@ -425,7 +428,8 @@ fn scan(
 
 /// Reads the rows that an UPDATE or DELETE is about.
 fn read(table: &Table, filter: Option<Expr>) -> Result<Read> {
-    let resolve = |name: &str| table.resolve(name);
+    let scope = Scope::of_table(table);
+    let resolve = |name: &Name| scope.resolve(name);
     let filter = filter.map(|f| expr::bind_as(f, DataType::Boolean, "WHERE", &resolve));
     Ok(Read::new(table, filter.transpose()?))
 }
