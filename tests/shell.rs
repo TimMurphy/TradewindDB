@@ -339,3 +339,123 @@ fn a_program_waits_for_the_transaction_of_another() {
     drop(input);
     assert!(first.wait().unwrap().success());
 }
+
+#[test]
+fn commands_of_the_shell() {
+    let file = TempFile::new("commands");
+    let script = "\
+.tables
+CREATE TABLE ports (id INTEGER PRIMARY KEY, name TEXT NOT NULL, a TEXT UNIQUE, UNIQUE (name, a));
+CREATE TABLE b (x BOOLEAN);
+CREATE UNIQUE INDEX by_x ON b (x);
+CREATE INDEX by_name ON ports (a, name);
+  .tables
+.indexes
+.schema PORTS
+.schema
+SELECT 1
+.5;
+";
+    let (output, errors, success) = shell(&file.0, script);
+    // The last one is a statement, in which a line can start with a dot.
+    assert!(errors.contains("syntax error"), "{errors}");
+    assert!(!success);
+    let ports = "\
+CREATE TABLE ports (
+  id INTEGER NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  a TEXT UNIQUE,
+  UNIQUE (name, a)
+);
+CREATE INDEX by_name ON ports (a, name);
+";
+    let b = "CREATE TABLE b (\n  x BOOLEAN\n);\nCREATE UNIQUE INDEX by_x ON b (x);\n";
+    let expected = format!(
+        "Table created.\nTable created.\nIndex created.\nIndex created.\n\
+         b\nports\nby_x\nby_name\n{ports}{b}{ports}"
+    );
+    assert_eq!(output, expected);
+
+    // What it shows creates the same again.
+    let copy = TempFile::new("commands-copy");
+    let (output, errors, success) = shell(&copy.0, &format!("{ports}{b}.schema\n"));
+    assert!(success, "{errors}");
+    assert!(output.ends_with(&format!("{b}{ports}")), "{output}");
+
+    for (script, message) in [
+        (".table\n", "'.table' is not a command; .help lists them"),
+        (".mode\n", "'.mode' is not a command; .help lists them"),
+        (".schema c\n", "there is no table 'c'"),
+        ("BEGIN;\n.quit\n", "the transaction was rolled back"),
+    ] {
+        let (output, errors, success) = shell(&file.0, &format!("{script}.tables\n"));
+        assert!(errors.contains(message), "{errors}");
+        assert!(!output.contains("ports") && !success, "{output}");
+    }
+    let (output, errors, success) = shell(&file.0, ".help\n.quit\nnonsense;\n");
+    assert!(output.contains(".schema [table]") && success, "{errors}");
+}
+
+#[test]
+fn rows_can_be_printed_as_csv() {
+    let file = TempFile::new("csv");
+    let script = "\
+CREATE TABLE t (id INTEGER, name TEXT, ok BOOLEAN);
+INSERT INTO t VALUES (1, 'a,\"b\"', TRUE), (2, '', NULL), (3, 'two
+lines', FALSE) RETURNING id;
+.mode csv
+SELECT *, 'x, y' FROM t ORDER BY id;
+DELETE FROM t WHERE id > 1;
+UPDATE t SET name = 'é' RETURNING name;
+SELECT * FROM t WHERE id > 5;
+.mode table
+SELECT id FROM t;
+";
+    let (output, errors, success) = shell(&file.0, script);
+    assert!(success, "{errors}");
+    let expected = "\
+Table created.
+id
+--
+1
+2
+3
+(3 rows)
+id,name,ok,\"'x, y'\"
+1,\"a,\"\"b\"\"\",TRUE,\"x, y\"
+2,\"\",,\"x, y\"
+3,\"two
+lines\",FALSE,\"x, y\"
+name
+é
+id,name,ok
+id
+--
+1
+(1 row)
+";
+    assert_eq!(output, expected);
+
+    let script = "BEGIN;\nSELECT 1 AS n;\nSELECT 1 / id, id FROM t;\nSELEC;\nSELECT 2;\n";
+    let run = |script: &str| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_tradewind"))
+            .args(["--csv", "--"])
+            .arg(&file.0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(script.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let result = run(script);
+    assert!(!result.status.success());
+    assert_eq!(result.stdout, b"n\n1\n1 / id,id\n1,1\n");
+    assert!(result.stderr.starts_with(b"syntax error"));
+}

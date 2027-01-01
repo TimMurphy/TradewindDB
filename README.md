@@ -33,6 +33,8 @@ To type SQL at a prompt instead, start the shell on its own, and press Ctrl+D to
 cargo run -q --bin tradewind -- ports.tradewind
 ```
 
+Lines that start with a dot are commands of the shell: `.tables` and `.indexes` list what there is, `.schema` shows how it can be created, and `.help` lists the rest. With `--csv`, it prints only rows, as CSV.
+
 From Rust:
 
 ```rust
@@ -100,6 +102,7 @@ Each open `Database` uses about a dozen files, which counts towards the system's
 - `SELECT [DISTINCT] expression [[AS] name], ... [FROM t] [WHERE condition] [GROUP BY expression, ...] [HAVING condition] [ORDER BY expression [DESC], ...] [LIMIT number] [OFFSET number]`, where `*` stands for all columns
 - `UPDATE t SET column = value, ... [WHERE condition] [RETURNING expression, ...]`
 - `DELETE FROM t [WHERE condition] [RETURNING expression, ...]`. `RETURNING` gives back values of the rows that were changed, like a `SELECT`: the new ones, or the old ones for `DELETE`.
+- `EXPLAIN` before any of the last four, which then isn't run. Instead, this shows which indexes it would use, and where it would read a whole table or sort.
 - `BEGIN`, `COMMIT` and `ROLLBACK`. Any error during a transaction undoes it, and only `ROLLBACK` is accepted after that.
 
 Expressions can use:

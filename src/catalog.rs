@@ -129,6 +129,42 @@ impl Index {
 }
 
 impl Table {
+    /// The statement that creates this table, without its indexes that have a
+    /// name. It isn't known which of its keys is the `PRIMARY KEY`, so that is
+    /// written as `NOT NULL` and `UNIQUE`, which is the same.
+    pub fn sql(&self) -> String {
+        let mut keys: Vec<&Index> = self.indexes.iter().collect();
+        keys.retain(|index| index.name.is_none());
+        let columns = self.columns.iter().enumerate().map(|(place, column)| {
+            let not_null = if column.not_null { " NOT NULL" } else { "" };
+            let count = keys.len();
+            keys.retain(|key| key.columns != [place]);
+            let unique = if keys.len() < count { " UNIQUE" } else { "" };
+            format!("{} {}{not_null}{unique}", column.name, column.data_type)
+        });
+        let mut lines: Vec<_> = columns.collect();
+        let keys = keys.iter().map(|key| self.column_names(key));
+        lines.extend(keys.map(|columns| format!("UNIQUE ({columns})")));
+        format!("CREATE TABLE {} (\n  {}\n)", self.name, lines.join(",\n  "))
+    }
+
+    /// The statement that creates an index, if it has a name.
+    pub fn index_sql(&self, index: &Index) -> Option<String> {
+        let name = index.name.as_ref()?;
+        let unique = if index.unique { "UNIQUE " } else { "" };
+        let columns = self.column_names(index);
+        Some(format!(
+            "CREATE {unique}INDEX {name} ON {} ({columns})",
+            self.name
+        ))
+    }
+
+    fn column_names(&self, index: &Index) -> String {
+        let columns = index.columns.iter();
+        let names = columns.map(|&column| &self.columns[column].name[..]);
+        names.collect::<Vec<_>>().join(", ")
+    }
+
     /// The error for two rows with the same key in a unique index.
     pub fn duplicate(&self, index: &Index) -> Error {
         let columns = index.columns.iter();
@@ -486,7 +522,7 @@ impl Catalog {
         }
     }
 
-    #[cfg(test)]
+    /// All tables, in no particular order.
     pub fn tables(&self) -> impl Iterator<Item = &Table> {
         self.tables.values()
     }

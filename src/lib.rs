@@ -97,6 +97,27 @@ pub struct Database {
     build_rows: usize,
 }
 
+/// A table, as [`Database::tables`] lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TableInfo {
+    pub name: String,
+    /// A statement that creates the same table, with its keys but without the
+    /// indexes below. It doesn't have to be the one that was used.
+    pub sql: String,
+    /// The indexes made with `CREATE INDEX`.
+    pub indexes: Vec<IndexInfo>,
+}
+
+/// An index, as [`Database::tables`] lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct IndexInfo {
+    pub name: String,
+    /// A statement that creates the same index.
+    pub sql: String,
+}
+
 /// What [`Database::query`] has started.
 enum Started {
     Query(Query),
@@ -311,15 +332,9 @@ impl Database {
         let select = match command()? {
             Command::Statement(Statement::Select(select)) => select,
             first => {
-                let has_rows = matches!(
-                    &first,
-                    Command::Statement(
-                        Statement::Insert { returning, .. }
-                        | Statement::Update { returning, .. }
-                        | Statement::Delete { returning, .. }
-                    ) if !returning.is_empty()
-                );
-                if has_rows && let QueryResult::Rows { columns, rows } = self.run(first, command)? {
+                if prepared::has_rows(&first)
+                    && let QueryResult::Rows { columns, rows } = self.run(first, command)?
+                {
                     return Ok(Started::Done(columns, rows));
                 }
                 return Err(Error::Semantic(
@@ -488,6 +503,40 @@ impl Database {
             self.undo(e);
         }
         result
+    }
+
+    /// The tables and their indexes as the next statement would see them, in the
+    /// order of their names. Indexes that are still being built aren't included.
+    pub fn tables(&mut self) -> Result<Vec<TableInfo>> {
+        self.prepare_to_run()?;
+        match self.transaction {
+            Transaction::None => {
+                let result = self.begin();
+                self.pager.end();
+                result?;
+            }
+            Transaction::Open => {}
+            Transaction::Aborted => return Err(Error::Aborted),
+        }
+        let tables = self.catalog.tables().map(|table| {
+            let indexes = table.indexes.iter().filter(|index| index.is_usable());
+            let indexes = indexes.filter_map(|index| {
+                Some(IndexInfo {
+                    name: index.name.clone()?,
+                    sql: table.index_sql(index)?,
+                })
+            });
+            let mut indexes: Vec<_> = indexes.collect();
+            indexes.sort_by(|a, b| a.name.cmp(&b.name));
+            TableInfo {
+                name: table.name.clone(),
+                sql: table.sql(),
+                indexes,
+            }
+        });
+        let mut tables: Vec<_> = tables.collect();
+        tables.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(tables)
     }
 
     /// Whether a transaction has been started and not ended. One that was

@@ -132,6 +132,11 @@ impl Sorter {
         }
     }
 
+    /// How many rows are needed, if that is limited.
+    pub fn keep(&self) -> Option<usize> {
+        (self.keep < usize::MAX).then_some(self.keep)
+    }
+
     pub fn push(&mut self, pager: &mut Pager, row: Row) -> Result<()> {
         self.used += size(&row);
         self.rows.push(row);

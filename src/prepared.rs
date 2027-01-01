@@ -50,6 +50,28 @@ impl Prepared {
     pub fn parameters(&self) -> usize {
         self.parameters
     }
+
+    /// Whether the statement gives back rows, even if it finds none: `SELECT`,
+    /// `EXPLAIN`, and anything with `RETURNING`. These are what
+    /// [`Database::query`](crate::Database::query) can run.
+    pub fn has_rows(&self) -> bool {
+        has_rows(&self.command)
+    }
+}
+
+pub(crate) fn has_rows(command: &Command) -> bool {
+    let Command::Statement(statement) = command else {
+        return false;
+    };
+    match statement {
+        Statement::Select(_) | Statement::Explain(_) => true,
+        Statement::Insert { returning, .. }
+        | Statement::Update { returning, .. }
+        | Statement::Delete { returning, .. } => !returning.is_empty(),
+        Statement::CreateTable { .. }
+        | Statement::CreateIndex { .. }
+        | Statement::DropIndex { .. } => false,
+    }
 }
 
 /// What [`Database::execute_with`](crate::Database::execute_with) can run: SQL
@@ -165,6 +187,9 @@ fn map_statement(statement: Statement, map: &dyn Fn(Expr) -> Result<Expr>) -> Re
             filter: filter.map(map).transpose()?,
             returning: map_items(returning, map)?,
         },
+        Statement::Explain(statement) => {
+            Statement::Explain(Box::new(map_statement(*statement, map)?))
+        }
     })
 }
 
