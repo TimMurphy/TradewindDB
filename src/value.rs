@@ -7,19 +7,24 @@ use crate::error::{Error, Result};
 use crate::number;
 use crate::time::{Date, Timestamp};
 
-/// The type of a column.
+/// The type of a column. Later versions can have more of these.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum DataType {
+    /// A whole number with 64 bits and a sign.
     Integer,
     /// A floating-point number with 64 bits.
     Real,
     /// An exact number. A column always has limits for the digits. Calculations
     /// don't, other than that no number can have more than 38.
     Decimal(Option<Digits>),
+    /// Any text in Unicode.
     Text,
     /// Any bytes.
     Blob,
+    /// `TRUE` or `FALSE`.
     Boolean,
+    /// A day, from the year 1 to 9999.
     Date,
     /// A point in time, in UTC and with microseconds.
     Timestamp,
@@ -57,17 +62,28 @@ impl fmt::Display for DataType {
 /// `==` on this type is plain Rust equality, in which `Null == Null`. SQL
 /// comparison, in which `NULL` equals nothing, is [`Value::sql_cmp`]. Values of
 /// different types are never `==`, even if they are the same number.
+///
+/// Later versions can have more types.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum Value {
+    /// No value, which a column of any type can have.
     Null,
+    /// An `INTEGER`.
     Integer(i64),
-    /// Is never infinite or `NaN`. Statements refuse such a value.
+    /// A `REAL`. Is never infinite or `NaN`. Statements refuse such a value.
     Real(f64),
+    /// A `DECIMAL`.
     Decimal(Decimal),
+    /// A `TEXT`.
     Text(String),
+    /// A `BLOB`.
     Blob(Box<[u8]>),
+    /// A `BOOLEAN`.
     Boolean(bool),
+    /// A `DATE`.
     Date(Date),
+    /// A `TIMESTAMP`.
     Timestamp(Timestamp),
 }
 

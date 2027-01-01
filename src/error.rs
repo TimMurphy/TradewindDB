@@ -1,10 +1,13 @@
 use std::fmt;
 use std::io;
 
+/// What everything here returns that can fail.
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// Everything that can go wrong while using a database.
+/// Everything that can go wrong while using a database. Later versions can have more of
+/// these. The texts are for people, and can change.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Error {
     /// The operating system reported a failure.
     Io(io::Error),
@@ -29,10 +32,13 @@ pub enum Error {
     Timeout,
     /// The file is not a database, or its contents are damaged.
     Corrupt(String),
-    /// The SQL text could not be parsed. Line and column count from 1.
+    /// The SQL text could not be parsed.
     Syntax {
+        /// What is wrong.
         message: String,
+        /// The line where it is, from 1.
         line: usize,
+        /// The character in that line, from 1.
         column: usize,
     },
     /// The SQL is well formed but refers to something that does not fit the

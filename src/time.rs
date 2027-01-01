@@ -88,6 +88,7 @@ impl Date {
         (year, month as u8, of_month)
     }
 
+    /// From 1 to 9999.
     pub fn year(self) -> i32 {
         self.parts().0
     }

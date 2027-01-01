@@ -1259,7 +1259,7 @@ fn damaged_large_values_with_valid_checksums_never_panic() {
         ]
         .map(|sql| db.execute(sql));
         let mut errors = results.into_iter().filter(Result::is_err);
-        errors.next().unwrap_or(Ok(QueryResult::Created))
+        errors.next().unwrap_or(Ok(QueryResult::TableCreated))
     });
     assert!(refused > 500, "{refused}");
 }
@@ -1290,7 +1290,7 @@ fn damaged_definitions_with_valid_checksums_never_panic() {
         ]
         .map(|sql| db.execute(sql));
         let mut errors = results.into_iter().filter(Result::is_err);
-        errors.next().unwrap_or(Ok(QueryResult::Created))
+        errors.next().unwrap_or(Ok(QueryResult::TableCreated))
     });
     assert!(refused > 500, "{refused}");
 }

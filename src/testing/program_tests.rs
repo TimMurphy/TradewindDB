@@ -1956,7 +1956,9 @@ fn tables_are_altered_while_programs_change_rows() {
                         let failed = result.is_err();
                         let mut counts = counts.lock().unwrap();
                         match result {
-                            Ok(QueryResult::Altered | QueryResult::Dropped) => counts.0 += 1,
+                            Ok(QueryResult::TableAltered | QueryResult::TableDropped) => {
+                                counts.0 += 1
+                            }
                             Ok(QueryResult::Inserted(_)) => counts.1 += 1,
                             Ok(_) => {}
                             // Something exists already, or doesn't.
