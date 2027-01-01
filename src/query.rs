@@ -619,10 +619,10 @@ impl Read {
     /// Going to a row through an index takes less time than reading a page of the
     /// table and its rows.
     fn most_entries(&self, source: &mut Source) -> Result<u64> {
-        let TableId::Stored(root) = self.table.id else {
+        let TableId::Stored(_) = self.table.id else {
             return Ok(0);
         };
-        let mut pages = btree::estimate_leaves::<u64>(source.pager, root)?;
+        let mut pages = btree::estimate_leaves::<u64>(source.pager, self.table.root)?;
         let mut columns = self.table.columns.iter().zip(&*self.used);
         if self.table.values != 0
             && columns.any(|(column, used)| {

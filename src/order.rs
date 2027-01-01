@@ -651,7 +651,7 @@ fn find_order(
     let mut tables = Vec::with_capacity(parts.len());
     for (place, part) in parts.iter().enumerate() {
         let all = match &part.input {
-            Input::Table(table) => changes::estimate_rows(source, table.id)? as f64,
+            Input::Table(table) => changes::estimate_rows(source, table)? as f64,
             Input::Query { rows, .. } => *rows,
         };
         let all = all.max(1.0);

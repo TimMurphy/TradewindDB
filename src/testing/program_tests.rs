@@ -785,6 +785,156 @@ fn a_build_gives_way_to_other_changes() {
     }
 }
 
+/// Runs each of these statements in turn: for the session with this number, and
+/// with whether it should work, conflict or time out.
+fn take_turns(disk: &SimDisk, steps: &[(usize, &str, &str)]) {
+    let mut sessions = [session(disk), session(disk)];
+    for session in &mut sessions {
+        session.set_wait_limit(Some(Duration::ZERO));
+    }
+    for &(number, sql, expected) in steps {
+        let result = sessions[number].execute(sql);
+        let outcome = match &result {
+            Ok(QueryResult::Rows { rows, .. }) => format!("{} rows", rows.len()),
+            Ok(_) => "fine".to_string(),
+            Err(Error::Conflict(_)) => "conflict".to_string(),
+            Err(Error::Timeout) => "timeout".to_string(),
+            Err(e) => e.to_string(),
+        };
+        assert_eq!(outcome, expected, "{sql} in {steps:?}");
+    }
+    check_indexes(&mut session(disk));
+}
+
+/// Whoever has a snapshot goes on seeing a dropped table, but can't change its
+/// rows, also if something else has its pages by then.
+#[test]
+fn a_dropped_table_conflicts_with_changes_of_its_rows() {
+    let others = [
+        "INSERT INTO t VALUES (6, NULL)",
+        "UPDATE t SET n = 7 WHERE n = 1",
+        "DELETE FROM t WHERE n = 2",
+    ];
+    for sql in others {
+        for key in ["", "CREATE UNIQUE INDEX i ON t (n)"] {
+            let disk = disk_with_numbers();
+            if !key.is_empty() {
+                session(&disk).execute(key).unwrap();
+            }
+            // The change comes first.
+            take_turns(
+                &disk.fork(),
+                &[
+                    (0, "BEGIN", "fine"),
+                    (0, sql, "fine"),
+                    (1, "DROP TABLE t", "fine"),
+                    (1, "CREATE TABLE t (n INTEGER, text TEXT)", "fine"),
+                    (1, "INSERT INTO t VALUES (1, NULL)", "fine"),
+                    (0, "SELECT * FROM t WHERE n = 3", "1 rows"),
+                    (0, "COMMIT", "conflict"),
+                    (0, "ROLLBACK", "fine"),
+                    (0, sql, "fine"),
+                ],
+            );
+            // Or the table is dropped first.
+            let (result, end) = match sql.starts_with("INSERT") {
+                true => ("fine", "COMMIT"),
+                false => ("conflict", "ROLLBACK"),
+            };
+            take_turns(
+                &disk,
+                &[
+                    (0, "BEGIN", "fine"),
+                    (0, "SELECT * FROM t", "5 rows"),
+                    (1, "DROP TABLE t", "fine"),
+                    (1, "CREATE TABLE u (a INTEGER PRIMARY KEY)", "fine"),
+                    (1, "INSERT INTO u VALUES (1), (2), (3)", "fine"),
+                    (0, "SELECT * FROM t", "5 rows"),
+                    (0, sql, result),
+                    (0, end, if end == "COMMIT" { "conflict" } else { "fine" }),
+                    (
+                        0,
+                        "ROLLBACK",
+                        if end == "COMMIT" {
+                            "fine"
+                        } else {
+                            "no transaction is open"
+                        },
+                    ),
+                    (0, sql, "there is no table 't'"),
+                ],
+            );
+        }
+    }
+}
+
+/// What others commit before a table is dropped goes with it, also if the
+/// transaction that drops it doesn't know that yet.
+#[test]
+fn a_table_is_dropped_as_it_is_at_the_commit() {
+    let disk = disk_with_numbers();
+    let text = Random::new(1).noise(9000);
+    let insert = format!("INSERT INTO t VALUES (6, '{text}')");
+    take_turns(
+        &disk,
+        &[
+            (0, "BEGIN", "fine"),
+            (0, "DROP TABLE t", "fine"),
+            // This gives the table a tree for large values.
+            (1, &insert, "fine"),
+            (1, "CREATE TABLE u (a INTEGER)", "fine"),
+            (1, "CREATE TABLE t (a INTEGER)", "table 't' already exists"),
+            (0, "CREATE TABLE t (a INTEGER)", "fine"),
+            (0, "INSERT INTO t VALUES (1)", "fine"),
+            (0, "COMMIT", "fine"),
+            (0, "SELECT a FROM u", "0 rows"),
+            (1, "SELECT a FROM t", "1 rows"),
+        ],
+    );
+}
+
+#[test]
+fn names_of_dropped_tables_are_claimed() {
+    let disk = disk_with_numbers();
+    take_turns(
+        &disk.fork(),
+        &[
+            (0, "BEGIN", "fine"),
+            (0, "DROP TABLE t", "fine"),
+            (1, "DROP TABLE t", "timeout"),
+            (1, "BEGIN", "fine"),
+            (1, "SELECT * FROM t", "5 rows"),
+            (0, "COMMIT", "fine"),
+            (1, "DROP TABLE t", "conflict"),
+            (1, "ROLLBACK", "fine"),
+            (1, "CREATE TABLE t (a INTEGER)", "fine"),
+        ],
+    );
+    // An index that the transaction doesn't know mustn't be lost silently,
+    // because somebody may still be building it.
+    take_turns(
+        &disk.fork(),
+        &[
+            (0, "BEGIN", "fine"),
+            (0, "DROP TABLE t", "fine"),
+            (1, "CREATE INDEX i ON t (n)", "fine"),
+            (0, "COMMIT", "conflict"),
+            (0, "ROLLBACK", "fine"),
+            (0, "DROP TABLE t", "fine"),
+            (1, "CREATE INDEX i ON t (n)", "there is no table 't'"),
+        ],
+    );
+    // A build isn't disturbed.
+    let (mut db, mut other) = (session(&disk), session(&disk));
+    other.set_wait_limit(Some(Duration::ZERO));
+    begin_build(&mut db, "CREATE INDEX i ON t (n)");
+    assert!(matches!(other.execute("DROP TABLE t"), Err(Error::Timeout)));
+    while !db.build_step("i").unwrap() {}
+    db.pager.end();
+    other.execute("DROP TABLE t").unwrap();
+    check_indexes(&mut db);
+}
+
 /// Fits in a row, but not in an index, where each of these takes two bytes.
 fn long_key() -> String {
     "\0".repeat(600)
@@ -1228,7 +1378,7 @@ fn a_database_that_another_version_has_open_is_refused() {
     let mut state = vec![0; length];
     file.read(FileId::State, 0, &mut state).unwrap();
 
-    assert_eq!(state[..12], *b"TRADEWST\x06\0\0\0");
+    assert_eq!(state[..12], *b"TRADEWST\x07\0\0\0");
     // The first version had its slots where the version number is now.
     let mut without_number = state.clone();
     without_number.drain(8..16);

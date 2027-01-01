@@ -517,8 +517,8 @@ pub fn estimate_rows(source: &mut Source, select: &Select) -> Result<f64> {
     for joined in &select.tables {
         let size = match &joined.table {
             From::Table(table) => {
-                let id = source.catalog.table(table)?.id;
-                crate::changes::estimate_rows(source, id)? as f64
+                let table = source.catalog.table(table)?;
+                crate::changes::estimate_rows(source, table)? as f64
             }
             From::Query(query) => estimate_rows(source, query)?,
             From::Combined(_, queries) => {

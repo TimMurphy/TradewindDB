@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use crate::catalog::{Catalog, Table};
+use crate::catalog::{Catalog, Index, Table};
 use crate::changes::{self, Changes, KeyChanges, RowId};
 use crate::error::{Error, Result};
 use crate::expr;
@@ -25,11 +25,14 @@ pub enum QueryResult {
     Committed,
     /// A transaction was rolled back.
     RolledBack,
-    /// A table was created.
+    /// A table was created, or is there already after `IF NOT EXISTS`.
     Created,
-    /// An index was created, and has all rows of its table.
+    /// A table was dropped, or isn't there after `IF EXISTS`.
+    Dropped,
+    /// An index was created, and has all rows of its table, or is there already
+    /// after `IF NOT EXISTS`.
     IndexCreated,
-    /// An index was dropped.
+    /// An index was dropped, or isn't there after `IF EXISTS`.
     IndexDropped,
     /// This many rows were inserted.
     Inserted(u64),
@@ -57,21 +60,36 @@ pub fn execute(
             name,
             columns,
             keys,
+            if_missing,
         } => {
-            catalog.create_table(pager, name, columns, keys)?;
+            if !if_missing || catalog.table(&name).is_err() {
+                catalog.create_table(pager, name, columns, keys)?;
+            }
             Ok(QueryResult::Created)
+        }
+        Statement::DropTable { name, if_exists } => {
+            if !if_exists || catalog.table(&name).is_ok() {
+                changes.forget(catalog.drop_table(pager, &name)?);
+            }
+            Ok(QueryResult::Dropped)
         }
         Statement::CreateIndex {
             name,
             table,
             columns,
             unique,
+            if_missing,
         } => {
-            catalog.create_index(pager, name, table, &columns, unique)?;
+            let index = catalog.index(&name).map(|(_, index)| index);
+            if !if_missing || !index.is_some_and(Index::is_usable) {
+                catalog.create_index(pager, name, table, &columns, unique)?;
+            }
             Ok(QueryResult::IndexCreated)
         }
-        Statement::DropIndex { name } => {
-            catalog.drop_index(pager, &name)?;
+        Statement::DropIndex { name, if_exists } => {
+            if !if_exists || catalog.index(&name).is_some() {
+                catalog.drop_index(pager, &name)?;
+            }
             Ok(QueryResult::IndexDropped)
         }
         Statement::Insert {
@@ -490,7 +508,7 @@ fn update(
     })?;
     source.pager.remove_temporary();
     let ids: Vec<_> = rows.iter().map(|(id, _)| *id).collect();
-    changes::claim(pager, table.id, &ids)?;
+    changes::claim(pager, catalog, table, &ids)?;
     let count = rows.len() as u64;
     for (id, row) in rows {
         changes.replace(table.id, id, row)?;
@@ -548,7 +566,7 @@ fn delete(
         keys.add(table, Some(row), None)
     })?;
     source.pager.remove_temporary();
-    changes::claim(pager, table.id, &ids)?;
+    changes::claim(pager, catalog, table, &ids)?;
     for &id in &ids {
         changes.remove(table.id, id)?;
     }

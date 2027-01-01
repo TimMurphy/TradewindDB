@@ -9,7 +9,7 @@
 //! A file starts with a header of four `u64`s: magic bytes, the number of the
 //! session's transaction, the number of its claims, and the number of
 //! transactions that it waits for. Each claim follows as two `u64`s, for the
-//! table's root page and the row's key. Then come the transactions, also as two
+//! number of the table or index and the key of the row. Then come the transactions, also as two
 //! `u64`s each: the session's number and the transaction's. The files are only
 //! used by whoever holds [`Lock::Claims`].
 
@@ -18,7 +18,6 @@ use std::io;
 use std::time::Duration;
 
 use super::disk::{Disk, FileId, Lock, LockKind};
-use super::pager::PageNo;
 use crate::error::{Error, Result};
 use crate::interrupt::Interrupter;
 
@@ -39,8 +38,8 @@ const YIELD: Duration = Duration::from_millis(100);
 /// How many claims a file keeps space for when a transaction ends.
 const KEPT_ENTRIES: usize = 4096;
 
-/// A table's root page, and the key of a row.
-type Claim = (PageNo, u64);
+/// The number of a table or index, and the key of a row.
+type Claim = (u32, u64);
 
 /// A session's transaction: the session's number and its own.
 type Transaction = (usize, u64);
@@ -72,7 +71,7 @@ impl Session {
         }
         let new = count.saturating_sub(self.count);
         let claims = read_pairs(disk, number, self.count, new)?;
-        let claims = claims.iter().map(|&(table, key)| (table as PageNo, key));
+        let claims = claims.iter().map(|&(table, key)| (table as u32, key));
         self.claims.extend(claims);
         self.count = count;
         let waits = read_pairs(disk, number, count, waits)?;
@@ -107,7 +106,7 @@ impl Claims {
     pub fn claim(
         &mut self,
         disk: &mut dyn Disk,
-        table: PageNo,
+        table: u32,
         keys: &[u64],
         deadline: Option<Duration>,
         interrupter: &Interrupter,
@@ -157,7 +156,7 @@ impl Claims {
     fn attempt(
         &mut self,
         disk: &mut dyn Disk,
-        table: PageNo,
+        table: u32,
         keys: &mut Vec<u64>,
     ) -> io::Result<bool> {
         let session = self.join(disk)?;
