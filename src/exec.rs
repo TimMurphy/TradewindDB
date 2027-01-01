@@ -4,7 +4,7 @@ use crate::catalog::{Catalog, Table};
 use crate::changes::{self, Changes, KeyChanges, RowId};
 use crate::error::{Error, Result};
 use crate::expr;
-use crate::query::{self, Query, Read, Source};
+use crate::query::{self, Plan, Query, Read, Source};
 use crate::sql::ast::{Expr, Item, Select, Statement};
 use crate::storage::btree;
 use crate::storage::pager::Pager;
@@ -95,7 +95,68 @@ pub fn execute(
             filter,
             returning,
         } => delete(pager, changes, catalog, &table, filter, returning),
+        Statement::Explain(statement) => {
+            explain(&mut Source { pager, changes }, catalog, *statement)
+        }
     }
+}
+
+/// Checks a statement like running it does, and says how that would work.
+fn explain(source: &mut Source, catalog: &Catalog, statement: Statement) -> Result<QueryResult> {
+    let mut plan = Plan::default();
+    match statement {
+        Statement::Select(select) => {
+            query::plan(catalog, *select)?
+                .step
+                .explain(source, &mut plan)?;
+        }
+        Statement::Insert {
+            table,
+            columns,
+            rows,
+            returning,
+        } => {
+            let table = catalog.table(&table)?;
+            let targets = bind_targets(table, columns)?;
+            Returning::new(table, returning)?;
+            let (count, name) = (rows.len(), &table.name);
+            for row in rows {
+                bind_row(table, &targets, row)?;
+            }
+            let plural = if count == 1 { "" } else { "s" };
+            plan.add(format_args!(
+                "insert {count} row{plural} into table '{name}'"
+            ));
+        }
+        Statement::Update {
+            table,
+            changes,
+            filter,
+            returning,
+        } => {
+            let table = catalog.table(&table)?;
+            bind_assignments(table, changes)?;
+            Returning::new(table, returning)?;
+            plan.add(format_args!("change rows of table '{}'", table.name));
+            read(table, filter)?.explain(source, &mut plan)?;
+        }
+        Statement::Delete {
+            table,
+            filter,
+            returning,
+        } => {
+            let table = catalog.table(&table)?;
+            Returning::new(table, returning)?;
+            plan.add(format_args!("delete rows of table '{}'", table.name));
+            read(table, filter)?.explain(source, &mut plan)?;
+        }
+        _ => unreachable!("the parser only allows the statements above"),
+    }
+    let rows = plan.lines.into_iter().map(|line| vec![Value::Text(line)]);
+    Ok(QueryResult::Rows {
+        columns: vec!["plan".into()],
+        rows: rows.collect(),
+    })
 }
 
 /// What a statement gives back of the rows that it changes.
@@ -160,21 +221,7 @@ fn insert(
 ) -> Result<QueryResult> {
     let table = catalog.table(table)?;
     let mut returning = Returning::new(table, returning)?;
-    // The index in the table of each value in VALUES.
-    let targets = match columns {
-        None => (0..table.columns.len()).collect(),
-        Some(names) => {
-            let mut targets = Vec::with_capacity(names.len());
-            for name in &names {
-                let index = table.column_index(name)?;
-                if targets.contains(&index) {
-                    return Err(Error::Semantic(format!("column '{name}' is listed twice")));
-                }
-                targets.push(index);
-            }
-            targets
-        }
-    };
+    let targets = bind_targets(table, columns)?;
     let count = rows.len() as u64;
     let mut keys = KeyChanges::default();
     for row in rows {
@@ -191,8 +238,24 @@ fn insert(
     Ok(Returning::finish(returning, result))
 }
 
-/// Evaluates one row of VALUES and checks it against the table.
-fn build_row(table: &Table, targets: &[usize], exprs: Vec<Expr>) -> Result<Vec<Value>> {
+/// The place in the table of each value in VALUES.
+fn bind_targets(table: &Table, columns: Option<Vec<String>>) -> Result<Vec<usize>> {
+    let Some(names) = columns else {
+        return Ok((0..table.columns.len()).collect());
+    };
+    let mut targets = Vec::with_capacity(names.len());
+    for name in &names {
+        let index = table.column_index(name)?;
+        if targets.contains(&index) {
+            return Err(Error::Semantic(format!("column '{name}' is listed twice")));
+        }
+        targets.push(index);
+    }
+    Ok(targets)
+}
+
+/// Checks the names and types in one row of VALUES.
+fn bind_row(table: &Table, targets: &[usize], exprs: Vec<Expr>) -> Result<Vec<Expr<usize>>> {
     if exprs.len() != targets.len() {
         return Err(Error::Semantic(format!(
             "expected {} values in each row, but found {}",
@@ -205,12 +268,20 @@ fn build_row(table: &Table, targets: &[usize], exprs: Vec<Expr>) -> Result<Vec<V
             "VALUES can't refer to a column, but found '{name}'"
         )))
     };
-    let mut row = vec![Value::Null; table.columns.len()];
-    for (&index, value) in targets.iter().zip(exprs) {
+    let values = targets.iter().zip(exprs).map(|(&index, value)| {
         let column = &table.columns[index];
         let user = format!("column '{}'", column.name);
-        let value = expr::bind_as(value, column.data_type, &user, &no_columns)?;
-        row[index] = expr::evaluate(&value, &[])?;
+        expr::bind_as(value, column.data_type, &user, &no_columns)
+    });
+    values.collect()
+}
+
+/// Evaluates one row of VALUES and checks it against the table.
+fn build_row(table: &Table, targets: &[usize], exprs: Vec<Expr>) -> Result<Vec<Value>> {
+    let values = bind_row(table, targets, exprs)?;
+    let mut row = vec![Value::Null; table.columns.len()];
+    for (&index, value) in targets.iter().zip(&values) {
+        row[index] = expr::evaluate(value, &[])?;
     }
     check_not_null(table, &row)?;
     Ok(row)
@@ -259,17 +330,7 @@ fn update(
 ) -> Result<QueryResult> {
     let table = catalog.table(table)?;
     let mut returning = Returning::new(table, returning)?;
-    let mut bound: Vec<(usize, Expr<usize>)> = Vec::with_capacity(assignments.len());
-    for (name, value) in assignments {
-        let index = table.column_index(&name)?;
-        if bound.iter().any(|&(i, _)| i == index) {
-            return Err(Error::Semantic(format!("column '{name}' is set twice")));
-        }
-        let user = format!("column '{name}'");
-        let data_type = table.columns[index].data_type;
-        let value = expr::bind_as(value, data_type, &user, &|name| table.resolve(name))?;
-        bound.push((index, value));
-    }
+    let bound = bind_assignments(table, assignments)?;
 
     // Changed only after the scan, which reads `changes`.
     let (mut rows, mut keys) = (Vec::new(), KeyChanges::default());
@@ -298,6 +359,25 @@ fn update(
     changes::check_unique(pager, changes, catalog, table, &keys)?;
     let result = QueryResult::Updated(count);
     Ok(Returning::finish(returning, result))
+}
+
+/// The place in the table of each column that an UPDATE sets, and its new value.
+fn bind_assignments(
+    table: &Table,
+    assignments: Vec<(String, Expr)>,
+) -> Result<Vec<(usize, Expr<usize>)>> {
+    let mut bound: Vec<(usize, Expr<usize>)> = Vec::with_capacity(assignments.len());
+    for (name, value) in assignments {
+        let index = table.column_index(&name)?;
+        if bound.iter().any(|&(i, _)| i == index) {
+            return Err(Error::Semantic(format!("column '{name}' is set twice")));
+        }
+        let user = format!("column '{name}'");
+        let data_type = table.columns[index].data_type;
+        let value = expr::bind_as(value, data_type, &user, &|name| table.resolve(name))?;
+        bound.push((index, value));
+    }
+    Ok(bound)
 }
 
 fn delete(
@@ -335,12 +415,17 @@ fn scan(
     filter: Option<Expr>,
     mut found: impl FnMut(RowId, &[Value]) -> Result<()>,
 ) -> Result<()> {
-    let resolve = |name: &str| table.resolve(name);
-    let filter = filter.map(|f| expr::bind_as(f, DataType::Boolean, "WHERE", &resolve));
-    let mut read = Read::new(table, filter.transpose()?);
+    let mut read = read(table, filter)?;
     let mut source = Source { pager, changes };
     while let Some((id, row)) = read.next_with_id(&mut source)? {
         found(id, &row)?;
     }
     Ok(())
+}
+
+/// Reads the rows that an UPDATE or DELETE is about.
+fn read(table: &Table, filter: Option<Expr>) -> Result<Read> {
+    let resolve = |name: &str| table.resolve(name);
+    let filter = filter.map(|f| expr::bind_as(f, DataType::Boolean, "WHERE", &resolve));
+    Ok(Read::new(table, filter.transpose()?))
 }

@@ -6,7 +6,7 @@
 
 use std::ops::ControlFlow;
 
-use crate::catalog::{Catalog, Table};
+use crate::catalog::{Catalog, Index, Table};
 use crate::changes::{self, Changes, RowId, Scan, TableId};
 use crate::error::{Error, Result};
 use crate::expr;
@@ -30,6 +30,23 @@ pub type Row = Vec<Value>;
 pub trait Step: Send + Sync {
     /// The next row, or `None` if there are no more.
     fn next(&mut self, source: &mut Source) -> Result<Option<Row>>;
+
+    /// Says how this is going to work. To be called before the first row.
+    fn explain(&self, source: &mut Source, plan: &mut Plan) -> Result<()>;
+}
+
+/// How a statement is going to work, for people: one line for each step, and
+/// under it, further to the right, where that gets its rows from.
+#[derive(Default)]
+pub struct Plan {
+    pub lines: Vec<String>,
+}
+
+impl Plan {
+    pub fn add(&mut self, line: impl std::fmt::Display) {
+        let indent = "  ".repeat(self.lines.len());
+        self.lines.push(format!("{indent}{line}"));
+    }
 }
 
 pub struct Query {
@@ -415,6 +432,11 @@ impl Step for Once {
         let first = !std::mem::replace(&mut self.done, true);
         Ok((first && meets(&self.filter, &[])?).then(Row::new))
     }
+
+    fn explain(&self, _: &mut Source, plan: &mut Plan) -> Result<()> {
+        plan.add(format_args!("calculate one row{}", check(&self.filter)));
+        Ok(())
+    }
 }
 
 /// Reads the rows of a table that meet a condition. Reads only some of the
@@ -468,18 +490,23 @@ impl Read {
         }
     }
 
+    /// How many entries of an index to look at before reading the whole table.
+    /// Going to a row through an index takes less time than reading a page of the
+    /// table and its rows.
+    fn most_entries(&self, source: &mut Source) -> Result<u64> {
+        Ok(match self.id {
+            TableId::Stored(root) => 100 + btree::estimate_leaves::<u64>(source.pager, root)? / 2,
+            TableId::New(_) => 0,
+        })
+    }
+
     /// Finds these first rows, without those that the transaction has changed.
     /// Gives up if that could take longer than reading the whole table, because
     /// few rows meet the condition, or if they take up too much memory.
     fn find_first(&self, source: &mut Source, ends: &[Ordered]) -> Result<Option<Vec<Row>>> {
         let (mut rows, mut used) = (Vec::new(), 0);
         let memory = source.pager.memory();
-        // Going to a row through an index takes less time than reading a page
-        // of the table and its rows.
-        let most = match self.id {
-            TableId::Stored(root) => 100 + btree::estimate_leaves::<u64>(source.pager, root)? / 2,
-            TableId::New(_) => 0,
-        };
+        let most = self.most_entries(source)?;
         if self.keep > most {
             return Ok(None);
         }
@@ -509,6 +536,48 @@ impl Read {
             }
         }
         Ok(Some(rows))
+    }
+
+    pub fn explain(&self, source: &mut Source, plan: &mut Plan) -> Result<()> {
+        let (table, check) = (&self.table, check(&self.filter));
+        let index_name = |index: &Index| match &index.name {
+            Some(name) => format!("index '{name}'"),
+            None => {
+                let columns = index.columns.iter();
+                let columns = columns.map(|&column| &self.columns[column].name[..]);
+                format!("the key ({})", columns.collect::<Vec<_>>().join(", "))
+            }
+        };
+        let whole = match self.scan.lookups() {
+            None => format!("read all of table '{table}'{check}"),
+            Some(lookups) => {
+                let lookups = lookups.iter().map(|lookup| {
+                    let count = lookup.ranges.len();
+                    let plural = if count == 1 { "" } else { "s" };
+                    format!("{count} part{plural} of {}", index_name(&lookup.index))
+                });
+                let lookups = lookups.collect::<Vec<_>>().join(" and ");
+                format!("find rows of table '{table}' through {lookups}{check}")
+            }
+        };
+        if self.ends.is_empty() || self.keep > self.most_entries(source)? {
+            plan.add(whole);
+            return Ok(());
+        }
+        let ends = self.ends.iter().map(|end| {
+            let backwards = if end.descending { " backwards" } else { "" };
+            format!("{}{backwards}", index_name(&end.index))
+        });
+        let ends = ends.collect::<Vec<_>>().join(" and ");
+        let rows = match self.keep {
+            1 => "a row is".into(),
+            keep => format!("{keep} rows are"),
+        };
+        plan.add(format_args!(
+            "follow {ends} until {rows} found in table '{table}'{check}; \
+             if that takes too long, {whole}"
+        ));
+        Ok(())
     }
 
     pub fn next_with_id(&mut self, source: &mut Source) -> Result<Option<(RowId, Row)>> {
@@ -554,6 +623,17 @@ impl Step for Read {
         }
         Ok(self.next_with_id(source)?.map(|(_, row)| row))
     }
+
+    fn explain(&self, source: &mut Source, plan: &mut Plan) -> Result<()> {
+        self.explain(source, plan)
+    }
+}
+
+fn check(filter: &Option<Expr<usize>>) -> &'static str {
+    match filter {
+        Some(_) => ", and check the condition",
+        None => "",
+    }
 }
 
 fn meets(filter: &Option<Expr<usize>>, row: &[Value]) -> Result<bool> {
@@ -580,6 +660,11 @@ impl Step for Calculate {
         }
         Ok(Some(values))
     }
+
+    fn explain(&self, source: &mut Source, plan: &mut Plan) -> Result<()> {
+        // Every query does this in one way or another.
+        self.input.explain(source, plan)
+    }
 }
 
 struct Filter {
@@ -595,6 +680,11 @@ impl Step for Filter {
             }
         }
         Ok(None)
+    }
+
+    fn explain(&self, source: &mut Source, plan: &mut Plan) -> Result<()> {
+        plan.add("keep the groups that meet HAVING");
+        self.input.explain(source, plan)
     }
 }
 
@@ -613,6 +703,17 @@ impl Step for Group {
             self.groups.finish(source.pager)?;
         }
         self.groups.next(source.pager)
+    }
+
+    fn explain(&self, source: &mut Source, plan: &mut Plan) -> Result<()> {
+        plan.add(match self.groups.has_keys() {
+            true => "make groups in a hash table, and summarize each",
+            false => "summarize all rows",
+        });
+        match &self.input {
+            Some(input) => input.explain(source, plan),
+            None => Ok(()),
+        }
     }
 }
 
@@ -637,6 +738,14 @@ impl Step for Unique {
         }
         self.rows.next(source.pager)
     }
+
+    fn explain(&self, source: &mut Source, plan: &mut Plan) -> Result<()> {
+        plan.add("leave out duplicates with a hash table");
+        match &self.input {
+            Some(input) => input.explain(source, plan),
+            None => Ok(()),
+        }
+    }
 }
 
 enum Sort {
@@ -657,6 +766,17 @@ impl Step for Sort {
             Sort::Sorted(rows) => rows.next(source.pager),
             Sort::Unsorted(..) => unreachable!("this has just been sorted"),
         }
+    }
+
+    fn explain(&self, source: &mut Source, plan: &mut Plan) -> Result<()> {
+        if let Sort::Unsorted(input, sorter) = self {
+            match sorter.keep() {
+                Some(keep) => plan.add(format_args!("sort, and keep the first {keep}")),
+                None => plan.add("sort"),
+            }
+            input.explain(source, plan)?;
+        }
+        Ok(())
     }
 }
 
@@ -684,6 +804,18 @@ impl Step for Limit {
         }
         Ok(row)
     }
+
+    fn explain(&self, source: &mut Source, plan: &mut Plan) -> Result<()> {
+        let offset = match self.offset {
+            0 => String::new(),
+            offset => format!("skip {offset}, and "),
+        };
+        match self.left {
+            Some(left) => plan.add(format_args!("{offset}stop after {left}")),
+            None => plan.add(format_args!("{offset}take the rest")),
+        }
+        self.input.explain(source, plan)
+    }
 }
 
 /// Takes away the columns that were only needed for sorting.
@@ -699,6 +831,10 @@ impl Step for Shorten {
             row.truncate(self.width);
             row
         }))
+    }
+
+    fn explain(&self, source: &mut Source, plan: &mut Plan) -> Result<()> {
+        self.input.explain(source, plan)
     }
 }
 

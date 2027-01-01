@@ -6,19 +6,32 @@ use std::ffi::OsString;
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::process::ExitCode;
 
-use tradewinddb::{Database, QueryResult, Value};
+use tradewinddb::{Database, Prepared, QueryResult, Value};
 
 const USAGE: &str = "\
-usage: tradewind [--] <database file>
+usage: tradewind [--csv] [--] <database file>
 
 Runs SQL statements, each ending with a semicolon, from standard input.
 Creates the database file if it doesn't exist.
+With --csv, rows are printed as CSV, and nothing else is.
 Put -- before a file name that starts with a dash.
 ";
 
+const HELP: &str = "\
+Statements end with a semicolon, and can take up several lines.
+These are on a line of their own, without a semicolon:
+  .tables          lists the tables
+  .indexes         lists the indexes
+  .schema [table]  shows how the tables and their indexes can be created
+  .mode csv        prints rows as CSV, and nothing else
+  .mode table      prints rows as a table again
+  .help            shows this
+  .quit            leaves the shell
+";
+
 fn main() -> ExitCode {
-    let path = match parse_args(std::env::args_os().skip(1).collect()) {
-        Args::Open(path) => path,
+    let (path, mode) = match parse_args(std::env::args_os().skip(1).collect()) {
+        Args::Open(path, mode) => (path, mode),
         Args::Help => {
             let _ = io::stdout().write_all(USAGE.as_bytes());
             return ExitCode::SUCCESS;
@@ -47,6 +60,7 @@ fn main() -> ExitCode {
         output,
         &mut errors,
         interactive,
+        mode,
     );
     let mut success = match result {
         Ok(success) => success,
@@ -74,16 +88,28 @@ fn main() -> ExitCode {
 
 #[derive(Debug, PartialEq)]
 enum Args {
-    Open(OsString),
+    Open(OsString, Mode),
     Help,
     Invalid,
 }
 
+/// How results are printed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Mode {
+    Table,
+    /// Only rows are, so that another program can read them.
+    Csv,
+}
+
 fn parse_args(args: Vec<OsString>) -> Args {
-    match args.as_slice() {
-        [flag, path] if flag == "--" => Args::Open(path.clone()),
+    let (mode, args) = match args.as_slice() {
+        [flag, rest @ ..] if flag == "--csv" => (Mode::Csv, rest),
+        args => (Mode::Table, args),
+    };
+    match args {
+        [flag, path] if flag == "--" => Args::Open(path.clone(), mode),
         [flag] if flag == "--help" || flag == "-h" => Args::Help,
-        [path] if !path.as_encoded_bytes().starts_with(b"-") => Args::Open(path.clone()),
+        [path] if !path.as_encoded_bytes().starts_with(b"-") => Args::Open(path.clone(), mode),
         _ => Args::Invalid,
     }
 }
@@ -133,6 +159,7 @@ fn run(
     mut output: impl Write,
     errors: &mut impl Write,
     interactive: bool,
+    mut mode: Mode,
 ) -> io::Result<bool> {
     let mut splitter = Splitter::default();
     let mut line = Vec::new();
@@ -143,33 +170,18 @@ fn run(
             } else {
                 "      ...> "
             };
-            output.write_all(prompt.as_bytes())?;
-            output.flush()?;
+            write_prompt(prompt, &mut output, errors, mode)?;
         }
 
         line.clear();
         if input.read_until(b'\n', &mut line)? == 0 {
             if interactive {
-                writeln!(output)?;
-                output.flush()?;
+                write_prompt("\n", &mut output, errors, mode)?;
             }
             // Running this could apply half of a script that was cut off, or
             // something that the user decided not to finish.
             let complete = is_blank(&splitter.text);
-            if !complete {
-                let _ = writeln!(
-                    errors,
-                    "the last statement was not run, because it doesn't end with a semicolon"
-                );
-            }
-            let ended = !db.in_transaction();
-            if !ended {
-                let _ = writeln!(
-                    errors,
-                    "the transaction was rolled back, because it wasn't ended with COMMIT"
-                );
-            }
-            return Ok((complete && ended) || interactive);
+            return Ok(end(db, complete, errors) || interactive);
         }
         let Ok(text) = std::str::from_utf8(&line) else {
             let _ = writeln!(errors, "a line was ignored, because it isn't valid UTF-8");
@@ -179,18 +191,32 @@ fn run(
             return Ok(false);
         };
 
+        if is_blank(&splitter.text) && text.trim_start().starts_with('.') {
+            match command(db, text, &mut output, &mut mode) {
+                Ok(Done::Yes) => output.flush()?,
+                Ok(Done::Quit) => return Ok(end(db, true, errors) || interactive),
+                Err(Failure::Output(e)) => return Err(e),
+                Err(Failure::Message(message)) => {
+                    let _ = writeln!(errors, "{message}");
+                    if !interactive {
+                        return Ok(false);
+                    }
+                }
+            }
+            continue;
+        }
         for sql in splitter.push(text) {
             if is_blank(&sql) {
                 continue;
             }
-            match db.execute(sql.trim_start()) {
-                Ok(result) => {
-                    print(&mut output, &result)?;
-                    // Whoever sent the statement may be waiting for this.
-                    output.flush()?;
-                }
-                Err(e) => {
-                    let _ = writeln!(errors, "{e}");
+            let result = execute(db, sql.trim_start(), &mut output, mode);
+            // Whoever sent the statement may be waiting for this.
+            output.flush()?;
+            match result {
+                Ok(()) => {}
+                Err(Failure::Output(e)) => return Err(e),
+                Err(Failure::Message(message)) => {
+                    let _ = writeln!(errors, "{message}");
                     if !interactive {
                         return Ok(false);
                     }
@@ -198,6 +224,172 @@ fn run(
             }
         }
     }
+}
+
+/// Writes a prompt, which mustn't get among the rows if those are for another
+/// program.
+fn write_prompt(
+    prompt: &str,
+    output: &mut impl Write,
+    errors: &mut impl Write,
+    mode: Mode,
+) -> io::Result<()> {
+    match mode {
+        Mode::Table => {
+            output.write_all(prompt.as_bytes())?;
+            output.flush()
+        }
+        Mode::Csv => {
+            let _ = errors.write_all(prompt.as_bytes());
+            Ok(())
+        }
+    }
+}
+
+/// Reports what is left over at the end of the input. Returns whether nothing is.
+fn end(db: &Database, complete: bool, errors: &mut impl Write) -> bool {
+    if !complete {
+        let _ = writeln!(
+            errors,
+            "the last statement was not run, because it doesn't end with a semicolon"
+        );
+    }
+    let ended = !db.in_transaction();
+    if !ended {
+        let _ = writeln!(
+            errors,
+            "the transaction was rolled back, because it wasn't ended with COMMIT"
+        );
+    }
+    complete && ended
+}
+
+/// Why a statement or command didn't work.
+enum Failure {
+    /// It is wrong, or the database has a problem.
+    Message(String),
+    /// Its result couldn't be written.
+    Output(io::Error),
+}
+
+impl From<tradewinddb::Error> for Failure {
+    fn from(e: tradewinddb::Error) -> Failure {
+        Failure::Message(e.to_string())
+    }
+}
+
+impl From<io::Error> for Failure {
+    fn from(e: io::Error) -> Failure {
+        Failure::Output(e)
+    }
+}
+
+/// Runs a statement and prints its result.
+fn execute(
+    db: &mut Database,
+    sql: &str,
+    output: &mut impl Write,
+    mode: Mode,
+) -> Result<(), Failure> {
+    if mode == Mode::Table {
+        let result = db.execute(sql)?;
+        return Ok(print(output, &result)?);
+    }
+    // An error in it has to abort a transaction, so this leaves it to `execute`.
+    let Some(prepared) = Prepared::new(sql).ok().filter(Prepared::has_rows) else {
+        db.execute(sql)?;
+        return Ok(());
+    };
+    // These don't all have to be in memory, unlike for a table, of which the
+    // widths have to be known.
+    let rows = db.query(&prepared, &[])?;
+    print_csv(output, rows.columns().iter().map(|name| Some(&name[..])))?;
+    for row in rows {
+        let values = row?.into_values();
+        let texts: Vec<_> = values
+            .iter()
+            .map(|value| match value {
+                Value::Null => None,
+                value => Some(value.to_string()),
+            })
+            .collect();
+        print_csv(output, texts.iter().map(Option::as_deref))?;
+    }
+    Ok(())
+}
+
+/// Prints one line of CSV. Nothing between two commas is `NULL`, and two quotes
+/// are an empty text.
+fn print_csv<'t>(
+    output: &mut impl Write,
+    texts: impl Iterator<Item = Option<&'t str>>,
+) -> io::Result<()> {
+    let fields = texts.map(|text| match text {
+        None => String::new(),
+        Some(text) if text.is_empty() || text.contains([',', '"', '\n', '\r']) => {
+            format!("\"{}\"", text.replace('"', "\"\""))
+        }
+        Some(text) => text.into(),
+    });
+    writeln!(output, "{}", fields.collect::<Vec<_>>().join(","))
+}
+
+enum Done {
+    Yes,
+    Quit,
+}
+
+/// Runs a command of the shell, which starts with a dot.
+fn command(
+    db: &mut Database,
+    line: &str,
+    output: &mut impl Write,
+    mode: &mut Mode,
+) -> Result<Done, Failure> {
+    let words: Vec<_> = line.split_whitespace().collect();
+    match words[..] {
+        [".help"] => output.write_all(HELP.as_bytes())?,
+        [".quit"] => return Ok(Done::Quit),
+        [".mode", "csv"] => *mode = Mode::Csv,
+        [".mode", "table"] => *mode = Mode::Table,
+        [".tables"] => {
+            for table in db.tables()? {
+                writeln!(output, "{}", table.name)?;
+            }
+        }
+        [".indexes"] => {
+            for index in db.tables()?.iter().flat_map(|table| &table.indexes) {
+                writeln!(output, "{}", index.name)?;
+            }
+        }
+        [".schema"] => print_schema(output, &db.tables()?)?,
+        [".schema", name] => {
+            let mut tables = db.tables()?;
+            tables.retain(|table| table.name.eq_ignore_ascii_case(name));
+            if tables.is_empty() {
+                let name = escape(name);
+                return Err(Failure::Message(format!("there is no table '{name}'")));
+            }
+            print_schema(output, &tables)?;
+        }
+        _ => {
+            return Err(Failure::Message(format!(
+                "'{}' is not a command; .help lists them",
+                escape(line.trim())
+            )));
+        }
+    }
+    Ok(Done::Yes)
+}
+
+fn print_schema(output: &mut impl Write, tables: &[tradewinddb::TableInfo]) -> io::Result<()> {
+    for table in tables {
+        writeln!(output, "{};", table.sql)?;
+        for index in &table.indexes {
+            writeln!(output, "{};", index.sql)?;
+        }
+    }
+    Ok(())
 }
 
 /// Divides input into statements at semicolons, ignoring those in strings
@@ -332,7 +524,7 @@ mod tests {
         db.execute("CREATE TABLE t (id INTEGER)").unwrap();
 
         let (mut output, mut errors) = (Vec::new(), Vec::new());
-        assert!(run(&mut db, input, &mut output, &mut errors, true).unwrap());
+        assert!(run(&mut db, input, &mut output, &mut errors, true, Mode::Table).unwrap());
         let rows = format!("{:?}", db.execute("SELECT id FROM t").unwrap());
         drop(db);
         std::fs::remove_file(&path).unwrap();
@@ -368,8 +560,19 @@ mod tests {
     #[test]
     fn arguments() {
         let parse = |args: &[&str]| parse_args(args.iter().map(OsString::from).collect());
-        assert_eq!(parse(&["a.db"]), Args::Open("a.db".into()));
-        assert_eq!(parse(&["--", "--help"]), Args::Open("--help".into()));
+        assert_eq!(parse(&["a.db"]), Args::Open("a.db".into(), Mode::Table));
+        assert_eq!(
+            parse(&["--csv", "a.db"]),
+            Args::Open("a.db".into(), Mode::Csv)
+        );
+        assert_eq!(
+            parse(&["--csv", "--", "--csv"]),
+            Args::Open("--csv".into(), Mode::Csv)
+        );
+        assert_eq!(
+            parse(&["--", "--help"]),
+            Args::Open("--help".into(), Mode::Table)
+        );
         assert_eq!(parse(&["--help"]), Args::Help);
         assert_eq!(parse(&["-h"]), Args::Help);
         for args in [&[][..], &["--version"], &["--"], &["a", "b"]] {
@@ -381,5 +584,13 @@ mod tests {
     fn control_characters_are_escaped() {
         assert_eq!(escape("a\nb\x1b[31m\u{202E}"), "a\\nb\\u{1b}[31m\\u{202e}");
         assert_eq!(escape("h\u{e9}llo \\ 'x'"), "h\u{e9}llo \\ 'x'");
+    }
+
+    #[test]
+    fn prompts_are_not_among_csv() {
+        let input = b".mode csv\nINSERT INTO t VALUES (7);\nSELECT id\nFROM t;\n";
+        let (output, errors, _) = session("csv", input);
+        assert_eq!(output, "tradewind> id\n7\n");
+        assert!(errors.ends_with("      ...> tradewind> \n"), "{errors}");
     }
 }

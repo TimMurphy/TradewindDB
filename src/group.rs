@@ -103,6 +103,10 @@ impl Groups {
         groups
     }
 
+    pub fn has_keys(&self) -> bool {
+        !self.keys.is_empty()
+    }
+
     fn start(&mut self, keys: Row) -> usize {
         self.used += size(&keys) + ENTRY + self.aggregates.len() * size_of::<Total>();
         self.places.insert(keys, self.totals.len());

@@ -48,6 +48,8 @@ pub enum Statement {
         filter: Option<Expr>,
         returning: Vec<Item>,
     },
+    /// Is only a query or a change of rows.
+    Explain(Box<Statement>),
 }
 
 #[derive(Debug, Clone, PartialEq)]

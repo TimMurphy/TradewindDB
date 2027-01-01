@@ -2137,3 +2137,125 @@ fn scripts_and_closures_are_interrupted_between_statements() {
     let count = rows(&mut db, "SELECT COUNT(*) FROM t")[0][0].clone();
     assert!(matches!(count, Value::Integer(2..20_000)), "{count:?}");
 }
+
+#[test]
+fn explain_says_how_a_statement_works() {
+    let file = TempFile::new("explain");
+    let mut db = file.open();
+    db.execute_script(
+        "CREATE TABLE t (a INTEGER PRIMARY KEY, b TEXT, c INTEGER);
+         CREATE INDEX i ON t (b, c);
+         CREATE INDEX j ON t (c);
+         INSERT INTO t VALUES (1, 'x', 1), (2, 'y', 2)",
+    )
+    .unwrap();
+    for (sql, expected) in [
+        ("SELECT * FROM t", "read all of table 't'"),
+        (
+            "SELECT * FROM t WHERE a = 1",
+            "find rows of table 't' through 1 part of the key (a), and check the condition",
+        ),
+        (
+            "SELECT b FROM t WHERE b IN ('x', 'z', 'y') OR c = 3",
+            "find rows of table 't' through 3 parts of index 'i' and 1 part of index 'j', \
+             and check the condition",
+        ),
+        (
+            "SELECT * FROM t ORDER BY c LIMIT 1000",
+            "stop after 1000\n  sort, and keep the first 1000\n    read all of table 't'",
+        ),
+        (
+            "SELECT c, COUNT(*) FROM t GROUP BY c HAVING COUNT(*) > 1 ORDER BY 2 LIMIT 3 OFFSET 2",
+            "skip 2, and stop after 3
+  sort, and keep the first 5
+    keep the groups that meet HAVING
+      make groups in a hash table, and summarize each
+        read all of table 't'",
+        ),
+        (
+            "SELECT DISTINCT c FROM t ORDER BY c OFFSET 1",
+            "skip 1, and take the rest\n  sort\n    leave out duplicates with a hash table\n      \
+             read all of table 't'",
+        ),
+        (
+            "SELECT * FROM t ORDER BY c DESC LIMIT 2",
+            "stop after 2\n  sort, and keep the first 2\n    follow index 'j' backwards until \
+             2 rows are found in table 't'; if that takes too long, read all of table 't'",
+        ),
+        (
+            "SELECT MIN(a), MAX(c) FROM t",
+            "summarize all rows\n  follow the key (a) and index 'j' backwards until a row is \
+             found in table 't'; if that takes too long, read all of table 't'",
+        ),
+        (
+            "SELECT 1 WHERE TRUE",
+            "calculate one row, and check the condition",
+        ),
+        (
+            "INSERT INTO t (a) VALUES (1), (1)",
+            "insert 2 rows into table 't'",
+        ),
+        (
+            "UPDATE t SET b = 'z' WHERE a = 1 RETURNING b",
+            "change rows of table 't'\n  find rows of table 't' through 1 part of the key (a), \
+             and check the condition",
+        ),
+        (
+            "DELETE FROM t",
+            "delete rows of table 't'\n  read all of table 't'",
+        ),
+    ] {
+        let plan = read(&mut db, &format!("EXPLAIN {sql}"));
+        let lines = plan.iter().map(|row| match &row[..] {
+            [Value::Text(line)] => &line[..],
+            _ => panic!("{row:?}"),
+        });
+        assert_eq!(lines.collect::<Vec<_>>().join("\n"), expected, "{sql}");
+    }
+    // Nothing was run, but mistakes are found.
+    assert_eq!(
+        rows(&mut db, "SELECT COUNT(*) FROM t WHERE b <> 'z'"),
+        [[int(2)]]
+    );
+    let result = db.execute_with("EXPLAIN SELECT a FROM t WHERE a = ?", &[int(1)]);
+    assert!(result.is_ok());
+    for sql in [
+        "EXPLAIN SELECT d FROM t",
+        "EXPLAIN UPDATE t SET a = 'x'",
+        "EXPLAIN DELETE FROM t WHERE a",
+        "EXPLAIN DELETE FROM t RETURNING d",
+        "EXPLAIN INSERT INTO t (a, a) VALUES (1, 1)",
+        "EXPLAIN INSERT INTO t VALUES (1)",
+        "EXPLAIN INSERT INTO t (a) VALUES (1), ('x')",
+        "EXPLAIN INSERT INTO t (a) VALUES (b)",
+        "EXPLAIN CREATE TABLE u (a INTEGER)",
+        "EXPLAIN EXPLAIN SELECT 1",
+        "EXPLAIN",
+    ] {
+        assert!(db.execute(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn tables_can_be_listed() {
+    let file = TempFile::new("list");
+    let mut db = file.open();
+    assert!(db.tables().unwrap().is_empty());
+    let mut other = file.open();
+    db.execute_script("CREATE TABLE b (x TEXT); CREATE INDEX i ON b (x); BEGIN")
+        .unwrap();
+    db.execute("CREATE TABLE a (x TEXT NOT NULL)").unwrap();
+    let names = |db: &mut Database| {
+        let tables = db.tables().unwrap().into_iter();
+        tables.map(|table| table.name).collect::<Vec<_>>()
+    };
+    assert_eq!(names(&mut db), ["a", "b"]);
+    assert_eq!(names(&mut other), ["b"]);
+    let tables = other.tables().unwrap();
+    assert_eq!(tables[0].indexes[0].name, "i");
+    assert_eq!(tables[0].indexes[0].sql, "CREATE INDEX i ON b (x)");
+    assert!(db.execute("SELEC").is_err());
+    assert!(matches!(db.tables(), Err(Error::Aborted)));
+    db.execute("ROLLBACK").unwrap();
+    assert_eq!(names(&mut db), ["b"]);
+}

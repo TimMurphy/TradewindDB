@@ -206,6 +206,14 @@ impl<'a> Parser<'a> {
             self.update()
         } else if self.accept_word("delete") {
             self.delete()
+        } else if self.accept_word("explain") {
+            if !matches!(self.peek(), Token::Word(w)
+                if ["select", "insert", "update", "delete"].contains(&&w[..]))
+            {
+                return Err(self.expected("SELECT, INSERT, UPDATE or DELETE"));
+            }
+            self.statement()
+                .map(|statement| Statement::Explain(Box::new(statement)))
         } else {
             Err(self.expected("a statement such as CREATE, INSERT, SELECT or BEGIN"))
         }

@@ -462,6 +462,14 @@ impl Scan {
         Scan { table, part }
     }
 
+    /// The lookups that this goes by, before its first row.
+    pub fn lookups(&self) -> Option<&[Lookup]> {
+        match &self.part {
+            Part::Lookup(lookups) => Some(lookups),
+            _ => None,
+        }
+    }
+
     /// Only the rows that the transaction has changed or inserted.
     pub fn changed(table: TableId) -> Scan {
         let part = match table {

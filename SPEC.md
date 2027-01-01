@@ -1,6 +1,6 @@
 # TradewindDB specification
 
-This is the record of what TradewindDB should do. It describes intent; work is delivered in milestones. Milestones 1 to 5 are done. Milestones 6 to 12 are what is left until version 1.0, in the order in which they are worked on. Details that only show during the work are settled then, and recorded here.
+This is the record of what TradewindDB should do. It describes intent; work is delivered in milestones. Milestones 1 to 7 are done. Milestones 8 to 12 are what is left until version 1.0, in the order in which they are worked on. Details that only show during the work are settled then, and recorded here.
 
 ## Overview
 
@@ -14,8 +14,8 @@ TradewindDB is a database engine that supports SQL. It is written from scratch i
   - Piped input stops at the first error, with a non-zero exit status. At a terminal the shell carries on. Unfinished statements, unfinished transactions and invalid UTF-8 count as errors.
   - Each result is written out as soon as its statement finishes. If the reader of the output goes away, the remaining statements still run.
   - If the database can't be closed properly, the shell says so and exits with an error, because the log then has to be kept.
-  - Control characters in values, and characters that change the direction of text, are shown escaped.
-  - An argument that starts with a dash is an option, unless it follows `--`. `--help` is the only option.
+  - Control characters in values, and characters that change the direction of text, are shown escaped, except as CSV.
+  - An argument that starts with a dash is an option, unless it follows `--`. The options are `--csv` and `--help`.
 - A server may be added on top of the library after version 1.0. It is not planned in detail.
 
 ## Dependencies
@@ -241,14 +241,18 @@ The library is safe and quick to use from a program.
   - A script and a closure in a transaction count as one, which an interruption stops as a whole.
   - Without a running statement, interrupting does nothing. It isn't kept for the next one.
 - **`EXPLAIN`:** shows which indexes a statement uses, and where it reads a whole table or sorts. Its text is for people, and can change between versions.
+  - It goes before a `SELECT`, `INSERT`, `UPDATE` or `DELETE`, which is checked but not run. The result has one line for each step, and under it, further to the right, where that gets its rows from.
 - **Shell:** lists tables and indexes, shows how a table was created, and prints results as a table or as CSV.
+  - Its own commands start with a dot, and are on a line of their own between statements: `.tables`, `.indexes`, `.schema [table]`, `.mode csv`, `.mode table`, `.help` and `.quit`. The option `--csv` is the same as `.mode csv`.
+  - As CSV, only rows are printed, after a line with the names of the columns. `NULL` is an empty field, and an empty text has quotes. As in PostgreSQL, a `NULL` in a result with only one column is therefore an empty line, which some programs skip. Prompts go to the error output. Values are printed as they are, without escaping control characters, because this is for other programs. These rows don't all have to fit in memory.
+  - `Database::tables` gives programs the same list. A statement that creates a table is made from its definition. It isn't saved which key is the primary one, so until the file format changes in milestone 9, that is shown as `NOT NULL` and `UNIQUE`.
 
 ### Steps
 
 1. Parameters and prepared statements. Done.
 2. Rows one at a time, conversions, and interrupting. Done.
 3. `RETURNING`, scripts, and transactions as a closure. Done.
-4. `EXPLAIN` and the shell.
+4. `EXPLAIN` and the shell. Done.
 
 ## Milestone 8
 
@@ -278,7 +282,7 @@ Queries can use several tables.
 
 ## Milestone 9
 
-Rows can be large, and there are more types of values. This changes the file format, to version 6. Later milestones raise the version again if they need to, and older files are upgraded when they are opened, as before.
+Rows can be large, and there are more types of values. This changes the file format, to version 6, which also saves which key of a table is the primary one. Later milestones raise the version again if they need to, and older files are upgraded when they are opened, as before.
 
 ### Large rows
 
@@ -493,3 +497,4 @@ None at the moment.
 | 2027-01-01 | Added parameters and prepared statements. Names and indexes are looked up at each run, so nothing has to be prepared again when tables change. |
 | 2027-01-01 | Rows can be read one at a time and converted to Rust types, and other threads can interrupt statements. |
 | 2027-01-01 | Added `RETURNING`, scripts, and transactions as a closure, which are run again after a conflict. |
+| 2027-01-01 | Added `EXPLAIN`, a list of the tables, and commands and CSV in the shell. Milestone 7 is done. |
