@@ -4,11 +4,11 @@
 //! commit. That way, they don't depend on which page a row is in.
 
 use std::collections::{BTreeMap, HashSet};
-use std::ops::Bound;
+use std::ops::{Bound, ControlFlow};
 
 use crate::catalog::{self, Build, Catalog, Index, Table};
 use crate::error::{Error, Result};
-use crate::lookup::Lookup;
+use crate::lookup::{Lookup, Ordered};
 use crate::storage::btree::{self, Cursor, Key};
 use crate::storage::pager::{PageNo, Pager};
 use crate::storage::{entry, row};
@@ -427,8 +427,8 @@ pub fn append<'r>(
 }
 
 /// Goes through the rows of a table as a transaction sees them: those in the
-/// file with its changes made, and those that it inserted. With a lookup, rows
-/// in the file that it doesn't lead to are left out, but not those that the
+/// file with its changes made, and those that it inserted. With lookups, rows
+/// in the file that none of them leads to are left out, but not those that the
 /// transaction has changed.
 ///
 /// This borrows nothing, so the transaction mustn't change between rows.
@@ -439,8 +439,8 @@ pub struct Scan {
 
 /// What a scan goes through at the moment. Each part is followed by the next.
 enum Part {
-    /// The rows that a lookup leads to, which has to be done first.
-    Lookup(Lookup),
+    /// The rows that the lookups lead to, which have to be found first.
+    Lookup(Vec<Lookup>),
     Found(FoundRows),
     /// The whole tree of the table, which has to be found first.
     Table,
@@ -453,11 +453,20 @@ enum Part {
 }
 
 impl Scan {
-    pub fn new(table: TableId, lookup: Option<Lookup>) -> Scan {
-        let part = match (table, lookup) {
+    pub fn new(table: TableId, lookups: Option<Vec<Lookup>>) -> Scan {
+        let part = match (table, lookups) {
             (TableId::New(_), _) => Part::New(Bound::Unbounded),
-            (TableId::Stored(_), Some(lookup)) => Part::Lookup(lookup),
+            (TableId::Stored(_), Some(lookups)) => Part::Lookup(lookups),
             (TableId::Stored(_), None) => Part::Table,
+        };
+        Scan { table, part }
+    }
+
+    /// Only the rows that the transaction has changed or inserted.
+    pub fn changed(table: TableId) -> Scan {
+        let part = match table {
+            TableId::New(_) => Part::New(Bound::Unbounded),
+            TableId::Stored(_) => Part::Changed(Bound::Unbounded),
         };
         Scan { table, part }
     }
@@ -476,11 +485,11 @@ impl Scan {
         loop {
             match &mut self.part {
                 Part::Lookup(_) => {
-                    let Part::Lookup(lookup) = std::mem::replace(&mut self.part, Part::Table)
+                    let Part::Lookup(lookups) = std::mem::replace(&mut self.part, Part::Table)
                     else {
                         unreachable!()
                     };
-                    self.part = Part::Found(FoundRows::new(pager, root, lookup)?);
+                    self.part = Part::Found(FoundRows::new(root, lookups));
                 }
                 Part::Found(rows) => match rows.next(pager)? {
                     Some((id, row)) if changed(id).is_none() => {
@@ -532,75 +541,185 @@ impl Scan {
 /// tree again.
 const NEAR: u64 = 30;
 
-/// The rows in the file that a part of an index leads to, in the order of their
-/// ids.
-///
-/// Going through the table in the order of the index would mean reading pages
-/// again and again if there are many rows.
-struct FoundRows {
+/// Gets rows of a table in the file by their ids.
+struct Rows {
     /// The table's root page.
     root: PageNo,
-    lookup: Lookup,
-    ids: std::vec::IntoIter<u64>,
     /// Where the last row was, and its id.
     last: Option<(Cursor<u64>, u64)>,
 }
 
-impl FoundRows {
-    fn new(pager: &mut Pager, root: PageNo, lookup: Lookup) -> Result<FoundRows> {
-        let mut ids = find_ids(pager, &lookup)?;
-        ids.sort_unstable();
-        Ok(FoundRows {
-            root,
-            lookup,
-            ids: ids.into_iter(),
-            last: None,
-        })
+impl Rows {
+    fn new(root: PageNo) -> Rows {
+        Rows { root, last: None }
     }
 
-    fn next(&mut self, pager: &mut Pager) -> Result<Option<(u64, Vec<Value>)>> {
-        let disagrees = || Error::corrupt("an index doesn't agree with its table");
-        let Some(id) = self.ids.next() else {
-            return Ok(None);
-        };
+    /// The row with this id, which is from an index.
+    fn get(&mut self, pager: &mut Pager, id: u64) -> Result<Vec<Value>> {
         let mut cursor = match self.last.take() {
-            Some((cursor, last)) if id - last <= NEAR => cursor,
+            Some((cursor, last)) if id > last && id - last <= NEAR => cursor,
             _ => Cursor::at(pager, self.root, &id)?,
         };
         let row = loop {
             match cursor.next(pager)? {
                 Some((key, _)) if key < id => {}
                 Some((key, row)) if key == id => break row::decode(row)?,
-                // The row is missing, or two entries lead to it.
                 _ => return Err(disagrees()),
             }
         };
-        // If the row belongs somewhere else, others may be missing here.
-        if !self.lookup.contains(&self.lookup.index.entry(&row, id)?.0) {
-            return Err(disagrees());
-        }
         self.last = Some((cursor, id));
-        Ok(Some((id, row)))
+        Ok(row)
     }
 }
 
-/// The ids of the rows that a part of an index leads to.
-fn find_ids(pager: &mut Pager, lookup: &Lookup) -> Result<Vec<u64>> {
-    let root = lookup.index.root;
-    if lookup.single {
-        let value = btree::get(pager, root, &lookup.start)?;
-        let id = value.map(|value| entry::row_id(&lookup.start, value));
-        return Ok(id.transpose()?.into_iter().collect());
-    }
-    let mut ids = Vec::new();
-    let mut cursor = Cursor::at(pager, root, &lookup.start)?;
-    while let Some((key, value)) = cursor.next(pager)? {
-        if !lookup.contains(key) {
-            break;
+fn disagrees() -> Error {
+    Error::corrupt("an index doesn't agree with its table")
+}
+
+/// The rows in the file that parts of indexes lead to.
+///
+/// Going through the table in the order of the index would mean reading pages
+/// again and again if there are many rows. So as many ids as there is space for
+/// are sorted first.
+struct FoundRows {
+    rows: Rows,
+    lookups: Vec<Lookup>,
+    /// The place of the lookup that is being used.
+    current: usize,
+    /// The place of its range that comes next.
+    range: usize,
+    /// Where that range goes on, if it has been begun.
+    cursor: Option<Cursor<Vec<u8>>>,
+    /// Ids that this lookup leads to.
+    ids: std::vec::IntoIter<u64>,
+}
+
+impl FoundRows {
+    fn new(root: PageNo, lookups: Vec<Lookup>) -> FoundRows {
+        FoundRows {
+            rows: Rows::new(root),
+            lookups,
+            current: 0,
+            range: 0,
+            cursor: None,
+            ids: Vec::new().into_iter(),
         }
-        ids.push(entry::row_id(key, value)?);
     }
-    Ok(ids)
+
+    fn next(&mut self, pager: &mut Pager) -> Result<Option<(u64, Vec<Value>)>> {
+        loop {
+            let Some(id) = self.ids.next() else {
+                if self.find_ids(pager)? {
+                    continue;
+                }
+                if self.current + 1 == self.lookups.len() {
+                    return Ok(None);
+                }
+                (self.current, self.range) = (self.current + 1, 0);
+                continue;
+            };
+            let row = self.rows.get(pager, id)?;
+            let is_in = |lookup: &Lookup| -> Result<bool> {
+                Ok(lookup.contains(&lookup.index.entry(&row, id)?.0))
+            };
+            // If the row belongs somewhere else, others may be missing here.
+            if !is_in(&self.lookups[self.current])? {
+                return Err(disagrees());
+            }
+            let mut is_new = true;
+            for lookup in &self.lookups[..self.current] {
+                is_new = is_new && !is_in(lookup)?;
+            }
+            if is_new {
+                return Ok(Some((id, row)));
+            }
+        }
+    }
+
+    /// Finds the next ids that the current lookup leads to, as many as there is
+    /// space for. Returns whether there were any.
+    fn find_ids(&mut self, pager: &mut Pager) -> Result<bool> {
+        let lookup = &self.lookups[self.current];
+        let root = lookup.index.root;
+        let most = (pager.memory() / size_of::<u64>()).max(1);
+        let mut ids = Vec::new();
+        while ids.len() < most
+            && let Some(range) = lookup.ranges.get(self.range)
+        {
+            if range.single {
+                if let Some(value) = btree::get(pager, root, &range.start)? {
+                    ids.push(entry::row_id(&range.start, value)?);
+                }
+                self.range += 1;
+                continue;
+            }
+            let cursor = match &mut self.cursor {
+                Some(cursor) => cursor,
+                None => self.cursor.insert(Cursor::at(pager, root, &range.start)?),
+            };
+            match cursor.next(pager)? {
+                Some((key, value)) if range.contains(key) => ids.push(entry::row_id(key, value)?),
+                _ => {
+                    self.cursor = None;
+                    self.range += 1;
+                }
+            }
+        }
+        ids.sort_unstable();
+        if ids.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err(disagrees());
+        }
+        self.ids = ids.into_iter();
+        Ok(self.ids.len() > 0)
+    }
+}
+
+/// Reads rows in the order of an index, without those that the transaction has
+/// changed. Returns `false` if it stopped because it has looked at `most`
+/// entries, rather than because `found` said so or there are no more.
+pub fn read_in_order(
+    pager: &mut Pager,
+    changes: &Changes,
+    table: TableId,
+    part: &Ordered,
+    mut most: u64,
+    found: &mut dyn FnMut(Vec<Value>) -> Result<ControlFlow<()>>,
+) -> Result<bool> {
+    let TableId::Stored(root) = table else {
+        return Ok(true);
+    };
+    let changed = changes.tables.get(&table);
+    let (index, range) = (&part.index, &part.range);
+    let mut rows = Rows::new(root);
+    let mut cursor = match part.descending {
+        false => Cursor::at(pager, index.root, &range.start)?,
+        true => Cursor::before(pager, index.root, range.end.as_ref())?,
+    };
+    loop {
+        let entry = match part.descending {
+            false => cursor.next(pager)?,
+            true => cursor.previous(pager)?,
+        };
+        let Some((key, value)) = entry.filter(|(key, _)| range.contains(key)) else {
+            return Ok(true);
+        };
+        if most == 0 {
+            return Ok(false);
+        }
+        most -= 1;
+        let id = entry::row_id(key, value)?;
+        if changed.is_some_and(|changes| changes.stored.contains_key(&id)) {
+            continue;
+        }
+        let key = key.to_vec();
+        let row = rows.get(pager, id)?;
+        if index.entry(&row, id)?.0 != key {
+            return Err(disagrees());
+        }
+        if found(row)?.is_break() {
+            return Ok(true);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -824,7 +943,7 @@ pub mod tests {
     #[test]
     fn indexes_find_the_same_rows_as_reading_everything() {
         let (mut found, mut looked_up) = (0, 0);
-        for seed in 0..25 {
+        for seed in 0..40 {
             let mut random = Random::new(seed);
             let mut db = Database::open_on(Box::new(SimDisk::new())).unwrap();
             db.execute("CREATE TABLE plain (id INTEGER, a INTEGER, b TEXT, c BOOLEAN)")
@@ -851,9 +970,18 @@ pub mod tests {
                         ["id", "a", "b", "c"][column as usize],
                         literal(&mut random, column),
                     );
-                    terms.push(match random.below(8) {
+                    terms.push(match random.below(12) {
                         0 => format!("{value} {op} {name}"),
                         1 => format!("({name} {op} {value} OR a = 1)"),
+                        2 => format!("{name} IS NULL"),
+                        3 | 4 => {
+                            let list = [column; 3].map(|column| literal(&mut random, column));
+                            format!("{name} IN ({value}, {})", list.join(", "))
+                        }
+                        5 => {
+                            let id = literal(&mut random, 0);
+                            format!("({name} {op} {value} OR id = {id} OR c IS NULL AND a > 1)")
+                        }
                         _ => format!("{name} {op} {value}"),
                     });
                 }
@@ -881,8 +1009,27 @@ pub mod tests {
                         format!("UPDATE TABLE SET a = {value} WHERE {condition}")
                     }
                     3 if random.below(3) == 0 => format!("DELETE FROM TABLE WHERE {condition}"),
+                    4 | 5 => {
+                        // The id at the end leaves only one order.
+                        let orders = ["id", "a, b, id", "b, id", "c, a, id", "a, c, id"];
+                        let mut order = orders[random.below(5) as usize].to_string();
+                        if random.below(2) == 0 {
+                            order = order.replace(',', " DESC,") + " DESC";
+                        }
+                        let limit = [1, 3, 20][random.below(3) as usize];
+                        let offset = random.below(3);
+                        format!(
+                            "SELECT * FROM TABLE WHERE {condition} ORDER BY {order} LIMIT {limit} OFFSET {offset}"
+                        )
+                    }
+                    6 => {
+                        let ends = ["MIN(id)", "MAX(id)", "MIN(b)", "MAX(a)", "MIN(c)", "MIN(a)"];
+                        let mut end = || ends[random.below(6) as usize];
+                        format!("SELECT {}, {} FROM TABLE WHERE {condition}", end(), end())
+                    }
                     _ => format!("SELECT * FROM TABLE WHERE {condition}"),
                 };
+                let is_sorted = sql.contains("ORDER") || !sql.starts_with("SELECT *");
                 let is_end = sql == "COMMIT" || sql == "ROLLBACK";
                 if !sql.contains("TABLE") {
                     if db.in_transaction() == is_end {
@@ -890,6 +1037,8 @@ pub mod tests {
                     }
                     continue;
                 }
+                db.pager
+                    .set_memory([1, 100, 1 << 20][random.below(3) as usize]);
                 let [expected, result] = ["plain", "keyed"].map(|table| {
                     let result = db.execute(&sql.replace("TABLE", table)).unwrap();
                     match result {
@@ -898,7 +1047,9 @@ pub mod tests {
                                 Value::Integer(id) => id,
                                 _ => unreachable!(),
                             };
-                            rows.sort_by_key(id);
+                            if !is_sorted {
+                                rows.sort_by_key(id);
+                            }
                             QueryResult::Rows { columns, rows }
                         }
                         other => other,
@@ -916,6 +1067,80 @@ pub mod tests {
             check_indexes(&mut db);
         }
         assert!(found > 5000 && looked_up > 1500, "{found}, {looked_up}");
+    }
+
+    /// A condition that fails for one of the rows shows whether that was read.
+    #[test]
+    fn the_first_rows_are_read_from_an_index() {
+        let mut db = Database::open_on(Box::new(SimDisk::new())).unwrap();
+        db.execute(
+            "CREATE TABLE t (a INTEGER, b INTEGER NOT NULL, c INTEGER, UNIQUE (b), UNIQUE (c, a))",
+        )
+        .unwrap();
+        // In the middle of every order.
+        let values: Vec<_> = (0..5000)
+            .map(|i| format!("({i}, {}, {})", (i * 7 + 2500 * 6) % 5000, i / 2500))
+            .collect();
+        let sql = format!("INSERT INTO t VALUES {}", values.join(", "));
+        db.execute(&sql).unwrap();
+        db.execute("INSERT INTO t VALUES (NULL, 9999, 0)").unwrap();
+        let sound = "1 / (a - 1250) <> 7 AND 1 / (a - 3750) <> 7";
+        for (sql, expected) in [
+            ("SELECT b FROM t WHERE TEST ORDER BY b LIMIT 2", Some(0)),
+            (
+                "SELECT b FROM t WHERE TEST ORDER BY b DESC, a LIMIT 2",
+                Some(4999),
+            ),
+            ("SELECT MIN(b) FROM t WHERE TEST", Some(0)),
+            ("SELECT MAX(b) + 1, MIN(b) FROM t WHERE TEST", Some(5000)),
+            (
+                "SELECT a FROM t WHERE c = 1 AND TEST ORDER BY a LIMIT 1",
+                Some(2500),
+            ),
+            ("SELECT MIN(a) FROM t WHERE c = 0 AND TEST", Some(0)),
+            (
+                "SELECT MAX(a) FROM t WHERE TEST AND c = 1 AND a < 4000",
+                Some(3999),
+            ),
+            ("SELECT b FROM t WHERE TEST LIMIT 1", Some(0)),
+            // Nothing helps with these, or it would take too long.
+            ("SELECT MIN(a) FROM t WHERE TEST", None),
+            ("SELECT a FROM t WHERE TEST ORDER BY a LIMIT 1", None),
+            ("SELECT b FROM t WHERE TEST ORDER BY b", None),
+            ("SELECT b FROM t WHERE TEST ORDER BY b, -a LIMIT 2000", None),
+            (
+                "SELECT b FROM t WHERE TEST AND b > 4500 - b ORDER BY b LIMIT 2",
+                None,
+            ),
+            (
+                "SELECT DISTINCT b FROM t WHERE TEST ORDER BY b LIMIT 2",
+                None,
+            ),
+            ("SELECT COUNT(b), MIN(b) FROM t WHERE TEST", None),
+            ("SELECT MIN(b) FROM t WHERE TEST GROUP BY a", None),
+        ] {
+            match (db.execute(&sql.replace("TEST", sound)), expected) {
+                (Ok(QueryResult::Rows { rows, .. }), Some(first)) => {
+                    assert_eq!(rows[0][0], Value::Integer(first), "{sql}");
+                }
+                (Err(Error::Arithmetic(_)), None) => {}
+                (other, _) => panic!("{sql}: {other:?}"),
+            }
+        }
+        // Giving up makes no difference to the result.
+        for memory in [1, 1 << 20] {
+            db.pager.set_memory(memory);
+            for sql in [
+                "SELECT b FROM t WHERE b > 9000 - b ORDER BY b LIMIT 2",
+                "SELECT b FROM t WHERE b > 4500 ORDER BY b LIMIT 2",
+            ] {
+                let result = db.execute(sql).unwrap();
+                let QueryResult::Rows { rows, .. } = result else {
+                    unreachable!()
+                };
+                assert_eq!(rows, [[4501], [4502]].map(|row| row.map(Value::Integer)));
+            }
+        }
     }
 
     /// Creates and drops indexes between random changes, on a table whose rows
@@ -1031,7 +1256,14 @@ pub mod tests {
 
     #[test]
     fn an_index_that_does_not_agree_with_its_table_is_noticed() {
-        let lookups = ["a = 2", "a > 1", "b = 2 AND a = 2"];
+        let lookups = [
+            "a = 2",
+            "a > 1",
+            "b = 2 AND a = 2",
+            "b IN (2, 5) OR a = 7",
+            "a > 1 ORDER BY a LIMIT 9",
+            "TRUE ORDER BY b DESC LIMIT 2",
+        ];
         // Takes away the row, or gives it other values.
         for row in [None, Some([9, 2]), Some([2, 9])] {
             let mut db = Database::open_on(Box::new(SimDisk::new())).unwrap();
@@ -1057,10 +1289,10 @@ pub mod tests {
             });
             let expected = match row {
                 // The primary key still agrees if only the other column differs.
-                Some([2, _]) => [false, false, true],
+                Some([2, _]) => [false, false, true, true, false, true],
                 // This row is still where the range leads to.
-                Some(_) => [true, false, true],
-                None => [true; 3],
+                Some(_) => [true, false, true, false, true, true],
+                None => [true; 6],
             };
             assert_eq!(errors, expected);
             db.execute("SELECT * FROM t WHERE a = 1").unwrap();

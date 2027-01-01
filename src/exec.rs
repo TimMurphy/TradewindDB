@@ -9,7 +9,7 @@ use crate::sql::ast::{Expr, Select, Statement};
 use crate::storage::btree;
 use crate::storage::pager::Pager;
 use crate::storage::row;
-use crate::value::Value;
+use crate::value::{DataType, Value};
 
 /// What a statement produced.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -251,7 +251,9 @@ fn scan(
     filter: Option<Expr>,
     mut found: impl FnMut(RowId, &[Value]) -> Result<()>,
 ) -> Result<()> {
-    let mut read = Read::new(table, filter)?;
+    let resolve = |name: &str| table.resolve(name);
+    let filter = filter.map(|f| expr::bind_as(f, DataType::Boolean, "WHERE", &resolve));
+    let mut read = Read::new(table, filter.transpose()?);
     let mut source = Source { pager, changes };
     while let Some((id, row)) = read.next_with_id(&mut source)? {
         found(id, &row)?;

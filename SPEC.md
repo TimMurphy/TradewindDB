@@ -197,11 +197,12 @@ Queries on one table can calculate, sort, limit and summarize.
 
 - A query becomes a chain of steps that hand on one row at a time: reading, filtering, grouping, sorting and limiting. Later milestones add steps to it.
 - `ORDER BY` with a small `LIMIT` only keeps the rows that can still be in the result, and doesn't sort all others.
-- Rows are read in the order of an index if that saves sorting, and there is a `LIMIT` or the rows are found through that index anyway. Otherwise sorting is faster, because reading rows in another order than the table's is slow. Rows that the transaction has changed are merged in.
+- With `ORDER BY` and a `LIMIT`, only the first rows are read if an index has the order. Otherwise sorting is faster, because reading rows in another order than the table's is slow. If the condition has terms for which another index fits as well or better, that one is used instead, because it may lead to few rows. Rows are then read in the order of the index until there are enough. This stops if it finds too few rows that meet the condition, before it would take longer than reading the whole table, which is then done instead. Rows that the transaction has changed are sorted along with those that were found.
+- Ids of rows that are found through indexes are sorted, in batches that fit in memory. A condition with long lists uses an index only for as many combinations of values as help, and for 100,000 at most.
 - Sorting, grouping and `DISTINCT` use memory up to a limit, and temporary files for what doesn't fit. The limit is about 16 MiB for each of these steps. Sorted parts are written to files and then merged. Groups, and the rows that `DISTINCT` has seen, are in hash tables. Rows for which there is no space are divided by the hash of their keys into 16 parts, which are then done one after the other, and divided again if necessary. A result can therefore be larger than memory once rows can be read one at a time, in milestone 7.
 - Each session has at most one temporary file, which is made of blocks that are used again once they have been read. A checksum of each block is kept in memory, so damage is noticed. An error with the file, such as a full disk, only makes the statement fail.
 - Temporary files are in the lock folder, so they are as private as the database, and need space on the same disk. They are removed when the statement ends. What a killed program leaves could fill the disk, so it doesn't stay until the last session closes: whoever opens the database next removes the temporary files of sessions that are gone.
-- `MIN` and `MAX` of the first column of an index only read its ends. `IN` and `IS NULL` use indexes, and so does `OR` if an index fits each side.
+- `MIN` and `MAX` of the first column of an index only read its ends, if the query has no other aggregates and no groups. The same goes for a later column if the condition gives those before it a certain value. `IN` and `IS NULL` use indexes, and so does `OR` if an index fits each side. If these are different ones, each side has to give certain values, not only a range, because several ranges could lead to most of the table more than once.
 
 ### Steps
 
@@ -209,7 +210,7 @@ Queries on one table can calculate, sort, limit and summarize.
 2. `ORDER BY`, `LIMIT`, `OFFSET` and `DISTINCT`. Done.
 3. Aggregates, `GROUP BY` and `HAVING`. Done.
 4. Temporary files. Done.
-5. Indexes for sorting, `IN`, `IS NULL` and `OR`.
+5. Indexes for sorting, `IN`, `IS NULL` and `OR`. Done.
 6. Tests that compare random queries with a simple model, disk errors and killed programs with temporary files, and measurements.
 
 ## Milestone 7
@@ -472,3 +473,4 @@ None at the moment.
 | 2027-01-01 | Added `ORDER BY`, `LIMIT`, `OFFSET` and `DISTINCT`. |
 | 2027-01-01 | Added aggregates, `GROUP BY` and `HAVING`. `GROUP BY` can use names and numbers of result columns. |
 | 2027-01-01 | Sorting, grouping and `DISTINCT` use temporary files for what doesn't fit in 16 MiB. What doesn't fit in a hash table is divided by its hash, rather than sorted. The lock folder has a new version number. |
+| 2027-01-01 | Indexes help with `IN`, `IS NULL`, `OR`, `MIN`, `MAX`, and with `ORDER BY` if there is a `LIMIT`. Without one, rows are always sorted, which is faster. |

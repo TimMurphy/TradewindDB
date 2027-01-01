@@ -80,7 +80,9 @@ Expressions can use:
 
 ### Finding rows
 
-`SELECT`, `UPDATE` and `DELETE` only read the rows that they need if the condition compares the first columns of a key or an index with constants. With an index on `(port, berth)`, that is the case for `port = 'Lisbon'`, and for `port = 'Lisbon' AND berth > 3`, but not for `berth > 3`. Comparisons can be joined by `AND` with any other conditions, but not by `OR`. Otherwise, the whole table is read.
+`SELECT`, `UPDATE` and `DELETE` only read the rows that they need if the condition compares the first columns of a key or an index with constants. With an index on `(port, berth)`, that is the case for `port = 'Lisbon'`, `port IN ('Lisbon', 'Porto')`, `port IS NULL`, and `port = 'Lisbon' AND berth > 3`, but not for `berth > 3`. Comparisons can be joined by `AND` with any other conditions, and by `OR` if each side has an index. If these are different ones, each side has to use `=`, `IN` or `IS NULL`. Otherwise, the whole table is read.
+
+`ORDER BY` with a `LIMIT`, and `MIN` and `MAX`, only read the first rows if there is an index with the same order: here `ORDER BY port, berth`, the same with `DESC` for both, or `WHERE port = 'Lisbon' ORDER BY berth`.
 
 Without `ORDER BY`, the order of the rows in a result isn't specified. `NULL` comes first when sorting, or last with `DESC`.
 

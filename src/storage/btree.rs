@@ -52,6 +52,18 @@ fn wrong_kind() -> Error {
     Error::corrupt("a tree has a page of another kind")
 }
 
+/// About how many leaves a tree has, judging by the pages on the way to one in
+/// the middle. It can be wrong by a factor of two or so.
+pub fn estimate_leaves<K: Key>(pager: &mut Pager, root: PageNo) -> Result<u64> {
+    let mut path = Vec::new();
+    descend::<K>(pager, root, &mut path, |page| Ok(node::count(page)? / 2))?;
+    let mut leaves = 1;
+    for (no, _) in path {
+        leaves *= node::count(pager.page(no)?)? as u64 + 1;
+    }
+    Ok(leaves)
+}
+
 /// The largest key in the tree.
 pub fn last_key<K: Key>(pager: &mut Pager, root: PageNo) -> Result<Option<K>> {
     let leaf = descend::<K>(pager, root, &mut Vec::new(), node::count)?;
@@ -331,7 +343,8 @@ fn grow<K: Key>(pager: &mut Pager, root: PageNo, split: &Split<K>) -> Result<()>
     Ok(())
 }
 
-/// Reads a tree's entries in key order.
+/// Reads a tree's entries in key order, or in the opposite one, but only one of
+/// these.
 pub struct Cursor<K> {
     leaf: PageNo,
     /// The steps from the root to the leaf.
@@ -364,6 +377,72 @@ impl<K: Key> Cursor<K> {
             index,
             last_key: None,
         })
+    }
+
+    /// Starts after the last entry whose key is less than `key`, or after the
+    /// last one of all, for [`Cursor::previous`].
+    pub fn before(pager: &mut Pager, root: PageNo, key: Option<&K>) -> Result<Cursor<K>> {
+        let mut path = Vec::new();
+        let (leaf, index) = match key {
+            Some(key) => {
+                let (leaf, index, _) = find(pager, root, key, &mut path)?;
+                (leaf, index)
+            }
+            None => {
+                let leaf = descend::<K>(pager, root, &mut path, node::count)?;
+                (leaf, node::count(pager.page(leaf)?)?)
+            }
+        };
+        Ok(Cursor {
+            leaf,
+            path,
+            index,
+            last_key: None,
+        })
+    }
+
+    /// Returns the entry before the last one. The tree must not have changed
+    /// since the cursor was made.
+    pub fn previous<'p>(&mut self, pager: &'p mut Pager) -> Result<Option<(K::Ref<'p>, &'p [u8])>> {
+        while self.index == 0 {
+            let Some(previous) = self.previous_leaf(pager)? else {
+                return Ok(None);
+            };
+            let page = pager.page(previous)?;
+            if node::link(page) != self.leaf {
+                return Err(Error::corrupt("a leaf has the wrong link"));
+            }
+            self.index = node::count(page)?;
+            if self.index == 0 {
+                return Err(Error::corrupt("a leaf is empty"));
+            }
+            self.leaf = previous;
+        }
+        self.index -= 1;
+        let (key, value) = node::cell::<K>(pager.page(self.leaf)?, self.index)?;
+        if self
+            .last_key
+            .as_ref()
+            .is_some_and(|last| last.compare(&key).is_le())
+        {
+            return Err(Error::corrupt("keys are out of order"));
+        }
+        self.last_key = Some(K::to_owned(key));
+        Ok(Some((key, value)))
+    }
+
+    /// Like [`Cursor::next_leaf`], for the one before.
+    fn previous_leaf(&mut self, pager: &mut Pager) -> Result<Option<PageNo>> {
+        for depth in (0..self.path.len()).rev() {
+            let (no, index) = self.path[depth];
+            if index > 0 {
+                let child = node::child::<K>(pager.page(no)?, index - 1)?;
+                self.path.truncate(depth);
+                self.path.push((no, index - 1));
+                return descend::<K>(pager, child, &mut self.path, node::count).map(Some);
+            }
+        }
+        Ok(None)
     }
 
     /// Returns the next entry. The tree must not have changed since the
@@ -467,6 +546,13 @@ pub mod tests {
         while let Some((key, value)) = cursor.next(pager).unwrap() {
             entries.insert(K::to_owned(key), value.to_vec());
         }
+        // Going back finds the same.
+        let mut cursor = Cursor::<K>::before(pager, root, None).unwrap();
+        for (key, value) in entries.iter().rev() {
+            let (found, found_value) = cursor.previous(pager).unwrap().unwrap();
+            assert!(key.compare(&found).is_eq() && value == found_value);
+        }
+        assert!(cursor.previous(pager).unwrap().is_none());
         entries
     }
 
@@ -658,6 +744,19 @@ pub mod tests {
     fn empty() {
         assert_eq!(check::<u64>(&[], 0), 2);
         assert_eq!(check::<Vec<u8>>(&[], 0), 2);
+    }
+
+    #[test]
+    fn leaves_can_be_estimated() {
+        let mut pager = Pager::open(Box::new(SimDisk::new())).unwrap();
+        let root = create::<u64>(&mut pager).unwrap();
+        for (count, least, most) in [(0, 1, 1), (100, 2, 4), (20_000, 200, 650)] {
+            for key in 0..count {
+                insert_new(&mut pager, root, &key, &[0; 50]).unwrap();
+            }
+            let leaves = estimate_leaves::<u64>(&mut pager, root).unwrap();
+            assert!((least..=most).contains(&leaves), "{count}: {leaves}");
+        }
     }
 
     #[test]
