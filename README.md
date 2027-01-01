@@ -89,7 +89,7 @@ Any number of programs can have a database open at once. So can threads of one p
 - A statement outside a transaction is run again automatically, so it doesn't fail with `Error::Conflict`.
 - The same goes for two transactions that insert, change or delete rows with the same value in a `PRIMARY KEY`, a `UNIQUE` or a unique index. If the first is committed, the second fails with `Error::Conflict`, and with `Error::Constraint` if it is run again and the value is taken.
 - A transaction also fails with `Error::Conflict` if an index was created since its `BEGIN` that its rows don't fit.
-- Otherwise, conflicts are only about changing the same row or key, or creating or dropping something with the same name. A transaction also can't commit changes to the rows of a table that somebody else has dropped. If a transaction decides something by reading rows that it doesn't change, others may change those meanwhile.
+- Otherwise, conflicts are only about changing the same row or key, or creating or dropping something with the same name. A transaction also can't commit changes to the rows of a table that somebody else has dropped or altered. If a transaction decides something by reading rows that it doesn't change, others may change those meanwhile.
 
 Each open `Database` uses about a dozen files, which counts towards the system's limit for a program. Don't share a database on a network drive, because file locks are unreliable there.
 
@@ -97,6 +97,7 @@ Each open `Database` uses about a dozen files, which counts towards the system's
 
 - `CREATE TABLE t (column TYPE [DEFAULT value] [NOT NULL] [PRIMARY KEY | UNIQUE], ...)`, with the types `INTEGER`, `REAL`, `DECIMAL(precision, scale)`, `TEXT`, `BLOB`, `BOOLEAN`, `DATE` and `TIMESTAMP`. Keys of several columns go after the columns, as `PRIMARY KEY (column, ...)` and `UNIQUE (column, ...)`. They keep duplicates out, and make it fast to find rows by their values: see [Finding rows](#finding-rows).
 - `CREATE [UNIQUE] INDEX name ON t (column, ...)`, also for a table that has rows. Others can read and change the table meanwhile. This can't be part of a transaction. With `UNIQUE`, it fails if two rows have the same values, unless one of these is `NULL`.
+- `ALTER TABLE t RENAME TO name`, `ALTER TABLE t RENAME COLUMN a TO b`, `ALTER TABLE t ADD COLUMN a TYPE ...`, `ALTER TABLE t DROP COLUMN a` and `ALTER INDEX name RENAME TO name`. These take no time, however large the table is. Rows that are there get the default of a new column. If it is `NOT NULL` without one, or a key, the table mustn't have rows. A column of a key or an index can't be dropped.
 - `DROP TABLE t` and `DROP INDEX name`. The indexes of keys have no name, and only go with their table.
 - `IF NOT EXISTS` after `CREATE TABLE` or `CREATE INDEX`, and `IF EXISTS` after `DROP TABLE` or `DROP INDEX`, which then do nothing if there is nothing to do.
 - `INSERT INTO t [(columns)] VALUES (...), (...) [RETURNING expression, ...]`, or with a `SELECT` in place of `VALUES`. A value can also be `DEFAULT`, and so can the new value in an `UPDATE`. Columns that are left out get their default too, or `NULL`
@@ -145,7 +146,7 @@ To back up a database, copy it while no program has it open and there are no log
 ## Limits
 
 - It is young software, so keep backups of anything that matters.
-- A text can have up to 1 GB. A row can take up at most 8,160 bytes without its large texts, which are compressed and stored separately, and a table can have up to 1,600 columns. The values of a key or an index can take up at most 1,000 bytes.
+- A text can have up to 1 GB. A row can take up at most 8,160 bytes without its large texts, which are compressed and stored separately, and a table can have up to 1,600 columns. The values of a key or an index can take up at most 1,000 bytes, and the name of a column with its default about 950, or half of that if the column is added later.
 - The changes of a transaction are held in memory until it ends. So are all pages of a table or an index while it is dropped.
 - A database file never gets smaller. The space of deleted rows is used again once a whole page is empty, or for changes to rows on the same page.
 - Each commit waits for the disk. Sessions that commit at the same time share that wait, but a single one doesn't get faster.

@@ -85,6 +85,7 @@ fn add_rows(
             None => row::decode_some(row, &columns)?,
         };
         values.fill(pager, &mut row, moved)?;
+        table.complete(&mut row, &columns)?;
         let (key, value) = match index.entry(&row, id) {
             Ok(entry) => entry,
             Err(e @ Error::Limit(_)) => return Ok(Err(e)),

@@ -77,6 +77,8 @@ pub(crate) fn has_rows(command: &Command) -> bool {
         | Statement::Delete { returning, .. } => !returning.is_empty(),
         Statement::CreateTable { .. }
         | Statement::CreateIndex { .. }
+        | Statement::AlterTable { .. }
+        | Statement::AlterIndex { .. }
         | Statement::DropTable { .. }
         | Statement::DropIndex { .. } => false,
     }
@@ -267,6 +269,8 @@ fn insert_into_statement(statement: Statement, values: &[Value]) -> Result<State
     Ok(match statement {
         Statement::CreateTable { .. }
         | Statement::CreateIndex { .. }
+        | Statement::AlterTable { .. }
+        | Statement::AlterIndex { .. }
         | Statement::DropTable { .. }
         | Statement::DropIndex { .. } => statement,
         Statement::Insert {

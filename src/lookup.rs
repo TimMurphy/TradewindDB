@@ -202,7 +202,7 @@ fn find_index(table: &Table, terms: &[&Term]) -> Option<(Rank, Vec<Lookup>)> {
     let mut best: Option<(Rank, &Index, Vec<&[Value]>, bool)> = None;
     for index in &table.indexes {
         // Rows are missing in those that are still being built.
-        if !index.is_usable() {
+        if !table.has_entries(index) {
             continue;
         }
         let (mut lists, mut count) = (Vec::new(), 1);
@@ -312,7 +312,7 @@ pub fn in_order(
     };
     let mut best = None;
     for index in &table.indexes {
-        if !index.is_usable() {
+        if !table.has_entries(index) {
             continue;
         }
         let is_fixed = |column| value_of(column).is_some();
@@ -562,6 +562,7 @@ mod tests {
     fn table(indexes: &[(bool, &[usize])]) -> Table {
         let columns = ["a", "b", "c", "d"].map(|name| Column {
             default: None,
+            added: None,
             name: name.into(),
             data_type: DataType::Integer,
             not_null: false,

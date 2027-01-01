@@ -2,6 +2,8 @@
 
 use crate::catalog::Catalog;
 use crate::changes::tests::check_indexes;
+use crate::storage::btree::Cursor;
+use crate::storage::large::Piece;
 use crate::testing::Random;
 use crate::testing::sim_disk::SimDisk;
 use crate::{Database, QueryResult, Value};
@@ -285,4 +287,41 @@ fn a_table_with_the_longest_name_can_have_large_values() {
     db.close().unwrap();
     let mut db = Database::open_on(Box::new(disk)).unwrap();
     assert!(rows(&mut db, &format!("SELECT * FROM {name}")) == [[long]]);
+}
+
+/// The large values of a dropped column go once their row is changed.
+#[test]
+fn a_changed_row_loses_the_values_of_dropped_columns() {
+    let mut db = Database::open_on(Box::new(SimDisk::new())).unwrap();
+    db.execute("CREATE TABLE t (id INTEGER, a TEXT, b TEXT)")
+        .unwrap();
+    for id in 0..2 {
+        let values = [
+            Value::from(id),
+            Random::new(1).noise(3000).into(),
+            Random::new(2).noise(3000).into(),
+        ];
+        db.execute_with("INSERT INTO t VALUES (?, ?, ?)", &values)
+            .unwrap();
+    }
+    db.execute("ALTER TABLE t DROP COLUMN a").unwrap();
+    let mut pieces = |sql: &str| {
+        db.execute(sql).unwrap();
+        db.begin().unwrap();
+        let root = db.catalog.table("t").unwrap().values;
+        let mut cursor = Cursor::<Piece>::new(&mut db.pager, root).unwrap();
+        let mut count = 0;
+        while cursor.next(&mut db.pager).unwrap().is_some() {
+            count += 1;
+        }
+        db.pager.end();
+        check_indexes(&mut db);
+        count
+    };
+    // One of them has the number for the next value.
+    let all = pieces("SELECT 1") - 1;
+    let left = pieces("UPDATE t SET id = 5 WHERE id = 0") - 1;
+    assert_eq!((all % 4, left), (0, all / 4 * 3));
+    let result = db.execute("SELECT LENGTH(b) FROM t");
+    assert!(matches!(result, Ok(QueryResult::Rows { rows, .. }) if rows.len() == 2));
 }

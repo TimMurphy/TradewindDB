@@ -7,9 +7,10 @@
 //! The catalog is a B+tree of rows. A table is a row with its name, its root
 //! pages, and its number. The root pages are in one number, with that of its
 //! large values, or 0 if it has none, in the upper half. It is followed by a row
-//! for each column with its name, type, whether it is `NOT NULL`, and the SQL of
-//! its default, if it has one. Being spread over rows, a definition can be any
-//! size.
+//! for each column with its name, type, whether it is `NOT NULL`, the SQL of its
+//! default or `NULL`, and what it has in rows from before it was added. The last
+//! two are left out if there is nothing in them. The name is empty if the column
+//! has been dropped. Being spread over rows, a definition can be any size.
 //!
 //! An index is a row somewhere after its table, with its name or `NULL`, the
 //! number of the table, the root page of the index, whether it is unique, how far
@@ -177,12 +178,39 @@ impl Table {
         }
     }
 
+    /// Whether statements can find rows in the file by an index. They can't if it
+    /// came with a new column and hasn't been committed.
+    pub fn has_entries(&self, index: &Index) -> bool {
+        index.is_usable() && (index.number != 0 || matches!(self.id, TableId::New(_)))
+    }
+
+    /// Adds what a row lacks that is from before columns were added. Only these
+    /// columns get a value, and the others `NULL`.
+    pub fn complete(&self, row: &mut Vec<Value>, columns: &[bool]) -> Result<()> {
+        for (place, column) in self.columns.iter().enumerate().skip(row.len()) {
+            let added = column.added.as_ref();
+            let value = added.ok_or_else(|| Error::corrupt("a row has too few columns"))?;
+            row.push(match columns[place] {
+                true => value.clone(),
+                false => Value::Null,
+            });
+        }
+        Ok(())
+    }
+
+    /// Whether another version of this table has the same name and columns.
+    fn is_same(&self, other: &Table) -> bool {
+        self.name == other.name && self.columns == other.columns
+    }
+
     /// The statement that creates this table, without its indexes that have a
     /// name.
     pub fn sql(&self) -> String {
         let mut keys: Vec<&Index> = self.indexes.iter().collect();
         keys.retain(|index| index.name.is_none());
-        let columns = self.columns.iter().enumerate().map(|(place, column)| {
+        let columns = self.columns.iter().enumerate();
+        let columns = columns.filter(|(_, column)| !column.is_dropped());
+        let columns = columns.map(|(place, column)| {
             let own = keys.iter().position(|key| key.columns == [place]);
             let own = own.map(|number| keys.remove(number));
             let key = match own {
@@ -248,6 +276,40 @@ impl Table {
             self.name,
             names.join(", ")
         ))
+    }
+
+    /// Adds indexes for these keys.
+    fn add_keys(&mut self, keys: Vec<UniqueKey>) -> Result<()> {
+        for key in keys {
+            let index = Index {
+                primary: key.primary,
+                ..self.new_index(&key.columns)?
+            };
+            if key.primary {
+                if self.indexes.iter().any(|index| index.primary) {
+                    return Err(Error::Semantic(format!(
+                        "table '{}' has more than one primary key",
+                        self.name
+                    )));
+                }
+                for &column in &index.columns {
+                    self.columns[column].not_null = true;
+                }
+            }
+            self.indexes.push(index);
+        }
+        Ok(())
+    }
+
+    /// Checks that no column has this name.
+    fn check_new_column(&self, name: &str) -> Result<()> {
+        match self.column_index(name) {
+            Ok(_) => Err(Error::Semantic(format!(
+                "table '{}' already has a column '{name}'",
+                self.name
+            ))),
+            Err(_) => Ok(()),
+        }
     }
 
     /// A unique index without a name for some columns of this table. It has no
@@ -342,14 +404,16 @@ impl Catalog {
                     Value::Text(name),
                     Value::Integer(data_type),
                     Value::Boolean(not_null),
-                    default @ ..,
+                    rest @ ..,
                 ] => {
+                    let (default, added) = decode_default(rest)?;
                     let table = tables.last_mut().ok_or_else(damaged)?;
                     table.columns.push(Column {
                         name: name.clone(),
                         data_type: decode_type(*data_type)?,
                         not_null: *not_null,
-                        default: decode_default(default)?,
+                        default,
+                        added,
                     });
                     // Removing the table relies on this.
                     if key - table.key != table.columns.len() as u64 {
@@ -477,7 +541,8 @@ impl Catalog {
             .collect();
         let before: BTreeMap<_, _> = before.values().map(|table| (table.id, table)).collect();
 
-        for (id, table) in before {
+        let mut altered = Vec::new();
+        for (&id, table) in &before {
             let now = now.get(&id);
             let dropped = table.indexes.iter().map(|index| index.number);
             let dropped: HashSet<u32> = match now {
@@ -487,35 +552,58 @@ impl Catalog {
                     indexes.map(|index| index.number).collect()
                 }
             };
-            if now.is_some() && dropped.is_empty() {
+            let is_same = now.is_some_and(|now| {
+                let names = |table: &Table| {
+                    let old = table.indexes.iter().filter(|index| index.number != 0);
+                    old.map(|index| index.name.clone()).collect::<Vec<_>>()
+                };
+                now.is_same(table) && names(now) == names(table)
+            });
+            if is_same && dropped.is_empty() {
                 continue;
             }
             // Others may have given it a tree for large values, for example.
             let newest = newest.get(&id).ok_or_else(table_has_changed)?;
+            let known: HashSet<u32> = table.indexes.iter().map(|index| index.number).collect();
+            let loses_column = now.is_none_or(|now| {
+                let mut columns = now.columns.iter().zip(&table.columns);
+                columns.any(|(now, before)| now.is_dropped() && !before.is_dropped())
+            });
             for index in &newest.indexes {
                 if dropped.contains(&index.number) {
                     remove_index(pager, index)?;
-                } else if now.is_none() {
-                    // Somebody may be building it.
+                } else if loses_column && !known.contains(&index.number) {
+                    // It may have the column, and somebody may be building it.
                     return Err(table_has_changed());
                 }
             }
-            if now.is_none() {
-                remove_table(pager, newest)?;
+            match now {
+                None => remove_table(pager, newest)?,
+                Some(now) if !is_same => {
+                    let key = replace_table(pager, table, newest, now)?;
+                    altered.push((now.name.clone(), key, newest.values));
+                }
+                Some(_) => {}
             }
         }
 
-        let mut new: Vec<_> = now
-            .iter()
-            .filter(|(id, _)| matches!(id, TableId::New(_)))
-            .map(|(_, table)| table.name.clone())
-            .collect();
-        if let Some((name, _)) = &self.created {
-            let table = self.tables.get(name).ok_or_else(damaged)?;
-            if !newest.contains_key(&table.id) {
-                return Err(table_has_changed());
+        let mut new = Vec::new();
+        for (id, table) in now {
+            if let Some(before) = before.get(&id) {
+                if table.indexes.iter().all(|index| index.number != 0) {
+                    continue;
+                }
+                // The index needs its columns to be there.
+                if !newest.get(&id).is_some_and(|newest| newest.is_same(before)) {
+                    return Err(table_has_changed());
+                }
             }
-            new.push(name.clone());
+            new.push(table.name.clone());
+        }
+        for (name, key, values) in altered {
+            let table = self.tables.get_mut(&name).ok_or_else(damaged)?;
+            let table = Arc::make_mut(table);
+            (table.key, table.values) = (key, values);
         }
         for name in new {
             let table = self.tables.get_mut(&name).ok_or_else(damaged)?;
@@ -571,12 +659,22 @@ impl Catalog {
 
     /// Finds an index by its name, and the table that it is for.
     pub fn index(&self, name: &str) -> Option<(&Table, &Index)> {
-        self.tables().find_map(|table| {
-            let mut indexes = table.indexes.iter();
-            let index =
-                indexes.find(|index| index.name.as_deref() == Some(name) && !index.dropped)?;
-            Some((table, index))
-        })
+        find_index(self.tables.values(), name)
+    }
+
+    /// Whether a table is still the same as in the snapshot as far as its rows are
+    /// concerned, and hasn't been dropped.
+    pub fn is_unaltered(&self, table: TableId, newest: &Catalog) -> bool {
+        let is_it = |other: &&Arc<Table>| other.id == table;
+        match (
+            self.snapshot().values().find(is_it),
+            newest.tables.values().find(is_it),
+        ) {
+            (Some(known), Some(newest)) => known.is_same(newest),
+            // Nobody else knows a new one.
+            (None, _) => true,
+            (Some(_), None) => false,
+        }
     }
 
     /// The names of the indexes that somebody has begun to build.
@@ -597,11 +695,17 @@ impl Catalog {
             return Ok(());
         }
         if let Some(newest) = self.newest(pager)? {
-            let id = |tables: &HashMap<String, Arc<Table>>| tables.get(name).map(|table| table.id);
-            if id(&newest.tables) != id(self.snapshot()) {
+            let is_same = match (newest.tables.get(name), self.snapshot().get(name)) {
+                (Some(newest), Some(known)) => newest.id == known.id && newest.is_same(known),
+                (None, None) => true,
+                _ => false,
+            };
+            if !is_same {
                 pager.settle()?;
                 return Err(Error::Conflict(
-                    "another transaction has created or dropped a table with the same name".into(),
+                    "another transaction has created, dropped or altered a table with the same \
+                     name"
+                        .into(),
                 ));
             }
         }
@@ -620,11 +724,11 @@ impl Catalog {
             return Ok(());
         }
         if let Some(newest) = self.newest(pager)? {
-            let found = |catalog: &Catalog| {
-                let found = catalog.index(name);
-                found.map(|(table, index)| (table.id, index.clone()))
+            let found = |tables: &HashMap<String, Arc<Table>>| {
+                let found = find_index(tables.values(), name);
+                found.map(|(_, index)| (index.number, index.build))
             };
-            if found(&newest) != found(self) {
+            if found(&newest.tables) != found(self.snapshot()) {
                 pager.settle()?;
                 return Err(Error::Conflict(
                     "another transaction has created or dropped the same index".into(),
@@ -671,7 +775,7 @@ impl Catalog {
         if exists.is_some_and(|(_, index)| index.build == Build::Finished) {
             return Err(Error::Semantic(format!("index '{name}' already exists")));
         }
-        btree::check_size(&encode_index(0, &index, index.build)?)?;
+        check_index(&index)?;
         self.claim_index(pager, &name)?;
         self.mark_dropped(&name);
         if let Some(table) = self.change().get_mut(&table).map(Arc::make_mut) {
@@ -689,6 +793,35 @@ impl Catalog {
         }
         self.claim_index(pager, name)?;
         self.mark_dropped(name);
+        Ok(())
+    }
+
+    /// Gives an index another name.
+    pub fn rename_index(&mut self, pager: &mut Pager, name: &str, new_name: String) -> Result<()> {
+        // Nobody has heard of those that aren't finished.
+        let found = self.index(name).filter(|(_, index)| index.is_usable());
+        let Some((table, index)) = found else {
+            return Err(Error::Semantic(format!("there is no index '{name}'")));
+        };
+        let other = self.index(&new_name);
+        if other.is_some_and(|(_, index)| index.is_usable()) {
+            return Err(Error::Semantic(format!(
+                "index '{new_name}' already exists"
+            )));
+        }
+        let (table, number) = (table.name.clone(), index.number);
+        let renamed = Index {
+            name: Some(new_name.clone()),
+            ..index.clone()
+        };
+        check_index(&renamed)?;
+        self.claim_index(pager, name)?;
+        self.claim_index(pager, &new_name)?;
+        self.mark_dropped(&new_name);
+        let table = self.change().get_mut(&table).ok_or_else(damaged)?;
+        let mut indexes = Arc::make_mut(table).indexes.iter_mut();
+        let index = indexes.find(|index| index.number == number);
+        *index.ok_or_else(damaged)? = renamed;
         Ok(())
     }
 
@@ -736,12 +869,7 @@ impl Catalog {
         if self.tables.contains_key(&name) {
             return Err(Error::Semantic(format!("table '{name}' already exists")));
         }
-        if columns.len() > MAX_COLUMNS {
-            return Err(Error::Limit(format!(
-                "table '{name}' has {} columns, but the most allowed is {MAX_COLUMNS}",
-                columns.len()
-            )));
-        }
+        check_count(&name, columns.len())?;
         for (i, column) in columns.iter().enumerate() {
             if columns[..i].iter().any(|c| c.name == column.name) {
                 return Err(Error::Semantic(format!(
@@ -761,33 +889,127 @@ impl Catalog {
             values: 0,
             key: 0,
         };
-        if keys.iter().filter(|key| key.primary).count() > 1 {
-            return Err(Error::Semantic(format!(
-                "table '{name}' has more than one primary key"
-            )));
-        }
-        for key in keys {
-            let index = Index {
-                primary: key.primary,
-                ..table.new_index(&key.columns)?
-            };
-            if key.primary {
-                for &column in &index.columns {
-                    table.columns[column].not_null = true;
-                }
-            }
-            table.indexes.push(index);
-        }
-
-        // The number and the root page aren't known yet, but any take up the same
-        // space, unless they are equal.
-        for entry in encode_table(&name, 1, 0, 0, &table.columns)? {
-            btree::check_size(&entry)?;
-        }
+        table.add_keys(keys)?;
+        check_table(&table)?;
 
         self.claim_table(pager, &name)?;
         self.new_tables += 1;
         self.change().insert(name, Arc::new(table));
+        Ok(())
+    }
+
+    /// Claims a table before the transaction alters it, unless it has created it.
+    /// Returns a copy to change. Waits and fails like [`Catalog::create_table`].
+    fn claim_to_alter(&self, pager: &mut Pager, name: &str) -> Result<Table> {
+        let table = Table::clone(self.table(name)?);
+        if let TableId::Stored(_) = table.id {
+            self.claim_table(pager, name)?;
+        }
+        Ok(table)
+    }
+
+    /// Gives a table another name.
+    pub fn rename_table(&mut self, pager: &mut Pager, name: &str, new_name: String) -> Result<()> {
+        self.table(name)?;
+        if self.tables.contains_key(&new_name) {
+            return Err(Error::Semantic(format!(
+                "table '{new_name}' already exists"
+            )));
+        }
+        let mut table = self.claim_to_alter(pager, name)?;
+        table.name.clone_from(&new_name);
+        check_table(&table)?;
+        self.claim_table(pager, &new_name)?;
+        self.change().remove(name);
+        self.change().insert(new_name, Arc::new(table));
+        Ok(())
+    }
+
+    /// Gives a column of a table another name.
+    pub fn rename_column(
+        &mut self,
+        pager: &mut Pager,
+        table: &str,
+        name: &str,
+        new_name: String,
+    ) -> Result<()> {
+        let old = self.table(table)?;
+        let place = old.column_index(name)?;
+        old.check_new_column(&new_name)?;
+        let mut altered = self.claim_to_alter(pager, table)?;
+        altered.columns[place].name = new_name;
+        self.replace(altered)
+    }
+
+    /// Adds a column to a table. If its value for the rows that are there isn't
+    /// known, there mustn't be any.
+    pub fn add_column(
+        &mut self,
+        pager: &mut Pager,
+        table: &str,
+        column: Column,
+        keys: Vec<UniqueKey>,
+    ) -> Result<()> {
+        let old = self.table(table)?;
+        old.check_new_column(&column.name)?;
+        check_count(table, old.columns.len() + 1)?;
+        let mut altered = self.claim_to_alter(pager, table)?;
+        altered.columns.push(column);
+        altered.add_keys(keys)?;
+        self.replace(altered)
+    }
+
+    /// Drops a column of a table, which no key or index may use. Waits if somebody
+    /// is building an index with it.
+    pub fn drop_column(&mut self, pager: &mut Pager, table: &str, name: &str) -> Result<()> {
+        let old = self.table(table)?;
+        let place = old.column_index(name)?;
+        let indexes = old.indexes.iter().filter(|index| !index.dropped);
+        let mut indexes = indexes.filter(|index| index.columns.contains(&place));
+        let unfinished = indexes.clone().filter(|index| !index.is_usable());
+        let unfinished: Vec<_> = unfinished.filter_map(|index| index.name.clone()).collect();
+        if let Some(index) = indexes.find(|index| index.is_usable()) {
+            let user = match &index.name {
+                Some(name) => format!("index '{name}'"),
+                None => "a key".into(),
+            };
+            return Err(Error::Semantic(format!(
+                "column '{name}' can't be dropped, because {user} has it"
+            )));
+        }
+        if old
+            .columns
+            .iter()
+            .filter(|column| !column.is_dropped())
+            .count()
+            == 1
+        {
+            return Err(Error::Semantic(format!(
+                "column '{name}' can't be dropped, because it is the only one"
+            )));
+        }
+        self.claim_to_alter(pager, table)?;
+        for name in unfinished {
+            self.claim_index(pager, &name)?;
+            // Whoever was building it is gone.
+            self.mark_dropped(&name);
+        }
+        let mut altered = self.claim_to_alter(pager, table)?;
+        let column = &mut altered.columns[place];
+        *column = Column {
+            name: String::new(),
+            data_type: column.data_type,
+            not_null: false,
+            default: None,
+            added: column.added.as_ref().map(|_| Value::Null),
+        };
+        self.replace(altered)
+    }
+
+    /// Puts an altered table in the place of what it was.
+    fn replace(&mut self, table: Table) -> Result<()> {
+        check_table(&table)?;
+        self.change().insert(table.name.clone(), Arc::new(table));
         Ok(())
     }
 
@@ -817,6 +1039,51 @@ const LAST_NUMBER: u64 = 0;
 
 /// The most columns that a table can have, as in PostgreSQL.
 const MAX_COLUMNS: usize = 1600;
+
+fn find_index<'t>(
+    tables: impl Iterator<Item = &'t Arc<Table>>,
+    name: &str,
+) -> Option<(&'t Table, &'t Index)> {
+    let mut indexes =
+        tables.flat_map(|table| table.indexes.iter().map(move |index| (table, index)));
+    let found = indexes.find(|(_, index)| index.name.as_deref() == Some(name) && !index.dropped)?;
+    Some((found.0, found.1))
+}
+
+fn check_count(table: &str, count: usize) -> Result<()> {
+    if count <= MAX_COLUMNS {
+        return Ok(());
+    }
+    Err(Error::Limit(format!(
+        "table '{table}' has {count} columns, also counting dropped ones, but the most allowed is \
+         {MAX_COLUMNS}"
+    )))
+}
+
+/// Makes sure that the definition of a table fits in the catalog. Its number and
+/// root page may not be known yet, but any take up the same space, unless they
+/// are equal.
+fn check_table(table: &Table) -> Result<()> {
+    let entries = encode_table(&table.name, 1, 0, 0, &table.columns)?;
+    entries.iter().try_for_each(|entry| check_entry(entry))
+}
+
+fn check_entry(entry: &[u8]) -> Result<()> {
+    btree::check_size(entry).map_err(|_| {
+        let message = "a name or a default is too long for a definition, which has about 950 bytes \
+                       for both";
+        Error::Limit(message.into())
+    })
+}
+
+fn check_index(index: &Index) -> Result<()> {
+    let index = Index {
+        number: 1,
+        root: 0,
+        ..index.clone()
+    };
+    check_entry(&encode_index(0, &index, index.build)?)
+}
 
 /// The error for a transaction that needs a table as it was in its snapshot.
 pub fn table_has_changed() -> Error {
@@ -888,7 +1155,11 @@ fn encode_table(
             Value::Boolean(column.not_null),
         ];
         let default = column.default.as_ref();
-        values.extend(default.map(|default| Value::Text(default.sql.clone())));
+        let default = default.map(|default| Value::Text(default.sql.clone()));
+        if default.is_some() || column.added.is_some() {
+            values.push(default.unwrap_or(Value::Null));
+            values.extend(column.added.clone());
+        }
         entries.push(row::encode(&values)?);
     }
     Ok(entries)
@@ -927,11 +1198,59 @@ fn remove_table(pager: &mut Pager, table: &Table) -> Result<()> {
     if table.values != 0 {
         btree::destroy::<Piece>(pager, table.values)?;
     }
+    remove_definition(pager, table)?;
+    pager.schema_changed();
+    Ok(())
+}
+
+/// Removes the rows of a table in the catalog.
+fn remove_definition(pager: &mut Pager, table: &Table) -> Result<()> {
     for key in table.key..=table.key + table.columns.len() as u64 {
         btree::remove(pager, pager.catalog_root(), &key)?;
     }
-    pager.schema_changed();
     Ok(())
+}
+
+/// Writes the definition of an altered table again, and the new names of its
+/// indexes. `before` is what the table was for the transaction, and `newest` what
+/// it is in the file. Returns the key of its first row.
+fn replace_table(pager: &mut Pager, before: &Table, newest: &Table, now: &Table) -> Result<u64> {
+    if !newest.is_same(before) {
+        return Err(table_has_changed());
+    }
+    let mut new = now.columns.iter().skip(before.columns.len());
+    if new.any(|column| column.added.is_none())
+        && btree::last_key::<u64>(pager, newest.root)?.is_some()
+    {
+        return Err(Error::Conflict(
+            "another transaction has added a row to a table that gets a column".into(),
+        ));
+    }
+    for index in &newest.indexes {
+        // Only what the transaction has renamed itself, because others can have
+        // renamed the rest.
+        let name_in = |table: &Table| {
+            let mut indexes = table.indexes.iter();
+            let found = indexes.find(|other| other.number == index.number && !other.dropped);
+            found.and_then(|index| index.name.clone())
+        };
+        if let Some(name) = name_in(now)
+            && name_in(before).is_some_and(|old| old != name)
+        {
+            let renamed = Index {
+                name: Some(name),
+                ..index.clone()
+            };
+            let entry = encode_index(newest.number, &renamed, index.build)?;
+            btree::replace(pager, pager.catalog_root(), &index.key, &entry)?;
+        }
+    }
+    let (number, root) = (newest.number, newest.root);
+    let entries = encode_table(&now.name, number, root, newest.values, &now.columns)?;
+    remove_definition(pager, newest)?;
+    let key = changes::append(pager, pager.catalog_root(), &entries)?;
+    pager.schema_changed();
+    Ok(key)
 }
 
 /// Gives an index a number and a root page, and adds it to the catalog in the
@@ -985,15 +1304,23 @@ fn decode_root(root: i64) -> Result<PageNo> {
     PageNo::try_from(root).map_err(|_| damaged())
 }
 
-fn decode_default(values: &[Value]) -> Result<Option<ColumnDefault>> {
-    match values {
-        [] => Ok(None),
-        [Value::Text(sql)] => Ok(Some(ColumnDefault {
+/// The default of a column, and what it has in rows from before it was added.
+fn decode_default(values: &[Value]) -> Result<(Option<ColumnDefault>, Option<Value>)> {
+    let (default, added) = match values {
+        [] => return Ok((None, None)),
+        [default] => (default, None),
+        [default, added] => (default, Some(added.clone())),
+        _ => return Err(damaged()),
+    };
+    let default = match default {
+        Value::Null => None,
+        Value::Text(sql) => Some(ColumnDefault {
             expr: parse_default(sql).map_err(|_| damaged())?,
             sql: sql.clone(),
-        })),
-        _ => Err(damaged()),
-    }
+        }),
+        _ => return Err(damaged()),
+    };
+    Ok((default, added))
 }
 
 fn encode_type(data_type: DataType) -> i64 {

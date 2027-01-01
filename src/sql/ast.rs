@@ -4,7 +4,7 @@ use std::sync::Arc;
 use crate::error::Result;
 use crate::nested::Nested;
 use crate::time::{Field, Timestamp};
-use crate::value::{DataType, Exact};
+use crate::value::{DataType, Exact, Value};
 
 /// Anything that can be executed.
 #[derive(Debug, Clone, PartialEq)]
@@ -32,6 +32,15 @@ pub enum Statement {
         name: String,
         /// Whether to do nothing if there is none.
         if_exists: bool,
+    },
+    AlterTable {
+        name: String,
+        change: Alteration,
+    },
+    /// Renames an index.
+    AlterIndex {
+        name: String,
+        new_name: String,
     },
     CreateIndex {
         name: String,
@@ -280,6 +289,27 @@ pub struct Column {
     pub data_type: DataType,
     pub not_null: bool,
     pub default: Option<ColumnDefault>,
+    /// What it has in rows that are shorter, because they are from before it was
+    /// added. `None` if there can't be any.
+    pub added: Option<Value>,
+}
+
+impl Column {
+    /// Whether it has been dropped. Its place stays, because rows aren't
+    /// rewritten, but it has no name any more.
+    pub fn is_dropped(&self) -> bool {
+        self.name.is_empty()
+    }
+}
+
+/// What `ALTER TABLE` changes.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Alteration {
+    Rename(String),
+    RenameColumn(String, String),
+    /// With the key that it is, if any.
+    AddColumn(Column, Vec<UniqueKey>),
+    DropColumn(String),
 }
 
 /// What a column has in rows that are inserted without it.

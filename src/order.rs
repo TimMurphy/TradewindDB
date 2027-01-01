@@ -201,14 +201,17 @@ fn rename(
     names: &[String],
     table: &str,
 ) -> Result<Vec<(String, ExprType)>> {
-    if names.len() > columns.len() {
+    // Dropped ones have none.
+    let has_name = |column: &&mut (String, ExprType)| !column.0.is_empty();
+    let count = columns.iter_mut().filter(has_name).count();
+    if names.len() > count {
         return Err(Error::Semantic(format!(
             "there are {} names for the columns of '{table}', which has only {}",
             names.len(),
-            columns.len()
+            count
         )));
     }
-    for (column, name) in columns.iter_mut().zip(names) {
+    for (column, name) in columns.iter_mut().filter(has_name).zip(names) {
         column.0.clone_from(name);
     }
     Ok(columns)

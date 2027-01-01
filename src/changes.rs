@@ -148,6 +148,20 @@ impl Changes {
         self.tables.is_empty()
     }
 
+    /// The tables that have changes.
+    pub fn tables(&self) -> impl Iterator<Item = TableId> {
+        self.tables.keys().copied()
+    }
+
+    /// Whether a table has any rows, also counting those that the transaction has
+    /// deleted from the file.
+    pub fn has_rows(&self, pager: &mut Pager, table: &Table) -> Result<bool> {
+        let changes = self.tables.get(&table.id);
+        Ok(changes.is_some_and(|changes| !changes.new.is_empty())
+            || matches!(table.id, TableId::Stored(_))
+                && btree::last_key::<u64>(pager, table.root)?.is_some())
+    }
+
     /// Forgets the changes of a table that the transaction has dropped.
     pub fn forget(&mut self, table: TableId) {
         self.tables.remove(&table);
@@ -223,10 +237,15 @@ impl TableChanges {
                 let cell = cell.ok_or_else(|| Error::corrupt("a row is missing"))?;
                 let cell = cell.to_vec();
                 let old_row = values.row(pager, Cow::Borrowed(&cell))?;
-                let old = values.decode(pager, &old_row, &columns)?;
+                let mut old = values.decode(pager, &old_row, &columns)?;
+                table.complete(&mut old, &columns)?;
                 writer.remove(pager, &cell, &old_row, row.as_deref())?;
                 let new = match row {
-                    Some(row) => Some(values.decode(pager, row, &columns)?),
+                    Some(row) => {
+                        let mut new = values.decode(pager, row, &columns)?;
+                        table.complete(&mut new, &columns)?;
+                        Some(new)
+                    }
                     None => None,
                 };
                 for (number, target) in indexes.iter_mut().enumerate() {
@@ -269,7 +288,8 @@ impl TableChanges {
         writer.finish(pager)?;
         if !indexes.is_empty() {
             for (id, row) in (first..).zip(self.new.values()) {
-                let row = values.decode(pager, row, &columns)?;
+                let mut row = values.decode(pager, row, &columns)?;
+                table.complete(&mut row, &columns)?;
                 for target in &mut indexes {
                     if target.index.has_row(id)
                         && let Some(entry) = target.entry(&row, id)?
@@ -351,9 +371,11 @@ pub fn check_unique(
         }
         // Nobody else can see tables that the transaction created.
         let is_stored = matches!(table.id, TableId::Stored(_));
-        if is_stored {
+        if is_stored && index.number != 0 {
             claim_keys(pager, catalog, index, keys)?;
         }
+        // So is an index that came with a new column.
+        let is_stored = is_stored && index.number != 0;
         let changes = changes.tables.entry(table.id).or_default();
         if changes.keys.len() <= number {
             changes.keys.resize_with(number + 1, HashSet::new);
@@ -518,6 +540,9 @@ impl Columns {
 /// Gets the values out of encoded rows.
 struct Reader {
     columns: Columns,
+    /// What columns have that were added after the row, for each place. Empty if
+    /// there are none.
+    added: Vec<Option<Value>>,
     /// The root of the tree for large values.
     root: PageNo,
     /// The large values of the last row that haven't been read.
@@ -535,8 +560,11 @@ enum Taken {
 
 impl Reader {
     fn new(table: &Table, columns: Columns) -> Reader {
+        let has_added = table.columns.iter().any(|column| column.added.is_some());
+        let added = table.columns.iter().filter(|_| has_added);
         Reader {
             columns,
+            added: added.map(|column| column.added.clone()).collect(),
             root: table.values,
             rest: Vec::new(),
             encoded: None,
@@ -551,7 +579,13 @@ impl Reader {
             encoded.clear();
             encoded.extend(cell);
         }
-        let (row, rest) = row::decode_some(cell, &self.columns.all)?;
+        let (mut row, rest) = row::decode_some(cell, &self.columns.all)?;
+        while let Some(Some(value)) = self.added.get(row.len()) {
+            row.push(match self.columns.all[row.len()] {
+                true => value.clone(),
+                false => Value::Null,
+            });
+        }
         self.rest = rest;
         Ok(Taken::Row(row))
     }
