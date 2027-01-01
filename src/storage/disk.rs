@@ -14,16 +14,22 @@ use crate::error::{Error, Result};
 pub enum FileId {
     /// The database file itself.
     Main,
-    /// The write-ahead log, which only exists while it is needed.
+    /// The first of the two write-ahead logs, which only exist while they are
+    /// needed.
     Log,
+    /// The second write-ahead log.
+    Log2,
 }
+
+/// The logs, which are used in turn.
+pub const LOGS: [FileId; 2] = [FileId::Log, FileId::Log2];
 
 /// A database's files, and the directory that they are in.
 ///
 /// Nothing is certain to survive a crash until it has been synced: a file's
 /// content by [`Disk::sync`], and its existence by [`Disk::sync_directory`].
 pub trait Disk: Send + Sync {
-    /// The length of a file, or 0 if the log doesn't exist.
+    /// The length of a file, or 0 for a log that doesn't exist.
     fn length(&mut self, file: FileId) -> io::Result<u64>;
     fn read(&mut self, file: FileId, offset: u64, buffer: &mut [u8]) -> io::Result<()>;
     /// Writes all of `bytes`, making the file longer if necessary.
@@ -32,23 +38,45 @@ pub trait Disk: Send + Sync {
     fn sync(&mut self, file: FileId) -> io::Result<()>;
     fn sync_directory(&mut self) -> io::Result<()>;
 
-    fn log_exists(&self) -> bool;
-    fn create_log(&mut self) -> io::Result<()>;
-    fn remove_log(&mut self) -> io::Result<()>;
-    /// Where the log is, for error messages.
-    fn log_name(&self) -> String;
+    fn exists(&self, file: FileId) -> bool;
+    fn create_log(&mut self, log: FileId) -> io::Result<()>;
+    fn remove_log(&mut self, log: FileId) -> io::Result<()>;
+    /// Where a file is, for error messages.
+    fn name(&self, file: FileId) -> String;
 }
 
 /// Files in the file system.
 pub struct RealDisk {
-    /// Locked for as long as it is open. The lock covers the log too, whose
-    /// name no other database has.
+    /// Locked for as long as it is open. The lock covers the logs too, whose
+    /// names no other database has.
     main: File,
     /// The main file's path, with symbolic links resolved, so that they lead
-    /// to the same log. Files with several hard links are refused.
+    /// to the same logs. Files with several hard links are refused.
     path: PathBuf,
-    log: Option<File>,
-    log_path: PathBuf,
+    log: LogFile,
+    log2: LogFile,
+}
+
+struct LogFile {
+    /// `None` if the file doesn't exist.
+    file: Option<File>,
+    path: PathBuf,
+}
+
+impl LogFile {
+    /// Opens the log of the database at `path` that has this ending, if there
+    /// is one.
+    fn open(path: &Path, ending: &str) -> io::Result<LogFile> {
+        let mut log_path = OsString::from(path);
+        log_path.push(ending);
+        let path = PathBuf::from(log_path);
+        let file = match OpenOptions::new().read(true).write(true).open(&path) {
+            Ok(file) => Some(file),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        Ok(LogFile { file, path })
+    }
 }
 
 impl RealDisk {
@@ -67,19 +95,11 @@ impl RealDisk {
 
         check_links(&main)?;
         let path = path.canonicalize()?;
-        let mut log_path = OsString::from(&path);
-        log_path.push("-log");
-        let log_path = PathBuf::from(log_path);
-        let log = match OpenOptions::new().read(true).write(true).open(&log_path) {
-            Ok(log) => Some(log),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e.into()),
-        };
         Ok(RealDisk {
             main,
+            log: LogFile::open(&path, "-log")?,
+            log2: LogFile::open(&path, "-log2")?,
             path,
-            log,
-            log_path,
         })
     }
 
@@ -96,12 +116,22 @@ impl RealDisk {
     }
 
     fn file(&mut self, file: FileId) -> io::Result<&mut File> {
-        match file {
-            FileId::Main => Ok(&mut self.main),
-            FileId::Log => self
-                .log
-                .as_mut()
-                .ok_or_else(|| io::Error::other("the log is not open")),
+        let log = match file {
+            FileId::Main => return Ok(&mut self.main),
+            FileId::Log => &mut self.log,
+            FileId::Log2 => &mut self.log2,
+        };
+        log.file
+            .as_mut()
+            .ok_or_else(|| io::Error::other("the log is not open"))
+    }
+
+    /// A log's file. Only for logs.
+    fn log_file(&mut self, log: FileId) -> io::Result<&mut LogFile> {
+        match log {
+            FileId::Main => Err(io::Error::other("the main file is not a log")),
+            FileId::Log => Ok(&mut self.log),
+            FileId::Log2 => Ok(&mut self.log2),
         }
     }
 }
@@ -149,7 +179,7 @@ fn check_links(_: &File) -> io::Result<()> {
 
 impl Disk for RealDisk {
     fn length(&mut self, file: FileId) -> io::Result<u64> {
-        if file == FileId::Log && self.log.is_none() {
+        if !self.exists(file) {
             return Ok(0);
         }
         Ok(self.file(file)?.metadata()?.len())
@@ -177,7 +207,7 @@ impl Disk for RealDisk {
             FileId::Main => file_handle.sync_all(),
             // Leaves out what isn't needed to read the data back, such as
             // when the file was changed. This runs for every commit.
-            FileId::Log => file_handle.sync_data(),
+            FileId::Log | FileId::Log2 => file_handle.sync_data(),
         }
     }
 
@@ -203,11 +233,15 @@ impl Disk for RealDisk {
         Ok(())
     }
 
-    fn log_exists(&self) -> bool {
-        self.log.is_some()
+    fn exists(&self, file: FileId) -> bool {
+        match file {
+            FileId::Main => true,
+            FileId::Log => self.log.file.is_some(),
+            FileId::Log2 => self.log2.file.is_some(),
+        }
     }
 
-    fn create_log(&mut self) -> io::Result<()> {
+    fn create_log(&mut self, log: FileId) -> io::Result<()> {
         // The directory has to be synced after this. If that isn't going to
         // work, find out before leaving a file behind.
         #[cfg(unix)]
@@ -219,20 +253,26 @@ impl Disk for RealDisk {
         options.read(true).write(true).create_new(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let log = options.open(&self.log_path)?;
+        let file = options.open(&self.log_file(log)?.path)?;
         #[cfg(unix)]
-        share_like(&log, &self.main);
-        self.log = Some(log);
+        share_like(&file, &self.main);
+        self.log_file(log)?.file = Some(file);
         Ok(())
     }
 
-    fn remove_log(&mut self) -> io::Result<()> {
+    fn remove_log(&mut self, log: FileId) -> io::Result<()> {
+        let log = self.log_file(log)?;
         // Closed first, because Windows can't always remove an open file.
-        self.log = None;
-        std::fs::remove_file(&self.log_path)
+        log.file = None;
+        std::fs::remove_file(&log.path)
     }
 
-    fn log_name(&self) -> String {
-        self.log_path.display().to_string()
+    fn name(&self, file: FileId) -> String {
+        let path = match file {
+            FileId::Main => &self.path,
+            FileId::Log => &self.log.path,
+            FileId::Log2 => &self.log2.path,
+        };
+        path.display().to_string()
     }
 }

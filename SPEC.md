@@ -99,17 +99,16 @@ Many readers and writers can use a database at once, from threads of one program
 
 - A transaction holds the rows that it changes, not pages. At commit it takes a lock, and replays them on the newest version of the tables. Inserted rows get their ids then.
 - Rows get no versions in the file. The log holds whole versions of pages, so a snapshot is a position in the log.
-- There are two logs, used in turn. When one passes 4 MiB, commits go to the other. The first is copied to the main file once every snapshot from before the switch has ended. A transaction that stays open makes the log grow, but doesn't hold up others.
+- A log is only copied to the main file once every snapshot from before its last commit has ended. A transaction that stays open makes the other log grow, but doesn't hold up others.
 - Programs coordinate through files and the standard library's file locks, not through shared memory, so there is still no `unsafe`. The locks are on separate small files, because a lock covers a whole file, and on Windows also prevents reading and writing it. They are in a folder named after the database file with `-lock` added, such as `ports.tradewind-lock`, which the last program to close the database removes.
 - The operating system releases the locks of a program that is killed. The next program to notice finishes or discards its commit.
-- Waiting commits share a sync, so several commits can be unfinished after a crash. Each frame in the log says which commit was the last known to be synced, which still tells damage from an unfinished commit.
-- The format version becomes 4 and the log's becomes 2. A file is upgraded when it is opened, so that older programs refuse it. A log left behind by the version before can still be recovered.
+- Waiting commits share a sync, so several commits can be unfinished after a crash. What each frame in the log says about the last synced commit still tells damage from an unfinished commit.
 - A second `Database` can only open a file once all of this is in place, because changes could be lost before then.
 
 ### Steps
 
 1. Transactions hold rows, and replay them at commit. Done.
-2. The new log format, with two logs, snapshots and recovery.
+2. The new log format, with two logs, reading of earlier states, and recovery. Done. Nothing reads an earlier state yet, because nobody else can commit.
 3. A simulated disk with several programs, locks, kills and repeatable random interleaving.
 4. The lock folder, and opening, closing and cleaning up after a killed program.
 5. Waiting for rows, detecting circles, and `Conflict`. From here on, a database can be opened more than once.
@@ -119,9 +118,9 @@ Many readers and writers can use a database at once, from threads of one program
 ## Storage format
 
 - By convention, the name of a database file ends in `.tradewind`. This isn't enforced.
-- A database is one file of 4,096-byte pages, with a second file for the write-ahead log while it is in use. Integers are little-endian.
+- A database is one file of 4,096-byte pages, with up to two more files for the write-ahead logs while it is in use. Integers are little-endian.
 - Page 0 is the header: magic bytes, format version, page size, page count, the root page of the catalog, a random id that every checkpoint changes, a checksum, the first free page, and a counter that changes with every table definition. A file with the wrong magic, version or page size is refused.
-- The format version is 3. Files of version 2 can still be opened, and are upgraded when their header is next written. Files of version 1 are refused with advice to recreate them.
+- The format version is 4. Files of versions 2 and 3 can still be opened, and are upgraded at once, because an older program wouldn't notice the second log. Files of version 1 are refused with advice to recreate them.
 - Every page has a CRC-32C checksum of its number and contents, which is checked whenever the page is read from disk. It is in the last 4 bytes, except in page 0, where it follows the header so that both are in one disk sector.
 - Every table is a B+tree, and indexes will be too. Leaf pages hold keys and rows and link to the next leaf. Interior pages hold keys and child page numbers.
 - A table's rows are keyed by hidden, increasing 64-bit ids.
@@ -133,18 +132,19 @@ Many readers and writers can use a database at once, from threads of one program
 
 ## Write-ahead log
 
-- The log is a second file, named after the database file with `-log` added, such as `ports.tradewind-log`. It is beside the real file when the database is opened through a symbolic link. It is created by the first commit that changes something, so the directory has to be writable, and on Unix readable, because it has to be synced. On Unix, the log gets the same owner, group and permissions as the database. If it can't get the same group, only its owner can use it.
-- The log starts with a header: magic bytes, format version, page size, the id of the main file that it builds on, a random generation number and a checksum. A checkpoint makes the generation number the main file's new id. The header is synced before any frame is written.
-- Frames follow, one for each page that a commit writes: the page number, whether it is the commit's last frame, the commit's number, the log's generation, a checksum and the page.
+- There are two logs, used in turn, so that commits can go on while one is waiting to be copied to the main file. They are files named after the database file with `-log` and `-log2` added, such as `ports.tradewind-log` and `ports.tradewind-log2`. They are beside the real file when the database is opened through a symbolic link. Each is created by the first commit that needs it, so the directory has to be writable, and on Unix readable, because it has to be synced. On Unix, a log gets the same owner, group and permissions as the database. If it can't get the same group, only its owner can use it.
+- A log starts with a header: magic bytes, format version, page size, the id of the main file that it builds on, a random generation number, the number of the last commit before it and a checksum. Copying the log makes its generation number the main file's new id. A log that follows one that hasn't been copied yet builds on that one's generation number. The header is synced before any frame is written.
+- The log format's version is 2. A log of version 1, left behind by an older program, can still be recovered, but isn't added to.
+- Frames follow, one for each page that a commit writes: the page number, whether it is the commit's last frame, the commit's number, the log's generation, the last commit that was known to be synced, a checksum and the page. Commits are numbered from one log to the next.
 - The file grows ahead of its use, filled with zeros, because syncing is about twice as fast when a file's length hasn't changed.
 - A commit appends its changed pages, then syncs the log once. The first commit after opening also syncs the main file and the directory, in case the last program was killed before it did.
 - If a commit can't be written, because the disk is full for example, the log is cut back to where it was and synced. The commit's changes are undone and the database stays usable. If that fails, or any sync does, the database has to be reopened.
-- A checkpoint copies the newest version of each page in the log to the main file, syncs it, and then empties the log. It happens when the log passes 4 MiB, when a database is opened, and when it is closed, which also removes the log. If a checkpoint fails, the log is kept and the next commit tries again.
+- When a log passes 4 MiB, commits go to the other one. A checkpoint then copies the newest version of each page in the first to the main file, syncs it, and empties that log. This also happens to both logs when a database is opened, and when it is closed, which also removes them. If a checkpoint fails, the log is kept and the next commit tries again.
 
 ## Recovery
 
-- Opening a database applies every complete commit in its log. An unfinished one is dropped.
-- Each commit is synced before the next starts, so only the last can be unfinished. If a valid frame of a later commit follows an invalid one, the log is damaged, and opening the database fails rather than losing commits silently. Damage to the last commit can't be told from an unfinished one.
+- Opening a database applies every complete commit in its logs, in order. An unfinished one is dropped. Both logs are checked before any file is changed.
+- Each commit is synced before the next starts, so only the last can be unfinished. If a commit is missing that a later frame says was synced, or that came before the start of the other log, the log is damaged, and opening the database fails rather than losing commits silently. Damage to the last commit can't be told from an unfinished one.
 - A log without a valid header has to be blank. Anything else is damaged, or another program's file, and is refused and left alone.
 - What the log holds is written again and synced before it is copied to the main file, because the last program may have been killed before its sync, or the sync may have failed.
 - A log with commits that build on anything but this version of the main file is refused. It may be from another database, or from after a backup that has been restored. So is one beside a new, empty database, which would have been left behind by a deleted one.
@@ -179,3 +179,4 @@ Many readers and writers can use a database at once, from threads of one program
 | 2027-01-01 | Pages that become empty are used again. Format version 3, which upgrades version 2. |
 | 2027-01-01 | Added `UPDATE` and `DELETE`. |
 | 2027-01-01 | Designed milestone 4: transactions hold rows, two logs, and a folder of lock files. Waiting for a row is limited to 10 seconds, each thread opens the database for itself, and single statements that conflict are run again. |
+| 2027-01-01 | Two logs, used in turn. Format version 4 and log version 2, to which files are upgraded when they are opened. |

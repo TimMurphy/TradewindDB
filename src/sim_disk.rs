@@ -57,6 +57,7 @@ struct SimFile {
 struct State {
     main: SimFile,
     log: SimFile,
+    log2: SimFile,
     /// How many operations that change something there have been.
     operations: u64,
     faults: Vec<(u64, Fault)>,
@@ -68,6 +69,7 @@ impl State {
         match file {
             FileId::Main => &mut self.main,
             FileId::Log => &mut self.log,
+            FileId::Log2 => &mut self.log2,
         }
     }
 
@@ -101,7 +103,7 @@ impl SimDisk {
     }
 
     /// A disk with these files, all synced. An empty log doesn't exist.
-    pub fn with_content(main: Vec<u8>, log: Vec<u8>) -> SimDisk {
+    pub fn with_content(main: Vec<u8>, log: Vec<u8>, log2: Vec<u8>) -> SimDisk {
         let file = |content: Vec<u8>, exists| SimFile {
             exists,
             synced: content.clone(),
@@ -110,10 +112,11 @@ impl SimDisk {
             given_up: 0,
             exists_synced: exists,
         };
-        let has_log = !log.is_empty();
+        let (has_log, has_log2) = (!log.is_empty(), !log2.is_empty());
         SimDisk(Arc::new(Mutex::new(State {
             main: file(main, true),
             log: file(log, has_log),
+            log2: file(log2, has_log2),
             ..State::default()
         })))
     }
@@ -161,6 +164,7 @@ impl SimDisk {
         SimDisk(Arc::new(Mutex::new(State {
             main: state.main.clone(),
             log: state.log.clone(),
+            log2: state.log2.clone(),
             crashed: state.crashed,
             ..State::default()
         })))
@@ -219,11 +223,13 @@ impl SimDisk {
             }
         };
         let (mut main, log) = (restart(&state.main), restart(&state.log));
+        let log2 = restart(&state.log2);
         // Opening a database creates its file if that is missing.
         main.exists = true;
         SimDisk(Arc::new(Mutex::new(State {
             main,
             log,
+            log2,
             ..State::default()
         })))
     }
@@ -321,38 +327,46 @@ impl Disk for SimDisk {
     fn sync_directory(&mut self) -> io::Result<()> {
         let mut state = self.state();
         state.operation()?;
-        for file in [FileId::Main, FileId::Log] {
+        for file in [FileId::Main, FileId::Log, FileId::Log2] {
             let file = state.file(file);
             file.exists_synced = file.exists;
         }
         Ok(())
     }
 
-    fn log_exists(&self) -> bool {
-        self.state().log.exists
+    fn exists(&self, file: FileId) -> bool {
+        self.state().file(file).exists
     }
 
-    fn create_log(&mut self) -> io::Result<()> {
+    fn create_log(&mut self, log: FileId) -> io::Result<()> {
         let mut state = self.state();
         state.operation()?;
-        state.log = SimFile {
+        let log = state.file(log);
+        assert!(!log.exists, "the log is there already");
+        *log = SimFile {
             exists: true,
-            exists_synced: state.log.exists_synced,
+            exists_synced: log.exists_synced,
             ..SimFile::default()
         };
         Ok(())
     }
 
-    fn remove_log(&mut self) -> io::Result<()> {
+    fn remove_log(&mut self, log: FileId) -> io::Result<()> {
         let mut state = self.state();
         state.operation()?;
-        state.log.exists = false;
-        state.log.content.clear();
+        let log = state.file(log);
+        log.exists = false;
+        log.content.clear();
         Ok(())
     }
 
-    fn log_name(&self) -> String {
-        "simulated-log".into()
+    fn name(&self, file: FileId) -> String {
+        match file {
+            FileId::Main => "simulated",
+            FileId::Log => "simulated-log",
+            FileId::Log2 => "simulated-log2",
+        }
+        .into()
     }
 }
 
