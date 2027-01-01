@@ -1,8 +1,8 @@
 use std::ops::Range;
 
 use super::ast::{
-    Aggregate, Column, Command, CompareOp, Expr, Function, Item, Operator, OrderBy, Select,
-    Statement, Summary, UniqueKey,
+    Aggregate, Column, Command, CompareOp, Expr, Function, Item, JoinCondition, Joined, Name,
+    Operator, OrderBy, Select, Statement, Summary, UniqueKey,
 };
 use super::lexer::{MAX_PARAMETERS, Token, syntax_error, tokenize};
 use crate::error::Result;
@@ -11,6 +11,9 @@ use crate::value::{DataType, Value};
 /// How deeply expressions can nest. Parsing, evaluating and dropping an
 /// expression all recurse, so this keeps them from exhausting the stack.
 const MAX_DEPTH: usize = 100;
+
+/// How many tables a query can join. Joins are nested in each other too.
+const MAX_TABLES: usize = 64;
 
 /// Words that can't be used as the name of a table or column.
 const RESERVED: &[&str] = &[
@@ -21,6 +24,13 @@ const RESERVED: &[&str] = &[
 /// Words that go on after an expression in a `SELECT`, and so can only be the name
 /// of a column of the result after `AS`.
 const CLAUSES: &[&str] = &["group", "having", "limit", "offset", "order", "where"];
+
+/// Words that go on after a table in `FROM`, and so can only be another name for
+/// it after `AS`. Some of them are of joins that aren't supported, which would
+/// otherwise be taken for other ones.
+const JOIN_WORDS: &[&str] = &[
+    "cross", "full", "inner", "join", "left", "natural", "on", "outer", "right", "using",
+];
 
 /// Parses exactly one command, which may end with a semicolon. Also returns how
 /// many parameters it has.
@@ -322,16 +332,13 @@ impl<'a> Parser<'a> {
     fn select(&mut self) -> Result<Select> {
         let distinct = self.accept_word("distinct");
         let items = self.list(Self::item)?;
-        let table = match self.accept_word("from") {
-            true => Some(self.identifier("a table name")?),
-            false => {
-                // More likely a mistake in FROM than in what can follow here.
-                if matches!(self.peek(), Token::Word(w) if !CLAUSES.contains(&&w[..])) {
-                    return Err(self.expected("FROM"));
-                }
-                None
-            }
-        };
+        let mut tables = Vec::new();
+        if self.accept_word("from") {
+            tables = self.tables()?;
+        } else if matches!(self.peek(), Token::Word(w) if !CLAUSES.contains(&&w[..])) {
+            // More likely a mistake in FROM than in what can follow here.
+            return Err(self.expected("FROM"));
+        }
         let filter = self.filter()?;
         let mut group = Vec::new();
         if self.accept_word("group") {
@@ -368,13 +375,76 @@ impl<'a> Parser<'a> {
         Ok(Select {
             distinct,
             items,
-            table,
+            tables,
             filter,
             group,
             group_filter,
             order,
             limit,
             offset,
+        })
+    }
+
+    /// Parses what follows `FROM`.
+    fn tables(&mut self) -> Result<Vec<Joined>> {
+        let mut tables = vec![self.table(false)?];
+        loop {
+            if tables.len() > MAX_TABLES {
+                return Err(self.error(format!("a query can join up to {MAX_TABLES} tables")));
+            }
+            let has_condition = if self.accept(&Token::Comma) {
+                tables.push(self.table(false)?);
+                false
+            } else if self.accept_word("cross") {
+                self.expect_word("join")?;
+                tables.push(self.table(false)?);
+                false
+            } else if self.accept_word("left") {
+                self.accept_word("outer");
+                self.expect_word("join")?;
+                tables.push(self.table(true)?);
+                true
+            } else if self.accept_word("inner") {
+                self.expect_word("join")?;
+                tables.push(self.table(false)?);
+                true
+            } else if self.accept_word("join") {
+                tables.push(self.table(false)?);
+                true
+            } else {
+                return Ok(tables);
+            };
+            if !has_condition {
+                continue;
+            }
+            let condition = if self.accept_word("on") {
+                JoinCondition::On(self.expr()?)
+            } else if self.accept_word("using") {
+                JoinCondition::Using(self.parenthesized_list(|p| p.identifier("a column name"))?)
+            } else {
+                return Err(self.expected("ON or USING"));
+            };
+            let last = tables.len() - 1;
+            tables[last].condition = condition;
+        }
+    }
+
+    /// Parses a table in `FROM`, without a condition.
+    fn table(&mut self, keep: bool) -> Result<Joined> {
+        let table = self.identifier("a table name")?;
+        let has_as = self.accept_word("as");
+        let is_name = matches!(self.peek(), Token::Word(w) if !RESERVED.contains(&&w[..])
+            && !CLAUSES.contains(&&w[..])
+            && !JOIN_WORDS.contains(&&w[..]));
+        let name = match has_as || is_name {
+            true => self.identifier("a name for the table")?,
+            false => table.clone(),
+        };
+        Ok(Joined {
+            table,
+            name,
+            keep,
+            condition: JoinCondition::None,
         })
     }
 
@@ -395,7 +465,13 @@ impl<'a> Parser<'a> {
 
     fn item(&mut self) -> Result<Item> {
         if self.accept(&Token::Star) {
-            return Ok(Item::All);
+            return Ok(Item::All(None));
+        }
+        let next = |place: usize| self.tokens.get(self.pos + place).map(|(token, _)| token);
+        if next(1) == Some(&Token::Dot) && next(2) == Some(&Token::Star) {
+            let table = self.identifier("a table name")?;
+            self.pos += 2;
+            return Ok(Item::All(Some(table)));
         }
         let start = self.pos;
         let expr = self.expr()?;
@@ -406,7 +482,7 @@ impl<'a> Parser<'a> {
         let name = if has_as || is_name {
             self.identifier("a name for the column")?
         } else if let Expr::Column(name) = &expr {
-            name.clone()
+            name.column.clone()
         } else {
             self.text(start, end)
         };
@@ -688,10 +764,22 @@ impl<'a> Parser<'a> {
                 let number = *number;
                 return self.parameter(number);
             }
-            _ => return self.identifier("an expression").map(Expr::Column),
+            _ => return self.column_name().map(Expr::Column),
         };
         self.advance();
         Ok(Expr::Literal(value))
+    }
+
+    fn column_name(&mut self) -> Result<Name> {
+        let mut name = Name {
+            table: None,
+            column: self.identifier("an expression")?,
+        };
+        if self.accept(&Token::Dot) {
+            let column = self.identifier("a column name")?;
+            name.table = Some(std::mem::replace(&mut name.column, column));
+        }
+        Ok(name)
     }
 
     fn parameter(&mut self, number: Option<usize>) -> Result<Expr> {
@@ -792,7 +880,16 @@ mod tests {
     }
 
     fn col(name: &str) -> Expr {
-        Expr::Column(name.into())
+        match name.split_once('.') {
+            Some((table, column)) => Expr::Column(Name {
+                table: Some(table.into()),
+                column: column.into(),
+            }),
+            None => Expr::Column(Name {
+                table: None,
+                column: name.into(),
+            }),
+        }
     }
 
     fn eq(a: Expr, b: Expr) -> Expr {
@@ -988,7 +1085,12 @@ mod tests {
                     Item::Expr(col("a"), "a".into()),
                     Item::Expr(col("b"), "b".into()),
                 ],
-                table: Some("t".into()),
+                tables: vec![Joined {
+                    table: "t".into(),
+                    name: "t".into(),
+                    keep: false,
+                    condition: JoinCondition::None,
+                }],
                 filter: None,
                 group: vec![],
                 group_filter: None,
@@ -1009,7 +1111,12 @@ mod tests {
             Statement::Select(Box::new(Select {
                 distinct: true,
                 items: vec![Item::Expr(col("order"), "order".into())],
-                table: Some("t".into()),
+                tables: vec![Joined {
+                    table: "t".into(),
+                    name: "t".into(),
+                    keep: false,
+                    condition: JoinCondition::None,
+                }],
                 filter: None,
                 group: vec![],
                 group_filter: None,
@@ -1036,7 +1143,7 @@ mod tests {
                 unreachable!()
             };
             let name = |item| match item {
-                Item::All => "*".to_string(),
+                Item::All(_) => "*".to_string(),
                 Item::Expr(_, name) => name,
             };
             select.items.into_iter().map(name).collect()
@@ -1357,7 +1464,7 @@ mod tests {
 
     #[test]
     fn returning() {
-        let items = vec![Item::All, Item::Expr(col("a"), "b".into())];
+        let items = vec![Item::All(None), Item::Expr(col("a"), "b".into())];
         for (sql, expected) in [
             ("INSERT INTO t VALUES (1) RETURNING *, a b", &items[..]),
             ("UPDATE t SET a = 1 WHERE a = 2 RETURNING *, a AS b", &items),
@@ -1401,6 +1508,85 @@ mod tests {
         assert_eq!(
             error("SELECT ?"),
             "syntax error at line 1, column 8: a script can't have parameters"
+        );
+    }
+
+    #[test]
+    fn tables_in_from() {
+        let tables = |sql: &str| match parse(&format!("SELECT 1 FROM {sql}")) {
+            Ok(Statement::Select(select)) => select.tables,
+            other => panic!("{sql}: {other:?}"),
+        };
+        let table = |table: &str, name: &str, keep, condition| Joined {
+            table: table.into(),
+            name: name.into(),
+            keep,
+            condition,
+        };
+        let on = || JoinCondition::On(eq(col("a.x"), col("y")));
+        assert_eq!(
+            tables("t a, u AS b CROSS JOIN v WHERE TRUE"),
+            [
+                table("t", "a", false, JoinCondition::None),
+                table("u", "b", false, JoinCondition::None),
+                table("v", "v", false, JoinCondition::None),
+            ]
+        );
+        assert_eq!(
+            tables("a JOIN b ON a.x = y INNER JOIN b c USING (x, y) LEFT JOIN d ON a.x = y"),
+            [
+                table("a", "a", false, JoinCondition::None),
+                table("b", "b", false, on()),
+                table(
+                    "b",
+                    "c",
+                    false,
+                    JoinCondition::Using(vec!["x".into(), "y".into()])
+                ),
+                table("d", "d", true, on()),
+            ]
+        );
+        assert_eq!(
+            tables("a LEFT OUTER JOIN b ON a.x = y"),
+            tables("a LEFT JOIN b ON a.x = y")
+        );
+        for (sql, expected) in [
+            (
+                "a JOIN b",
+                "expected ON or USING, found the end of the statement",
+            ),
+            ("a JOIN b WHERE TRUE", "expected ON or USING, found 'where'"),
+            (
+                "a CROSS JOIN b ON TRUE",
+                "expected the end of the statement, found 'on'",
+            ),
+            (
+                "a RIGHT JOIN b ON TRUE",
+                "expected the end of the statement, found 'right'",
+            ),
+            (
+                "a NATURAL JOIN b",
+                "expected the end of the statement, found 'natural'",
+            ),
+            (
+                "a,",
+                "expected a table name, found the end of the statement",
+            ),
+            ("a LEFT b ON TRUE", "expected JOIN, found 'b'"),
+        ] {
+            assert_eq!(error(&format!("SELECT 1 FROM {sql}")).0, expected, "{sql}");
+        }
+        let many = |count: usize| format!("t{}", ", t".repeat(count - 1));
+        assert_eq!(tables(&many(64)).len(), 64);
+        let message = error(&format!("SELECT 1 FROM {}", many(65))).0;
+        assert_eq!(message, "a query can join up to 64 tables");
+        assert_eq!(
+            error("SELECT a. FROM t").0,
+            "expected a column name, found 'from'"
+        );
+        assert_eq!(
+            error("SELECT a.b.c FROM t").0,
+            "expected the end of the statement, found '.'"
         );
     }
 }

@@ -10,6 +10,7 @@
 //! its columns, with the column's position in the table.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use crate::changes::{self, TableId};
 use crate::error::{Error, Result};
@@ -20,6 +21,7 @@ use crate::storage::pager::{PageNo, Pager};
 use crate::storage::row;
 use crate::value::{DataType, Value};
 
+#[derive(Clone)]
 pub struct Table {
     pub name: String,
     pub id: TableId,
@@ -210,16 +212,11 @@ impl Table {
             .position(|c| c.name == name)
             .ok_or_else(|| Error::Semantic(format!("table '{}' has no column '{name}'", self.name)))
     }
-
-    /// The index and type of a column, as binding an expression needs them.
-    pub fn resolve(&self, name: &str) -> Result<(usize, DataType)> {
-        let index = self.column_index(name)?;
-        Ok((index, self.columns[index].data_type))
-    }
 }
 
 pub struct Catalog {
-    tables: HashMap<String, Table>,
+    /// Shared, so that a query can keep those that it reads.
+    tables: HashMap<String, Arc<Table>>,
     /// The version of the definitions that this has.
     version: u32,
     /// The names of the tables created since the last commit, in order.
@@ -309,7 +306,10 @@ impl Catalog {
             }
             table.indexes.push(index);
         }
-        let tables = tables.into_iter().map(|t| (t.name.clone(), t)).collect();
+        let tables = tables
+            .into_iter()
+            .map(|t| (t.name.clone(), Arc::new(t)))
+            .collect();
         Ok(Catalog {
             tables,
             version: pager.schema_version(),
@@ -343,6 +343,7 @@ impl Catalog {
     pub fn apply(&mut self, pager: &mut Pager) -> Result<()> {
         for name in &self.uncommitted {
             let table = self.tables.get_mut(name).ok_or_else(damaged)?;
+            let table = Arc::make_mut(table);
             let root = btree::create::<u64>(pager)?;
             table.id = TableId::Stored(root);
             let entries = encode_table(name, root, &table.columns)?;
@@ -360,6 +361,7 @@ impl Catalog {
         }
         if let Some((table, name)) = &self.created {
             let table = self.tables.get_mut(table).ok_or_else(damaged)?;
+            let table = Arc::make_mut(table);
             let TableId::Stored(root) = table.id else {
                 return Err(damaged());
             };
@@ -390,7 +392,7 @@ impl Catalog {
         self.uncommitted.clear();
         self.created = None;
         for name in self.dropped.drain() {
-            if let Some(table) = self.tables.get_mut(&name) {
+            if let Some(table) = self.tables.get_mut(&name).map(Arc::make_mut) {
                 table.indexes.retain(|index| !index.dropped);
             }
         }
@@ -402,13 +404,13 @@ impl Catalog {
             self.tables.remove(&name);
         }
         if let Some((table, name)) = self.created.take()
-            && let Some(table) = self.tables.get_mut(&table)
+            && let Some(table) = self.tables.get_mut(&table).map(Arc::make_mut)
         {
             let is_new = |index: &Index| !index.dropped && index.name.as_ref() == Some(&name);
             table.indexes.retain(|index| !is_new(index));
         }
         for name in self.dropped.drain() {
-            if let Some(table) = self.tables.get_mut(&name) {
+            if let Some(table) = self.tables.get_mut(&name).map(Arc::make_mut) {
                 for index in &mut table.indexes {
                     index.dropped = false;
                 }
@@ -418,7 +420,7 @@ impl Catalog {
 
     /// Finds an index by its name, and the table that it is for.
     pub fn index(&self, name: &str) -> Option<(&Table, &Index)> {
-        self.tables.values().find_map(|table| {
+        self.tables().find_map(|table| {
             let mut indexes = table.indexes.iter();
             let index =
                 indexes.find(|index| index.name.as_deref() == Some(name) && !index.dropped)?;
@@ -493,7 +495,7 @@ impl Catalog {
         btree::check_size(&encode_index(0, &index, index.build)?)?;
         self.claim_index(pager, &name)?;
         self.mark_dropped(&name);
-        if let Some(table) = self.tables.get_mut(&table) {
+        if let Some(table) = self.tables.get_mut(&table).map(Arc::make_mut) {
             table.indexes.push(index);
         }
         self.created = Some((table, name));
@@ -513,6 +515,7 @@ impl Catalog {
 
     fn mark_dropped(&mut self, name: &str) {
         for table in self.tables.values_mut() {
+            let table = Arc::make_mut(table);
             for index in &mut table.indexes {
                 if index.name.as_deref() == Some(name) {
                     index.dropped = true;
@@ -524,10 +527,10 @@ impl Catalog {
 
     /// All tables, in no particular order.
     pub fn tables(&self) -> impl Iterator<Item = &Table> {
-        self.tables.values()
+        self.tables.values().map(|table| &**table)
     }
 
-    pub fn table(&self, name: &str) -> Result<&Table> {
+    pub fn table(&self, name: &str) -> Result<&Arc<Table>> {
         self.tables
             .get(name)
             .ok_or_else(|| Error::Semantic(format!("there is no table '{name}'")))
@@ -540,8 +543,9 @@ impl Catalog {
             TableId::New(number) => {
                 let name = self.uncommitted.get(number);
                 name.and_then(|name| self.tables.get(name))
+                    .map(|table| &**table)
             }
-            TableId::Stored(_) => self.tables.values().find(|table| table.id == id),
+            TableId::Stored(_) => self.tables().find(|table| table.id == id),
         };
         table.ok_or_else(damaged)
     }
@@ -608,7 +612,7 @@ impl Catalog {
         }
 
         self.uncommitted.push(name.clone());
-        self.tables.insert(name, table);
+        self.tables.insert(name, Arc::new(table));
         Ok(())
     }
 }

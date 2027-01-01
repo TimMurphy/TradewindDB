@@ -261,6 +261,10 @@ Queries can use several tables.
 ### SQL
 
 - `[INNER] JOIN`, `LEFT JOIN` and `CROSS JOIN` with `ON` or `USING`, and a list of tables separated by commas. Tables can have other names in a query, and a table can be joined with itself. `t.col` and `t.*` name the columns of one of them. A name that fits several tables is an error.
+  - A query can have up to 64 tables.
+  - A comma means the same as `CROSS JOIN`, also next to other joins, which go from left to right. A condition can be about all tables before it and the one that it is for.
+  - A column in `USING` is there once, and comes first in `*`. It has the value of the left table.
+  - `RIGHT`, `FULL` and `NATURAL` joins are not planned. These words are refused after a table, rather than taken for another name of it.
 - Subqueries: `(SELECT ...)` as a value, `[NOT] IN (SELECT ...)` and `[NOT] EXISTS (SELECT ...)`, which can use columns of the query around them, and a query in place of a table. One that is used as a value and gives more than one row is an error.
 - `UNION [ALL]`, `INTERSECT` and `EXCEPT`.
 - `WITH name AS (SELECT ...)`, without recursion.
@@ -274,7 +278,7 @@ Queries can use several tables.
 
 ### Steps
 
-1. Names of tables and columns, and joins that compare all pairs.
+1. Names of tables and columns, and joins that compare all pairs. Done. They read as many rows as fit in memory, and then the next table once for all of them.
 2. Joins through indexes and hash tables, and the order of tables.
 3. Subqueries.
 4. `UNION`, `INTERSECT`, `EXCEPT`, `WITH` and `INSERT ... SELECT`.
@@ -498,3 +502,4 @@ None at the moment.
 | 2027-01-01 | Rows can be read one at a time and converted to Rust types, and other threads can interrupt statements. |
 | 2027-01-01 | Added `RETURNING`, scripts, and transactions as a closure, which are run again after a conflict. |
 | 2027-01-01 | Added `EXPLAIN`, a list of the tables, and commands and CSV in the shell. Milestone 7 is done. |
+| 2027-01-01 | Added joins, which compare all pairs so far, and names of tables and columns. |

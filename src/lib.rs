@@ -31,11 +31,13 @@ mod exec;
 mod expr;
 mod group;
 mod interrupt;
+mod join;
 mod lookup;
 mod prepared;
 mod query;
 mod rows;
 mod runs;
+mod scope;
 mod sql;
 mod storage;
 #[cfg(test)]
