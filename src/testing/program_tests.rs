@@ -2215,7 +2215,7 @@ fn a_database_that_another_version_has_open_is_refused() {
     let mut state = vec![0; length];
     file.read(FileId::State, 0, &mut state).unwrap();
 
-    assert_eq!(state[..12], *b"TRADEWST\x09\0\0\0");
+    assert_eq!(state[..12], *b"TRADEWST\x0a\0\0\0");
     // The first version had its slots where the version number is now.
     let mut without_number = state.clone();
     without_number.drain(8..16);

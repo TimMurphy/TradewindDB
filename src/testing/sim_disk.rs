@@ -9,6 +9,7 @@
 //! at the same time.
 
 use std::collections::{HashMap, HashSet};
+use std::fs::File;
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -76,6 +77,13 @@ struct State {
     main: SimFile,
     log: SimFile,
     log2: SimFile,
+    /// The compact copy, which is only there while the lock folder is.
+    compact: SimFile,
+    /// What was the main file before the compact copy took its place, until the directory
+    /// has been synced.
+    replaced: Option<SimFile>,
+    /// How often the main file has been replaced.
+    replacements: u64,
     /// How many operations that change something there have been.
     operations: u64,
     /// How many syncs of a log have been tried.
@@ -106,6 +114,7 @@ impl State {
             FileId::Main => &mut self.main,
             FileId::Log => &mut self.log,
             FileId::Log2 => &mut self.log2,
+            FileId::Compact => &mut self.compact,
             FileId::State | FileId::Claims(_) | FileId::Temporary(_) => {
                 unreachable!("this file is in a folder")
             }
@@ -167,6 +176,8 @@ pub struct SimDisk {
     task: Option<Task>,
     /// The lock folder that this handle has open.
     folder: Option<u64>,
+    /// Which main file this handle has open, as in [`State::replacements`].
+    main: u64,
 }
 
 impl Default for SimDisk {
@@ -177,12 +188,14 @@ impl Default for SimDisk {
 
 impl Clone for SimDisk {
     fn clone(&self) -> SimDisk {
+        let main = self.state().replacements;
         SimDisk {
             state: self.state.clone(),
             program: self.program,
             handle: self.state().new_id(),
             task: self.task.clone(),
             folder: None,
+            main,
         }
     }
 }
@@ -208,14 +221,15 @@ impl SimDisk {
             handle,
             task: None,
             folder: None,
+            main: 0,
         }
     }
 
     /// A handle for another program.
     pub fn program(&self, task: Option<Task>) -> SimDisk {
-        let (program, handle) = {
+        let (program, handle, main) = {
             let mut state = self.state();
-            (state.new_id(), state.new_id())
+            (state.new_id(), state.new_id(), state.replacements)
         };
         SimDisk {
             state: self.state.clone(),
@@ -223,6 +237,7 @@ impl SimDisk {
             handle,
             task,
             folder: None,
+            main,
         }
     }
 
@@ -446,6 +461,8 @@ impl SimDisk {
             main: state.main.clone(),
             log: state.log.clone(),
             log2: state.log2.clone(),
+            compact: state.compact.clone(),
+            replaced: state.replaced.clone(),
             folder: state.folder,
             folders: state.folders.clone(),
             crashed: state.crashed,
@@ -505,8 +522,14 @@ impl SimDisk {
                 exists_synced: exists,
             }
         };
-        let (mut main, log) = (restart(&state.main), restart(&state.log));
+        // Without a sync of the directory, a file can still have its old name.
+        let main = match &state.replaced {
+            Some(old) if random_half(survival) => old,
+            _ => &state.main,
+        };
+        let (mut main, log) = (restart(main), restart(&state.log));
         let log2 = restart(&state.log2);
+        let compact = restart(&state.compact);
         // The lock folder may be left, with whatever in it.
         let folder = state.folder.filter(|_| survives());
         let folders = folder.map(|id| {
@@ -518,17 +541,28 @@ impl SimDisk {
             }
             (id, content)
         });
+        let compact = folder.map_or(SimFile::default(), |_| compact);
         // Opening a database creates its file if that is missing.
         main.exists = true;
         SimDisk::from_state(State {
             main,
             log,
             log2,
+            compact,
             folder,
             folders: folders.into_iter().collect(),
             last_id: state.last_id,
             ..State::default()
         })
+    }
+}
+
+/// Whether the old one of two files survives.
+fn random_half(survival: Survival) -> bool {
+    match survival {
+        Survival::None => true,
+        Survival::All => false,
+        Survival::Sectors(seed) | Survival::Writes(seed) => seed % 2 == 0,
     }
 }
 
@@ -577,7 +611,11 @@ impl Disk for SimDisk {
         state.check_running(self.program)?;
         let content = match file {
             file if in_folder(file) => &state.folders[&self.folder.unwrap()][&file],
-            _ => &state.file(file).content,
+            _ => {
+                let is_old = file == FileId::Main && self.main != state.replacements;
+                assert!(!is_old, "this file has been replaced");
+                &state.file(file).content
+            }
         };
         let start = offset as usize;
         let bytes = content
@@ -593,9 +631,16 @@ impl Disk for SimDisk {
         if state.check_running(self.program).is_err() {
             return state.operation(self.program);
         }
+        if file == FileId::Compact {
+            state.compact.exists = true;
+        }
         assert!(
             in_folder(file) || state.file(file).exists,
             "write to a missing file"
+        );
+        assert!(
+            file != FileId::Main || self.main == state.replacements,
+            "write to a file that has been replaced"
         );
         if let FileId::Temporary(session) = file {
             drop(state);
@@ -671,6 +716,7 @@ impl Disk for SimDisk {
     fn sync_directory(&mut self) -> io::Result<()> {
         self.operation()?;
         let mut state = self.state();
+        state.replaced = None;
         for file in [FileId::Main, FileId::Log, FileId::Log2] {
             let file = state.file(file);
             file.exists_synced = file.exists;
@@ -704,12 +750,44 @@ impl Disk for SimDisk {
         Ok(())
     }
 
+    fn open_main(&mut self) -> io::Result<()> {
+        self.step();
+        let current = self.state().replacements;
+        self.main = current;
+        Ok(())
+    }
+
+    fn replace_main(&mut self) -> io::Result<()> {
+        self.operation()?;
+        let mut state = self.state();
+        assert!(state.compact.exists && state.replaced.is_none());
+        let new = std::mem::take(&mut state.compact);
+        let old = std::mem::replace(&mut state.main, new);
+        state.main.exists_synced = true;
+        state.replaced = Some(old);
+        state.replacements += 1;
+        let current = state.replacements;
+        drop(state);
+        self.main = current;
+        Ok(())
+    }
+
+    fn remove_compact(&mut self) {
+        if self.operation().is_ok() {
+            self.state().compact = SimFile::default();
+        }
+    }
+
+    fn share(&mut self, _: &File) {}
+
     fn name(&self, file: FileId) -> String {
         match file {
             FileId::Main => "simulated",
             FileId::Log => "simulated-log",
             FileId::Log2 => "simulated-log2",
-            FileId::State | FileId::Claims(_) | FileId::Temporary(_) => "simulated-lock",
+            FileId::State | FileId::Claims(_) | FileId::Temporary(_) | FileId::Compact => {
+                "simulated-lock"
+            }
         }
         .into()
     }
@@ -760,6 +838,7 @@ impl Disk for SimDisk {
             let mut state = self.state();
             assert!(state.folder == self.folder, "this is another folder");
             state.folder = None;
+            state.compact = SimFile::default();
             for holders in state.locks.values_mut() {
                 holders.retain(|holder| holder.handle != handle);
             }

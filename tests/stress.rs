@@ -428,8 +428,8 @@ fn killed_programs_lose_no_transfers() {
 }
 
 /// Opens one of a few databases, which may not exist yet, adds a row and closes
-/// it again. Often nobody else has it open then, or somebody is just about to
-/// open or close it.
+/// it again, and sometimes compacts or copies it in between. Often nobody else
+/// has it open then, or somebody is just about to open or close it.
 fn open_and_close(path: &Path, session: i64, end: Instant) {
     let mut random = Random::new(session);
     for number in 0.. {
@@ -454,6 +454,26 @@ fn open_and_close(path: &Path, session: i64, end: Instant) {
         let sql = format!("SELECT number FROM t WHERE session = {session}");
         let found = numbers(&mut db, &sql).unwrap();
         assert!(found.contains(&vec![number]), "{number} is missing");
+        match random.below(3) {
+            // Works only if nobody else has it open, and nobody can open it
+            // before it is done.
+            0 => match db.compact() {
+                Ok(()) | Err(Error::InUse) => {}
+                Err(e) => panic!("{e}"),
+            },
+            1 => {
+                let copy = path.with_extension(format!("{session}.copy"));
+                db.back_up(&copy).unwrap();
+                let mut copied = open(&copy);
+                let found = numbers(&mut copied, &sql).unwrap();
+                assert!(found.contains(&vec![number]), "{number} isn't in the copy");
+                copied.close().unwrap();
+                std::fs::remove_file(&copy).unwrap();
+            }
+            _ => {}
+        }
+        let found = numbers(&mut db, &sql).unwrap();
+        assert!(found.contains(&vec![number]), "{number} is gone");
         db.close().unwrap();
     }
 }

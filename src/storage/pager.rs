@@ -10,7 +10,9 @@
 //! before the switch, which may need what the main file has now.
 
 use std::collections::{BTreeMap, HashMap};
+use std::fs::File;
 use std::hash::{BuildHasher, Hasher, RandomState};
+use std::io::Write;
 use std::ops::RangeInclusive;
 use std::time::Duration;
 
@@ -30,7 +32,7 @@ pub const PAGE_END: usize = PAGE_SIZE - 4;
 pub type Page = [u8; PAGE_SIZE];
 pub type PageNo = u32;
 
-const MAGIC: &[u8; 8] = b"TRADEWND";
+pub const MAGIC: &[u8; 8] = b"TRADEWND";
 const VERSION: u32 = 8;
 /// The oldest version that can still be opened. It has zeros in place of the
 /// fields that were added in version 3. Version 4 added the second log,
@@ -200,6 +202,8 @@ pub struct Pager {
     claims: Claims,
     /// Data of the current statement that doesn't fit in memory.
     temporary: Option<Temporary>,
+    /// How many pages the compact copy has so far that is being made.
+    copied: PageNo,
     /// How much memory a step of a query may use before it uses a file.
     memory: usize,
     /// When to give up waiting for a row.
@@ -227,6 +231,8 @@ impl Pager {
             disk.open_folder()?;
             disk.lock(Lock::Gate, LockKind::Exclusive)?;
             if disk.folder_is_current()? {
+                // Compacting can have replaced the file while this waited.
+                disk.open_main()?;
                 break;
             }
             // The last session to close removed it while this one waited.
@@ -247,6 +253,7 @@ impl Pager {
             snapshot: None,
             claims: Claims::default(),
             temporary: None,
+            copied: 0,
             memory: MEMORY,
             deadline: None,
             interrupter: Interrupter::default(),
@@ -273,6 +280,8 @@ impl Pager {
                 return Err(e);
             }
             pager.closed = false;
+            // If somebody was killed while making it.
+            pager.disk.remove_compact();
             // If this fails, because there is no space for the main file to
             // grow for example, the data can still be read from the logs.
             if let Err(e) = pager.checkpoint(0)
@@ -352,6 +361,10 @@ impl Pager {
     /// Takes a snapshot: until [`Pager::end`], or a commit, this reads the
     /// database as it is now, whatever others commit.
     pub fn begin(&mut self) -> Result<()> {
+        if self.closed {
+            // The lock folder can be somebody else's by now.
+            self.check_usable()?;
+        }
         if self.new {
             return Ok(());
         }
@@ -888,9 +901,7 @@ impl Pager {
             no
         } else {
             let no = self.header.page_count;
-            self.header.page_count = no
-                .checked_add(1)
-                .ok_or_else(|| Error::Limit("the database has too many pages".into()))?;
+            self.header.page_count = no.checked_add(1).ok_or_else(too_many_pages)?;
             no
         };
         self.dirty.insert(no, Box::new([0; PAGE_SIZE]));
@@ -1173,6 +1184,142 @@ impl Pager {
         Ok(generation)
     }
 
+    /// Writes the database as the snapshot has it to a new file.
+    pub fn back_up(&mut self, file: &mut dyn Write) -> Result<()> {
+        // Not the same id, so that no log of the one is taken for one of the other.
+        let header = Header {
+            id: random(),
+            ..self.header
+        };
+        file.write_all(&header.encode()[..])?;
+        // An empty file would be a new database, rather than an unfinished copy.
+        file.flush()?;
+        for no in 1..self.header.page_count {
+            self.interrupter.check()?;
+            let page = self.read(no, self.view)?;
+            file.write_all(&page[..])?;
+        }
+        Ok(())
+    }
+
+    /// Puts a compact copy in the place of the main file. `copy` has to make it, with
+    /// [`Pager::write_copy`], and return the root page of its catalog. There is a snapshot
+    /// while it does. Fails with [`Error::InUse`] if anybody else has the database open.
+    pub fn compact(&mut self, copy: impl FnOnce(&mut Pager) -> Result<PageNo>) -> Result<()> {
+        self.check_usable()?;
+        self.rollback();
+        // Nobody can open it until this is done.
+        self.disk.lock(Lock::Gate, LockKind::Exclusive)?;
+        self.gate = true;
+        self.disk.unlock(Lock::Open);
+        let result = match self.disk.try_lock(Lock::Open, LockKind::Exclusive) {
+            Ok(true) => {
+                let result = self.compact_alone(copy);
+                if self.failed {
+                    // What the folder says may be about the old file. The next to open the
+                    // database finds out again what there is. This can't be used any more.
+                    self.disk.remove_folder();
+                    self.gate = false;
+                    self.closed = true;
+                    return result.and_then(|()| self.check_usable());
+                }
+                self.disk.unlock(Lock::Open);
+                result
+            }
+            Ok(false) => Err(Error::InUse),
+            Err(e) => Err(e.into()),
+        };
+        // Nobody can have it exclusively, because that needs the gate.
+        if let Err(e) = self.disk.lock(Lock::Open, LockKind::Shared) {
+            // Others don't see any more that this has it open, so it is as good as closed.
+            self.failed = true;
+            self.closed = true;
+            self.open_gate();
+            return Err(e.into());
+        }
+        self.open_gate();
+        if !self.failed {
+            self.begin()?;
+            self.end();
+        }
+        result
+    }
+
+    /// The part of this for which nobody else can have the database open.
+    fn compact_alone(&mut self, copy: impl FnOnce(&mut Pager) -> Result<PageNo>) -> Result<()> {
+        // No log may be left, because it would be for the old file.
+        let removed = self.remove_logs();
+        self.start_again()?;
+        removed?;
+        if !self.wal.is_empty() {
+            return Err(Error::Io(std::io::Error::other(
+                "the logs couldn't be copied to the main file",
+            )));
+        }
+        let result = self.write_compact(copy);
+        let result = result.and_then(|()| {
+            // Otherwise a log could come back after a power failure.
+            self.disk.sync_directory()?;
+            self.disk.replace_main()?;
+            // If this fails, the next commit does it, before it writes to a log. Until then,
+            // the old file is as good as the new one.
+            let _ = self.disk.sync_directory();
+            Ok(())
+        });
+        if result.is_err() {
+            self.disk.remove_compact();
+        }
+        self.start_again()?;
+        result
+    }
+
+    /// Reads the files again, as after opening them.
+    fn start_again(&mut self) -> Result<()> {
+        self.clean.clear();
+        let result = self.recover();
+        self.failed |= result.is_err();
+        result
+    }
+
+    fn write_compact(&mut self, copy: impl FnOnce(&mut Pager) -> Result<PageNo>) -> Result<()> {
+        self.disk.remove_compact();
+        // Shows whose the file is, if this is interrupted. It isn't a database yet.
+        self.disk.write(FileId::Compact, 0, MAGIC)?;
+        self.copied = 1;
+        self.begin()?;
+        let result = copy(self);
+        let header = self.header;
+        self.end();
+        let header = Header {
+            page_count: self.copied,
+            catalog_root: result?,
+            id: random(),
+            first_free: 0,
+            schema_version: header.schema_version.wrapping_add(1),
+        };
+        self.disk.write(FileId::Compact, 0, &header.encode()[..])?;
+        self.disk.sync(FileId::Compact)?;
+        Ok(())
+    }
+
+    /// The number of the next page for the compact copy.
+    pub fn allocate_copy(&mut self) -> Result<PageNo> {
+        let no = self.copied;
+        self.copied = no.checked_add(1).ok_or_else(too_many_pages)?;
+        Ok(no)
+    }
+
+    /// Writes a page of the compact copy.
+    pub fn write_copy(&mut self, no: PageNo, page: &mut Page) -> Result<()> {
+        seal(no, page);
+        Ok(self.disk.write(FileId::Compact, offset(no), &page[..])?)
+    }
+
+    /// Lets the same people use a new file with the same data, as far as possible.
+    pub fn share(&mut self, file: &File) {
+        self.disk.share(file);
+    }
+
     /// Forgets uncommitted changes. If nobody else has the database open, this
     /// brings the main file up to date and removes the logs and the lock
     /// folder. If that fails, the logs stay, and the next open does the work
@@ -1241,6 +1388,10 @@ fn is_unfinished_catalog(disk: &mut dyn Disk, length: u64) -> Result<bool> {
     Ok(sectors.into_iter().all(|(found, expected)| {
         expected.starts_with(found) || found.iter().all(|&byte| byte == 0)
     }))
+}
+
+fn too_many_pages() -> Error {
+    Error::Limit("the database has too many pages".into())
 }
 
 fn too_short() -> Error {

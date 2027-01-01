@@ -400,7 +400,7 @@ The database can keep more rules by itself.
 The engine can be looked after and relied on, and is released as version 1.0.
 
 - **Backup:** copies a database to a new file while others use it. The copy is one snapshot.
-- **Compacting:** writes the database to a new file without free and half-empty pages. This needs the database to itself at first.
+- **Compacting:** writes the database again without free and half-empty pages, while nobody else has it open.
 - **Checking:** goes through the whole file, and reports damage, lost pages, and indexes that don't agree with their tables. An index can be built again.
 - **Dump:** the shell writes a database as SQL, and as much as can be read of a damaged one.
 - **Settings:** the size of the page cache, the size at which a log is copied, how much memory a statement uses before it needs temporary files, and opening a database only for reading.
@@ -422,10 +422,23 @@ The engine can be looked after and relied on, and is released as version 1.0.
 
 Measured with a million rows and two indexes in a file of 145 MB: checking took 0.8 seconds.
 
+### Backup and compacting
+
+- `Database::back_up` copies the database to a new file as it is in one snapshot, while others go on using it. In the shell, it is `.backup file`. The copy has all pages, also the free ones, and the checksum of each page is checked when it is read, so a damaged page makes the backup fail rather than go into the copy. Everything that has been committed is in the file itself, so the copy needs no logs.
+- It fails if there is a file with the name already, or a log that would belong to it. If it fails later, it removes the file. On Unix, the copy gets the same owner, group and permissions as the database, and is private if it can't get the same group, like a log. It has an id of its own, so that logs of one can't be taken for those of the other.
+- `Database::compact`, or `.compact` in the shell, writes the database again without free pages, and with full pages in the order of the keys, so that the file gets as small as it can be. If anybody else has the database open, it fails with the error `InUse`. While it works, others wait to open it.
+- The new file is written in the lock folder and synced, and then takes the place of the old one in one step by renaming it. If that is interrupted at any point, there is either the old database or the new one, whole. What is left of an unfinished one is removed by the next to open the database. It needs as much free disk space as the new file.
+- On Unix, the new file must be able to have the same owner, group and permissions as the old one, or compacting fails and changes nothing. Access control lists are neither copied nor noticed, because the standard library knows nothing of them.
+- A session that waits for its turn to open the database opens the main file again once it has it, because it may have been replaced meanwhile. Versions from before this, which weren't released, don't. They can't have a database open together with this one, but one that waits just while the database is compacted and closed would still use the old file.
+- If the files can't be read again after that, the session fails until it is closed, and gives up the lock folder at once, so that others don't go on with what was known about the old file.
+- Neither is allowed in a transaction. A database that is damaged isn't compacted, and stays as it was.
+
+Measured with the same million rows: a backup took 0.2 seconds. After three quarters of the rows had been deleted, compacting took 0.2 seconds, and the file went from 145 MB to 25 MB.
+
 ### Steps
 
 1. Checking, and building indexes again. Done.
-2. Backup and compacting.
+2. Backup and compacting. Done.
 3. Dump.
 4. Settings.
 5. Speed.
@@ -446,7 +459,7 @@ These aren't planned in detail, and may never come: a server, recursive `WITH`, 
 - Every table is a B+tree, and so is every index. Leaf pages hold keys with their rows or values, and link to the next leaf. Interior pages hold keys and child page numbers.
 - A table's rows are keyed by hidden, increasing 64-bit ids.
 - A tree's root page never moves. An index that is built again gets a new tree.
-- A page that becomes empty is taken out of its tree, except for the root, and put on the list of free pages. New pages are taken from that list first. Pages that are only partly empty aren't merged, and the file never gets shorter.
+- A page that becomes empty is taken out of its tree, except for the root, and put on the list of free pages. New pages are taken from that list first. Pages that are only partly empty aren't merged. The file only gets shorter when the database is [compacted](#backup-and-compacting).
 - The catalog, which holds the definitions of tables and indexes, is itself a B+tree. Each table and index has a number, and the row with the key 0 has the last one that was given. What is from before version 7 has its root page as its number, and the first new number is larger than any page then. An index refers to its table by the table's number, and to its columns by their positions. The entry of a table has the root page of its tree for large values, if it has one, and that of a key says whether it is the primary one. That of a column has the SQL of its default, if there is one, and what it has in rows from before it was added, which are shorter. Both together can take up about 950 bytes with the name. The `CHECK`s of a table follow its columns, and can have any length. A dropped column has an empty name. That isn't known for tables from before version 6, whose primary keys are shown as `NOT NULL UNIQUE`.
 - An encoded row takes up to 1,000 bytes in the tree of its table. Large values of a longer one are compressed, or moved to the table's tree for them, and a row that is still longer is moved there as a whole, as described under [Large rows](#large-rows). That tree is made by the first commit that needs it.
 - The tree for large values holds pieces of up to 1,000 bytes, with the value's number and the piece's position as the key. It also has the next number, under the number 0. A transaction only gives its values their final numbers when it commits, so sessions don't have to agree on them before that.
@@ -571,3 +584,4 @@ None at the moment.
 | 2027-01-02 | The name of a `CHECK` depends on the columns that it uses, not on where it is written. |
 | 2027-01-02 | Added interleaved, crash and stress tests with rules and views. Milestone 11 is done. |
 | 2027-01-02 | Added `Database::check`, `.check` and `REINDEX`. Damaged indexes and tables can be dropped. The steps of milestone 12 are smaller. |
+| 2027-01-02 | Added `Database::back_up` and `Database::compact`, `.backup` and `.compact`, and the error `InUse`. |

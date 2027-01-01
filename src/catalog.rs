@@ -52,6 +52,7 @@ use crate::sql::ast::{
 };
 use crate::sql::{Renamed, parse_condition, parse_default, quoted, rename_in_condition};
 use crate::storage::btree::{self, Cursor};
+use crate::storage::bulk::{self, Builder};
 use crate::storage::entry;
 use crate::storage::large::Piece;
 use crate::storage::pager::{PageNo, Pager};
@@ -2374,6 +2375,64 @@ pub fn replace_index(pager: &mut Pager, table: &Table, number: u32, new: &Index)
             ..new.clone()
         },
     )
+}
+
+/// Entries from before version 7 can become longer in a copy, which adds their numbers.
+fn check_copied(name: &str, entry: Vec<u8>) -> Result<Vec<u8>> {
+    let too_long = || {
+        Error::Limit(format!(
+            "the name '{name}' is too long for a compact database; rename it first"
+        ))
+    };
+    btree::check_size(&entry).map_err(|_| too_long())?;
+    Ok(entry)
+}
+
+/// Copies all trees to the compact copy that the pager makes, and returns the root page of
+/// the catalog there. `catalog` is as of the pager's snapshot.
+pub fn copy(pager: &mut Pager, catalog: &Catalog) -> Result<PageNo> {
+    // The rows of the catalog that are different in the copy, by their keys.
+    let mut changed = BTreeMap::new();
+    for table in catalog.tables() {
+        let copy = Table {
+            root: bulk::copy::<u64>(pager, table.root)?,
+            values: match table.values {
+                0 => 0,
+                root => bulk::copy::<Piece>(pager, root)?,
+            },
+            ..table.clone()
+        };
+        changed.insert(table.key, check_copied(&table.name, encode_name(&copy)?)?);
+        for index in &table.indexes {
+            let root = bulk::copy::<Vec<u8>>(pager, index.root)?;
+            let copy = Index {
+                root,
+                ..index.clone()
+            };
+            let entry = encode_index(table.number, &copy, index.build)?;
+            let name = index.name.as_ref().unwrap_or(&table.name);
+            changed.insert(index.key, check_copied(name, entry)?);
+        }
+    }
+    let root = pager.catalog_root();
+    if btree::get(pager, root, &LAST_NUMBER)?.is_none() {
+        // What is there has its old root page as its number, which the number of pages
+        // doesn't tell any more.
+        let last = Value::Integer(i64::from(pager.page_count()));
+        changed.insert(LAST_NUMBER, row::encode(&[last])?);
+    }
+    let mut builder = Builder::new(pager)?;
+    let mut cursor = Cursor::<u64>::new(pager, root)?;
+    while let Some((key, entry)) = cursor.next(pager)? {
+        let entry = entry.to_vec();
+        if key != LAST_NUMBER
+            && let Some(number) = changed.remove(&LAST_NUMBER)
+        {
+            builder.add(pager, LAST_NUMBER, &number)?;
+        }
+        builder.add(pager, key, changed.get(&key).unwrap_or(&entry))?;
+    }
+    builder.finish(pager)
 }
 
 /// Saves where the large values of a table are.

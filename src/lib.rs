@@ -56,6 +56,9 @@ mod time;
 mod value;
 mod views;
 
+use std::ffi::OsString;
+use std::fs::{File, OpenOptions};
+use std::io::{self, BufWriter, Write};
 use std::path::Path;
 use std::time::Duration;
 
@@ -755,20 +758,65 @@ impl Database {
     /// `REINDEX` builds a damaged index again. What else is damaged can't be repaired,
     /// but the rest can still be read.
     pub fn check(&mut self) -> Result<Vec<Problem>> {
-        self.prepare_to_run()?;
-        match self.transaction {
-            Transaction::None => {}
-            Transaction::Open => {
-                return Err(Error::Semantic(
-                    "a database can't be checked in a transaction".into(),
-                ));
-            }
-            Transaction::Aborted => return Err(Error::Aborted),
-        }
+        self.prepare_outside("a database can't be checked in a transaction")?;
         let result = self.begin();
         let result = result.and_then(|()| check::check(&mut self.pager, &self.catalog));
         self.pager.end();
         result
+    }
+
+    /// Copies the database as it is at the moment to a new file, which must not exist.
+    /// Others can go on using it. The copy is a database like any other. On Unix, it gets
+    /// the same owner, group and permissions, if possible, but no access control list.
+    ///
+    /// If this fails, it removes the file again. If the program is killed before this
+    /// returns, a part of the file can be left, which can't be opened.
+    pub fn back_up(&mut self, path: impl AsRef<Path>) -> Result<()> {
+        self.prepare_outside("a database can't be copied in a transaction")?;
+        let path = path.as_ref();
+        let file = create_copy(path)?;
+        self.pager.share(&file);
+        let result = self.begin().and_then(|()| {
+            let mut writer = BufWriter::with_capacity(1 << 20, &file);
+            self.pager.back_up(&mut writer)?;
+            writer.flush()?;
+            file.sync_all()?;
+            Ok(sync_directory_of(path)?)
+        });
+        self.pager.end();
+        // Closed first, because Windows can't always remove an open file.
+        drop(file);
+        if result.is_err() {
+            let _ = std::fs::remove_file(path);
+        }
+        result
+    }
+
+    /// Writes the database again without the space that isn't used any more, and with
+    /// its trees in order. This takes as much free space as the database needs then.
+    /// Nothing else can have the database open, or this fails with [`Error::InUse`].
+    /// Until it is done, nothing else can open it. If the file has an access control list,
+    /// that is lost.
+    ///
+    /// If this fails or is interrupted, the database stays as it was. That is also so if
+    /// it is damaged.
+    pub fn compact(&mut self) -> Result<()> {
+        self.prepare_outside("a database can't be compacted in a transaction")?;
+        self.pager.compact(|pager| {
+            let catalog = Catalog::load(pager)?;
+            catalog::copy(pager, &catalog)
+        })
+    }
+
+    /// Comes before what isn't a statement, and can't be part of a transaction. Fails with
+    /// `message` if there is one.
+    fn prepare_outside(&mut self, message: &str) -> Result<()> {
+        self.prepare_to_run()?;
+        match self.transaction {
+            Transaction::None => Ok(()),
+            Transaction::Open => Err(Error::Semantic(message.into())),
+            Transaction::Aborted => Err(Error::Aborted),
+        }
     }
 
     /// Adds all rows of its table to an index that has just been created, and
@@ -887,4 +935,52 @@ impl Database {
     pub fn close(mut self) -> Result<()> {
         self.pager.close()
     }
+}
+
+/// Creates the file for a backup. On Unix, only its owner can use it at first.
+fn create_copy(path: &Path) -> io::Result<File> {
+    for ending in ["-log", "-log2"] {
+        let mut log = OsString::from(path);
+        log.push(ending);
+        if Path::new(&log).try_exists()? {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "{} is there already, and would be taken for a log of the copy",
+                    Path::new(&log).display()
+                ),
+            ));
+        }
+    }
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)
+}
+
+/// Makes sure that a new file in the directory survives a power failure.
+fn sync_directory_of(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        let directory = match path.parent() {
+            Some(parent) if parent != Path::new("") => parent,
+            _ => Path::new("."),
+        };
+        match File::open(directory)?.sync_all() {
+            // Some file systems have no such operation.
+            Err(e)
+                if !matches!(
+                    e.kind(),
+                    io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
+                ) =>
+            {
+                return Err(e);
+            }
+            _ => {}
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
 }

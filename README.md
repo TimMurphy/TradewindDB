@@ -33,7 +33,7 @@ To type SQL at a prompt instead, start the shell on its own, and press Ctrl+D to
 cargo run -q --bin tradewind -- ports.tradewind
 ```
 
-Lines that start with a dot are commands of the shell: `.tables` and `.indexes` list what there is, `.schema` shows how it can be created, `.check` looks for damage, and `.help` lists the rest. With `--csv`, it prints only rows, as CSV.
+Lines that start with a dot are commands of the shell: `.tables` and `.indexes` list what there is, `.schema` shows how it can be created, `.check` looks for damage, `.backup` copies the database, `.compact` makes its file smaller, and `.help` lists the rest. With `--csv`, it prints only rows, as CSV.
 
 From Rust:
 
@@ -150,7 +150,7 @@ A database is one file. Give it a name that ends in `.tradewind`: any name works
 
 If one is still there afterwards, the last program didn't close the database properly. Open the database again to recover the changes, and **don't delete these log files or move the database without them**, or you will lose the changes.
 
-To back up a database, copy it while no program has it open and there are no log files. To restore a backup, first move away any log files: they belong to the version you are replacing.
+To back up a database, use `Database::back_up`, or `.backup copy.tradewind` in the shell. Others can go on using the database meanwhile. Copying the file yourself is only safe while no program has it open and there are no log files. To restore a backup, first move away any log files: they belong to the version you are replacing.
 
 `Database::check`, or `.check` in the shell, goes through the whole database and lists what is damaged, if anything is. An index that is can be built again with `REINDEX`. What else is damaged can't be repaired, but the rest can still be read.
 
@@ -159,7 +159,7 @@ To back up a database, copy it while no program has it open and there are no log
 - It is young software, so keep backups of anything that matters.
 - A text can have up to 1 GB. A row can take up at most 8,160 bytes without its large texts, which are compressed and stored separately, and a table can have up to 1,600 columns. The values of a key or an index can take up at most 1,000 bytes, and the name of a column with its default about 950, or half of that if the column is added later.
 - The changes of a transaction are held in memory until it ends. So are all pages of a table or an index while it is dropped.
-- A database file never gets smaller. The space of deleted rows is used again once a whole page is empty, or for changes to rows on the same page.
+- A database file only gets smaller with `Database::compact`, or `.compact` in the shell, which needs the database to itself. Otherwise, the space of deleted rows is used again once a whole page is empty, or for changes to rows on the same page.
 - Each commit waits for the disk. Sessions that commit at the same time share that wait, but a single one doesn't get faster.
 - The file format can still change. Databases made by the first version have to be recreated. Later ones are upgraded when they are opened, and older versions can't open them after that.
 

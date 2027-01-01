@@ -14,6 +14,9 @@ pub enum Error {
     /// Another version of TradewindDB, which can't share it with this one, has
     /// the file open.
     Locked,
+    /// Something else has the database open, in this program or another one, and the
+    /// request needs it alone.
+    InUse,
     /// Another transaction changed the same row or one with the same key,
     /// created or dropped something with the same name, or created an index
     /// that a row doesn't fit, so this one was undone. It has to be run again
@@ -68,6 +71,10 @@ impl fmt::Display for Error {
             Error::Locked => write!(
                 f,
                 "the database is open in another version of TradewindDB, which can't share it"
+            ),
+            Error::InUse => write!(
+                f,
+                "the database is open somewhere else, which has to be closed for this"
             ),
             Error::Conflict(m) => write!(f, "{m}; run the transaction again"),
             Error::Timeout => write!(
