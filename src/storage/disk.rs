@@ -231,7 +231,7 @@ pub fn read_at(file: &mut File, offset: u64, buffer: &mut [u8]) -> io::Result<()
 /// Lets the same people use a new file as the main one.
 pub fn share(file: &File, main: &File) {
     #[cfg(unix)]
-    share_like(file, main, false);
+    share_like(file, main, 0);
     #[cfg(not(unix))]
     let _ = (file, main);
 }
@@ -339,7 +339,11 @@ impl RealDisk {
         match new.open(&path) {
             Ok(file) => {
                 #[cfg(unix)]
-                share_like(&file, &self.main, false);
+                {
+                    // The compact copy takes the place of the main file.
+                    let is_copy = name == folder_file(FileId::Compact).0;
+                    share_like(&file, &self.main, if is_copy { 0 } else { 0o600 });
+                }
                 Ok(file)
             }
             // Another session was faster, or this is a link to nowhere.
@@ -484,8 +488,11 @@ fn retry(mut call: impl FnMut() -> io::Result<()>) -> io::Result<()> {
 ///
 /// The lock folder and the files in it are treated in the same way. Whoever
 /// may read the main file has to be able to enter the folder.
+///
+/// These get at least the permissions `least`. The main file can have been made read-only
+/// since it was opened, and its owner may still have to open the others again.
 #[cfg(unix)]
-fn share_like(log: &File, main: &File, is_folder: bool) {
+fn share_like(log: &File, main: &File, least: u32) {
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::fs::{MetadataExt, fchown};
     let (Ok(ours), Ok(theirs)) = (log.metadata(), main.metadata()) else {
@@ -497,8 +504,8 @@ fn share_like(log: &File, main: &File, is_folder: bool) {
     }
     if group_matches || fchown(log, None, Some(theirs.gid())).is_ok() {
         // If this fails, the log just stays private.
-        let mut mode = theirs.permissions().mode() & 0o777;
-        if is_folder {
+        let mut mode = (theirs.permissions().mode() & 0o777) | least;
+        if ours.is_dir() {
             mode |= (mode & 0o444) >> 2;
         }
         let _ = log.set_permissions(PermissionsExt::from_mode(mode));
@@ -605,7 +612,7 @@ impl Disk for RealDisk {
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
         let file = options.open(&self.log_file(log)?.path)?;
         #[cfg(unix)]
-        share_like(&file, &self.main, false);
+        share_like(&file, &self.main, 0o600);
         self.log_file(log)?.file = Some(file);
         Ok(())
     }
@@ -707,7 +714,7 @@ impl Disk for RealDisk {
                     if let Ok(folder) = File::open(&self.folder)
                         && is_at(&folder, &self.folder)
                     {
-                        share_like(&folder, &self.main, true);
+                        share_like(&folder, &self.main, 0o700);
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
@@ -865,6 +872,33 @@ mod tests {
     use super::*;
     use crate::interrupt::Interrupter;
     use crate::storage::claims::{Claims, Kind};
+
+    /// The others that have the database open could still need them.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_becomes_read_only_does_not_lock_its_owner_out() {
+        use std::os::unix::fs::PermissionsExt;
+        let name = format!("tradewind-fixed-{}.tradewind", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        let _ = fs::remove_file(&path);
+        let mut disk = RealDisk::open(&path).unwrap();
+        fs::set_permissions(&path, PermissionsExt::from_mode(0o444)).unwrap();
+        disk.open_folder().unwrap();
+        disk.lock(Lock::Gate, LockKind::Exclusive).unwrap();
+        disk.create_log(FileId::Log).unwrap();
+        disk.write(FileId::Compact, 0, b"a").unwrap();
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let found = [
+            mode(&disk.folder),
+            mode(&disk.folder.join(Lock::Gate.name())),
+            mode(&disk.log.path),
+            mode(&disk.folder.join(folder_file(FileId::Compact).0)),
+        ];
+        disk.remove_log(FileId::Log).unwrap();
+        fs::remove_dir_all(&disk.folder).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert_eq!(found, [0o755, 0o644, 0o644, 0o444]);
+    }
 
     /// Otherwise a session could overlook what others have claimed.
     #[cfg(unix)]

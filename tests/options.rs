@@ -2,6 +2,7 @@
 
 use std::io::ErrorKind;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use tradewinddb::{Database, Error, Options, QueryResult, Value};
@@ -229,6 +230,23 @@ fn files_that_cannot_be_written_are_read() {
     assert_eq!(count(&mut db), Value::Integer(1999));
 }
 
+/// That only matters to those who open it later.
+#[test]
+fn a_file_can_become_read_only_while_it_is_open() {
+    let folder = TempFolder::new("becomes");
+    let path = folder.file("a");
+    create(&path);
+    let mut writer = Database::open(&path).unwrap();
+    let mut reader = read_only().open(&path).unwrap();
+    set_writable(&path, false);
+    // This makes the log, which the other then has to open.
+    writer.execute("DELETE FROM t WHERE id = 5").unwrap();
+    assert_eq!(count(&mut reader), Value::Integer(1999));
+    writer.close().unwrap();
+    reader.close().unwrap();
+    set_writable(&path, true);
+}
+
 /// Somebody who can't write opens the database again and again, while others change and
 /// compact it.
 #[test]
@@ -243,12 +261,16 @@ fn readers_and_writers_take_turns() {
     if can_write_anyway(&path) {
         return;
     }
-    let end = Instant::now() + Duration::from_secs(1);
-    let (mut reads, mut writes) = (0, 0);
+    let start = Instant::now();
+    let (reads, writes) = (AtomicI64::new(0), AtomicI64::new(0));
+    // A busy computer can take longer until each has had a turn.
+    let goes_on = || {
+        let had_turns = reads.load(Relaxed) > 0 && writes.load(Relaxed) > 0;
+        start.elapsed() < Duration::from_secs(if had_turns { 1 } else { 60 })
+    };
     std::thread::scope(|scope| {
-        let writer = scope.spawn(|| {
-            let mut writes = 0;
-            while Instant::now() < end {
+        scope.spawn(|| {
+            while goes_on() {
                 set_writable(&path, true);
                 let db = Database::open(&path);
                 set_writable(&path, false);
@@ -263,12 +285,11 @@ fn readers_and_writers_take_turns() {
                     }
                 }
                 db.close().unwrap();
-                writes += 1;
+                writes.fetch_add(1, Relaxed);
             }
-            writes
         });
         let mut before = 2000;
-        while Instant::now() < end {
+        while goes_on() {
             let Ok(mut db) = read_only().open(&path) else {
                 continue;
             };
@@ -278,11 +299,11 @@ fn readers_and_writers_take_turns() {
             assert!(found <= before, "{found} after {before}");
             before = found;
             assert_eq!(db.check().unwrap(), []);
-            reads += 1;
+            reads.fetch_add(1, Relaxed);
         }
-        writes = writer.join().unwrap();
     });
-    assert!(reads > 0 && writes > 0, "{reads} {writes}");
+    let writes = writes.into_inner();
+    assert!(reads.into_inner() > 0 && writes > 0);
     set_writable(&path, true);
     let mut db = Database::open(&path).unwrap();
     assert_eq!(count(&mut db), Value::Integer(2000 - writes));
