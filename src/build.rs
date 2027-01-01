@@ -5,10 +5,11 @@
 //! one before has saved that the index goes: whoever commits keeps the part up to
 //! there up to date, and leaves the rest to the build.
 //!
-//! A table that isn't small is read twice:
+//! The entries of all rows in a snapshot are sorted first, unless the table is small. If
+//! they fit in memory, and nobody else has committed by the time that they are sorted, they
+//! are all that the index needs, and one commit adds them and finishes it. Otherwise:
 //!
-//! 1. The entries of all rows in a snapshot are sorted, in a temporary file if they
-//!    need it. Others can commit meanwhile.
+//! 1. They are sorted in a temporary file if they need it. Others can commit meanwhile.
 //! 2. They are added in that order. In any other order, each could need another page of
 //!    the index, which would have to be read and written again and again. Nobody looks at
 //!    the index yet, and it officially goes to no row at all.
@@ -27,6 +28,7 @@ use crate::catalog::{self, Build, Index, Table};
 use crate::error::{Error, Result};
 use crate::runs::{Queue, Sorted, Sorter};
 use crate::storage::btree::{self, Cursor};
+use crate::storage::entry;
 use crate::storage::large::Values;
 use crate::storage::pager::Pager;
 use crate::storage::row;
@@ -57,6 +59,9 @@ pub enum Step {
 
 /// What the build goes on with.
 enum Phase {
+    /// Adding the entries of a snapshot in one commit, if nobody else has made one
+    /// since.
+    Sorted(InMemory),
     /// Adding the entries of a snapshot in their order.
     Entries(Sorted, Before),
     /// Comparing the rows with those of the snapshot.
@@ -98,6 +103,10 @@ impl Progress {
             if cursor.next(pager)?.is_none() {
                 return Ok(());
             }
+        }
+        if let Some(entries) = InMemory::collect(pager, table, index, self.most)? {
+            self.phase = Phase::Sorted(entries);
+            return Ok(());
         }
         let mut sorter = Sorter::new(vec![(0, false)], None);
         let mut before = Before::default();
@@ -170,13 +179,24 @@ impl Progress {
         table: &Table,
         index: &Index,
     ) -> Result<std::result::Result<Option<Build>, Error>> {
+        if let Phase::Sorted(entries) = &self.phase {
+            if pager.view() == entries.view {
+                // The table is as it was, so the index has all that it should with these.
+                return Ok(match entries.add(pager, index)? {
+                    true => Ok(Some(Build::Finished)),
+                    false => Err(table.duplicate(index)),
+                });
+            }
+            self.phase = entries.keep(pager)?;
+        }
         let mut count = 0;
+        let mut last = None;
         if let Phase::Entries(entries, _) = &mut self.phase {
             while let Some(entry) = entries.next(pager)? {
                 let [Value::Blob(key), Value::Blob(value)] = &entry[..] else {
                     return Err(Error::corrupt("an entry was sorted wrongly"));
                 };
-                if !btree::insert_new(pager, index.root, &key.to_vec(), value)? {
+                if !btree::append_new(pager, index.root, &mut last, &key.to_vec(), value)? {
                     return Ok(Err(table.duplicate(index)));
                 }
                 count += 1;
@@ -252,6 +272,144 @@ impl Before {
     }
 }
 
+/// The entries of all rows in a snapshot, next to each other in memory, which takes much
+/// less time than a row for each.
+struct InMemory {
+    /// The key and the value of each.
+    bytes: Vec<u8>,
+    places: Vec<Place>,
+    /// The commit that they are from.
+    view: u64,
+}
+
+/// Where an entry is.
+#[derive(Clone, Copy)]
+struct Place {
+    /// The first bytes of the key in which keys differ, as a number that is in the
+    /// order of the keys as far as it goes. Most comparisons need nothing else.
+    first: u64,
+    start: u32,
+    key: u16,
+    value: u16,
+}
+
+impl InMemory {
+    /// Reads the table, and sorts the entries. Returns nothing if they don't fit in
+    /// memory, or are more than `most`.
+    fn collect(
+        pager: &mut Pager,
+        table: &Table,
+        index: &Index,
+        most: usize,
+    ) -> Result<Option<InMemory>> {
+        let view = pager.view();
+        let (mut bytes, mut places) = (Vec::new(), Vec::<Place>::new());
+        let mut entries = Entries::from(pager, table, index, 0)?;
+        let (mut row, mut moved) = (Vec::new(), Vec::new());
+        while let Some(id) = entries.next_row(pager, &mut row, &mut moved)? {
+            let start = bytes.len();
+            let key = index.entry_into(&row, id, &mut bytes)?;
+            let used = bytes.len() + size_of_val(&places[..]);
+            if places.len() >= most || used > pager.memory() || used > u32::MAX as usize {
+                return Ok(None);
+            }
+            places.push(Place {
+                first: 0,
+                start: start as u32,
+                key: key as u16,
+                value: (bytes.len() - start - key) as u16,
+            });
+        }
+        let mut entries = InMemory {
+            bytes,
+            places,
+            view,
+        };
+        entries.sort();
+        Ok(Some(entries))
+    }
+
+    fn key(&self, place: &Place) -> &[u8] {
+        let start = place.start as usize;
+        &self.bytes[start..start + usize::from(place.key)]
+    }
+
+    fn value(&self, place: &Place) -> &[u8] {
+        let start = place.start as usize + usize::from(place.key);
+        &self.bytes[start..start + usize::from(place.value)]
+    }
+
+    fn sort(&mut self) {
+        let Some(one) = self.places.first() else {
+            return;
+        };
+        // The keys of whole numbers, for example, are the same in most of their bytes. The
+        // first bytes in which keys differ say as much about their order as all before
+        // them, as far as every key goes.
+        let one = self.key(one);
+        let mut differs = vec![false; one.len()];
+        for place in &self.places {
+            let key = self.key(place);
+            differs.truncate(key.len());
+            for ((differs, a), b) in differs.iter_mut().zip(key).zip(one) {
+                *differs |= a != b;
+            }
+        }
+        let differing = (0..differs.len()).filter(|&at| differs[at]);
+        let differing: Vec<usize> = differing.take(size_of::<u64>()).collect();
+        let mut places = std::mem::take(&mut self.places);
+        for place in &mut places {
+            let key = self.key(place);
+            let first = differing
+                .iter()
+                .fold(0, |first, &at| first << 8 | u64::from(key[at]));
+            place.first = first;
+        }
+        places.sort_unstable_by(|a, b| {
+            let ordering = a.first.cmp(&b.first);
+            ordering.then_with(|| self.key(a).cmp(self.key(b)))
+        });
+        self.places = places;
+    }
+
+    /// Adds them to the index, which has to be empty. Returns whether all keys are
+    /// different.
+    fn add(&self, pager: &mut Pager, index: &Index) -> Result<bool> {
+        let entries = self.places.iter();
+        let entries = entries.map(|place| (self.key(place), self.value(place)));
+        btree::append_all(pager, index.root, entries)
+    }
+
+    /// Makes them what a build that takes many commits goes by.
+    fn keep(&self, pager: &mut Pager) -> Result<Phase> {
+        let mut ids = Vec::with_capacity(self.places.len());
+        for place in &self.places {
+            ids.push((entry::row_id(self.key(place), self.value(place))?, place));
+        }
+        ids.sort_unstable_by_key(|(id, _)| *id);
+        let mut before = Before::default();
+        for (id, place) in ids {
+            let id = Value::Integer(id.cast_signed());
+            before
+                .rows
+                .push(pager, vec![id, Value::from(self.key(place))])?;
+        }
+        before.rows.finish(pager)?;
+        before.advance(pager)?;
+        let entries = self.places.iter().map(|place| {
+            vec![
+                Value::from(self.key(place).to_vec()),
+                Value::from(self.value(place).to_vec()),
+            ]
+        });
+        let entries: Vec<_> = entries.collect();
+        Ok(Phase::Entries(
+            Sorted::InMemory(entries.into_iter()),
+            before,
+        ))
+    }
+}
+
 type Entry = (Vec<u8>, Vec<u8>);
 
 /// Reads the rows of a table, and makes their entries.
@@ -281,6 +439,30 @@ impl<'t> Entries<'t> {
             },
             cursor: Cursor::at(pager, table.root, &first)?,
         })
+    }
+
+    /// Puts the values of the next row that the index needs into `row`, and returns its
+    /// id.
+    fn next_row(
+        &mut self,
+        pager: &mut Pager,
+        row: &mut Vec<Value>,
+        moved: &mut row::Moved,
+    ) -> Result<Option<u64>> {
+        let Some((id, bytes)) = self.cursor.next(pager)? else {
+            return Ok(None);
+        };
+        let columns = &self.columns;
+        match row::moved_row(bytes)? {
+            Some(reference) => {
+                let bytes = self.values.read(pager, reference)?;
+                row::decode_some_into(&bytes, columns, row, moved)?;
+            }
+            None => row::decode_some_into(bytes, columns, row, moved)?,
+        }
+        self.values.fill(pager, row, moved.drain(..))?;
+        self.table.complete(row, columns)?;
+        Ok(Some(id))
     }
 
     /// The id and the entry of the next row. The inner error is for one that doesn't fit.

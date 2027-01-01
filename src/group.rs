@@ -1,11 +1,11 @@
 //! Finds rows that are the same, and summarizes groups of them.
 
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
 
 use crate::decimal::{MAX_DIGITS, Sum};
 use crate::error::{Error, Result};
-use crate::expr;
+use crate::expr::{self, Runner};
+use crate::hash::{FastMap, FastSet};
 use crate::nested;
 use crate::number;
 use crate::query::{Plan, Row, Source};
@@ -20,7 +20,7 @@ pub const ENTRY: usize = 16;
 /// Leaves out rows that were there before. `NULL`s count as the same.
 #[derive(Default)]
 pub struct Distinct {
-    seen: HashSet<Row>,
+    seen: FastSet<Row>,
     /// How much memory these take up.
     used: usize,
     /// Rows that weren't among these when there was no more space.
@@ -55,7 +55,7 @@ impl Distinct {
                     return Ok(Some(row));
                 }
             }
-            self.seen = HashSet::new();
+            self.seen = FastSet::default();
             self.used = 0;
             match self.parts.next(pager)? {
                 Some(part) => self.part = part,
@@ -77,8 +77,16 @@ pub struct Groups {
     keys: Vec<Expr<usize>>,
     aggregates: Vec<Aggregate<usize>>,
     /// The place of each group in `totals`.
-    places: HashMap<Row, usize>,
+    places: FastMap<Row, usize>,
     totals: Vec<Vec<Total>>,
+    /// For each of them, where its first row was among all rows, if that is known.
+    firsts: Vec<u64>,
+    /// Whether any aggregate needs its values without duplicates.
+    has_distinct: bool,
+    /// Whether these are for a part of the rows, to be put together with others.
+    is_part: bool,
+    /// The keys of the last row.
+    key: Row,
     /// How much memory all of this takes up.
     used: usize,
     /// Rows of groups that weren't there when there was no more space.
@@ -91,9 +99,13 @@ pub struct Groups {
 impl Groups {
     pub fn new(keys: Vec<Expr<usize>>, aggregates: Vec<Aggregate<usize>>) -> Groups {
         let mut groups = Groups {
+            has_distinct: aggregates.iter().any(is_distinct),
+            is_part: false,
+            key: Row::new(),
+            firsts: Vec::new(),
             keys,
             aggregates,
-            places: HashMap::new(),
+            places: FastMap::default(),
             totals: Vec::new(),
             used: 0,
             parts: Parts::default(),
@@ -101,7 +113,7 @@ impl Groups {
             done: Vec::new().into_iter(),
         };
         if groups.keys.is_empty() {
-            groups.start(Vec::new());
+            groups.start(Vec::new(), 0);
         }
         groups
     }
@@ -116,16 +128,140 @@ impl Groups {
         nested::explain(self.keys.iter().chain(operands), source, plan)
     }
 
-    fn start(&mut self, keys: Row) -> usize {
+    fn start(&mut self, keys: Row, first: u64) -> usize {
         self.used += size(&keys) + ENTRY + self.aggregates.len() * size_of::<Total>();
         self.places.insert(keys, self.totals.len());
         let totals = self.aggregates.iter().map(Total::new);
         self.totals.push(totals.collect());
+        self.firsts.push(first);
         self.totals.len() - 1
     }
 
     /// Adds a row of the query.
     pub fn push(&mut self, source: &mut Source, row: &[Value]) -> Result<()> {
+        let memory = source.pager.memory();
+        if self.has_distinct || !self.push_quickly(source, row, memory, 0)? {
+            return self.push_changed(source, row);
+        }
+        Ok(())
+    }
+
+    /// Whether this can summarize parts of a table by themselves, with
+    /// [`Groups::push_quickly`], to put them together afterwards.
+    pub fn can_be_divided(&self) -> bool {
+        let operands = self.aggregates.iter().flat_map(|a| &a.operand);
+        !self.has_distinct && !self.keys.iter().chain(operands).any(nested::has_subquery)
+    }
+
+    /// Other groups for the same rows, which have nothing yet.
+    pub fn another(&self) -> Groups {
+        let mut groups = Groups::new(self.keys.clone(), self.aggregates.clone());
+        groups.is_part = true;
+        groups
+    }
+
+    /// Adds a row of the query if no aggregate needs it to be changed first, and if it
+    /// belongs to a group that is there already, or there is space for another. Otherwise
+    /// returns `false`. `first` says where the row is among all of them, if it isn't the
+    /// order of the calls that does.
+    ///
+    /// Nearly every row belongs to a group that is there already, and is added to it
+    /// without being changed and copied first.
+    pub fn push_quickly(
+        &mut self,
+        runner: &mut dyn Runner,
+        row: &[Value],
+        memory: usize,
+        first: u64,
+    ) -> Result<bool> {
+        let mut key = std::mem::take(&mut self.key);
+        key.clear();
+        for expr in &self.keys {
+            key.push(expr::evaluate(expr, row, runner)?);
+        }
+        let place = match self.keys.is_empty() {
+            true => Some(0),
+            false => self.places.get(&key[..]).copied(),
+        };
+        let place = match place {
+            Some(place) => place,
+            None if self.used > memory => {
+                self.key = key;
+                return Ok(false);
+            }
+            None => self.start(key.clone(), first),
+        };
+        self.key = key;
+        let totals = &mut self.totals[place];
+        for (aggregate, total) in self.aggregates.iter().zip(totals) {
+            match &aggregate.operand {
+                Some(operand) => self.used += total.add(expr::evaluate(operand, row, runner)?),
+                None => total.count += 1,
+            }
+            // There is no use in going on with what can't be put together.
+            if self.is_part && !total.can_merge(aggregate.function) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Adds what others have found of the same rows, each for a part of them. Returns
+    /// `false`, and is left as it was, if their totals can't be put together.
+    pub fn merge(&mut self, parts: Vec<Groups>) -> bool {
+        let groups = parts.iter().flat_map(|part| part.totals.iter());
+        let can_merge = |totals: &Vec<Total>| {
+            let functions = self.aggregates.iter().map(|aggregate| aggregate.function);
+            totals
+                .iter()
+                .zip(functions)
+                .all(|(total, function)| total.can_merge(function))
+        };
+        if !self.totals.iter().chain(groups).all(can_merge) {
+            return false;
+        }
+        // Each group with where its first row is, so that they end up in the order in
+        // which one reader alone would have found them.
+        let mut groups: Vec<(u64, Row, Vec<Total>)> = Vec::new();
+        let mut places: FastMap<Row, usize> = FastMap::default();
+        for mut part in parts {
+            let mut keys = vec![Row::new(); part.totals.len()];
+            for (key, place) in part.places.drain() {
+                keys[place] = key;
+            }
+            let found = keys.into_iter().zip(part.totals).zip(part.firsts);
+            for ((key, totals), first) in found {
+                match places.get(&key) {
+                    Some(&place) => {
+                        let group = &mut groups[place];
+                        group.0 = group.0.min(first);
+                        for (total, other) in group.2.iter_mut().zip(totals) {
+                            total.merge(other);
+                        }
+                    }
+                    None => {
+                        places.insert(key.clone(), groups.len());
+                        groups.push((first, key, totals));
+                    }
+                }
+            }
+        }
+        groups.sort_by_key(|group| group.0);
+        for (first, key, totals) in groups {
+            let place = match self.keys.is_empty() {
+                true => Some(0),
+                false => self.places.get(&key).copied(),
+            };
+            let place = place.unwrap_or_else(|| self.start(key, first));
+            for (total, other) in self.totals[place].iter_mut().zip(totals) {
+                self.used += total.merge(other);
+            }
+        }
+        true
+    }
+
+    /// Adds a row of the query after changing it to what the groups need of it.
+    fn push_changed(&mut self, source: &mut Source, row: &[Value]) -> Result<()> {
         let mut changed = Vec::with_capacity(self.keys.len() + 1 + self.aggregates.len());
         for key in &self.keys {
             changed.push(expr::evaluate(key, row, source)?);
@@ -166,7 +302,7 @@ impl Groups {
             None if self.used > pager.memory() => {
                 return self.parts.push(pager, &row[..count], &row);
             }
-            None => self.start(row[..count].to_vec()),
+            None => self.start(row[..count].to_vec(), 0),
         };
         let totals = &mut self.totals[place];
         if let Value::Integer(number) = row[count] {
@@ -198,6 +334,7 @@ impl Groups {
         for (keys, place) in std::mem::take(&mut self.places) {
             groups[place] = keys;
         }
+        self.firsts.clear();
         for (group, totals) in groups.iter_mut().zip(std::mem::take(&mut self.totals)) {
             for (aggregate, total) in self.aggregates.iter().zip(totals) {
                 group.push(total.finish(aggregate.function)?);
@@ -264,6 +401,30 @@ impl Total {
                 Summary::Avg | Summary::Count | Summary::Sum => None,
             },
         }
+    }
+
+    /// Whether [`Total::merge`] gives the same as adding all values to one total. Sums of
+    /// `REAL` depend on the order, and those of `DECIMAL` are left to one reader. If only
+    /// the number of values or the smallest or largest is wanted, their type doesn't matter.
+    fn can_merge(&self, function: Summary) -> bool {
+        let needs_sum = matches!(function, Summary::Avg | Summary::Sum);
+        !needs_sum || self.real.is_none() && self.decimal.is_none()
+    }
+
+    /// Adds what another total has found. Returns how much more memory this takes up now.
+    fn merge(&mut self, other: Total) -> usize {
+        self.count += other.count;
+        self.sum += other.sum;
+        if let (Some((wanted, extreme)), Some((_, value))) = (&mut self.extreme, other.extreme)
+            && value != Value::Null
+            && (*extreme == Value::Null || value.sort_cmp(extreme) == *wanted)
+        {
+            let size = runs::content_size;
+            let more = size(&value).saturating_sub(size(extreme));
+            *extreme = value;
+            return more;
+        }
+        0
     }
 
     /// Returns how much more memory this takes up now.

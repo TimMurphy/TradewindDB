@@ -4,6 +4,8 @@
 //! A tree is identified by its root page, which never moves. An index gets another tree
 //! when it is built again.
 
+use std::sync::Arc;
+
 use super::check::Pages;
 use super::node;
 pub use super::node::Key;
@@ -115,6 +117,84 @@ pub fn insert_new<K: Key>(pager: &mut Pager, root: PageNo, key: &K, value: &[u8]
         put(pager, root, path, leaf, index, key, value)?;
     }
     Ok(!found)
+}
+
+/// Like [`insert_new`], for entries that come in the order of their keys. `last` is where
+/// this keeps the last leaf of the tree between calls, and has to be empty when
+/// something else may have changed the tree. An entry that belongs at the very end goes
+/// there without looking for its place from the root.
+pub fn append_new<K: Key>(
+    pager: &mut Pager,
+    root: PageNo,
+    last: &mut Option<PageNo>,
+    key: &K,
+    value: &[u8],
+) -> Result<bool> {
+    if let Some(leaf) = *last {
+        let page = pager.page(leaf)?;
+        let count = node::count(page)?;
+        if count > 0
+            && node::kind(page)? == K::LEAF
+            && node::link(page) == 0
+            && key.compare(&node::cell_in::<K>(page, count - 1)?.0).is_gt()
+        {
+            key.check_size(value)?;
+            if node::insert(pager.page_mut(leaf)?, count, key, value)? {
+                return Ok(true);
+            }
+        }
+    }
+    let added = insert_new(pager, root, key, value)?;
+    *last = Some(descend::<K>(pager, root, &mut Vec::new(), node::count)?);
+    Ok(added)
+}
+
+/// Adds entries that come in the order of their keys to an index whose keys are all
+/// less. Returns whether all of them were new. This fills one leaf after the other,
+/// without looking for the place of each entry.
+pub fn append_all<'e>(
+    pager: &mut Pager,
+    root: PageNo,
+    entries: impl IntoIterator<Item = (&'e [u8], &'e [u8])>,
+) -> Result<bool> {
+    let mut entries = entries.into_iter();
+    let (mut last, mut key) = (None, Vec::new());
+    let mut next = entries.next();
+    while let Some((mut previous, value)) = next {
+        key.set(previous);
+        // This finds the last leaf, and makes a new one when it is full.
+        if !append_new(pager, root, &mut last, &key, value)? {
+            return Ok(false);
+        }
+        let Some(leaf) = last else {
+            return Err(Error::corrupt("a tree has no last leaf"));
+        };
+        let page = pager.page_mut(leaf)?;
+        let mut count = node::count(page)?;
+        // It may have belonged before other entries, and then the next one may too.
+        if count == 0 || node::cell_in::<Vec<u8>>(page, count - 1)?.0 != previous {
+            next = entries.next();
+            continue;
+        }
+        loop {
+            next = entries.next();
+            let Some((bytes, value)) = next else {
+                break;
+            };
+            // One that isn't greater is for the careful way to look at.
+            if bytes <= previous {
+                break;
+            }
+            key.set(bytes);
+            key.check_size(value)?;
+            if !node::insert(page, count, &key, value)? {
+                break;
+            }
+            count += 1;
+            previous = bytes;
+        }
+    }
+    Ok(true)
 }
 
 /// Changes the value of an entry, which must be in the tree.
@@ -272,6 +352,19 @@ fn split<K: Key>(
     let kind = node::kind(page)?;
     let link = node::link(page);
     let count = node::count(page)?;
+    if index == count && count > 0 && kind == K::LEAF {
+        // Keys that arrive in ascending order always land at the end. Leaving the
+        // page as it is then packs the tree tightly, and takes little time.
+        let separator = K::to_owned(node::cell::<K>(page, count - 1)?.0);
+        let right = pager.allocate()?;
+        node::set_link(pager.page_mut(no)?, right);
+        let page = pager.page_mut(right)?;
+        node::init(page, kind, link);
+        if !node::insert(page, 0, &key, &payload)? {
+            return Err(Error::corrupt("a page's cells overlap"));
+        }
+        return Ok(Split { separator, right });
+    }
     let mut cells = Vec::with_capacity(count + 1);
     for i in 0..count {
         let (key, payload) = node::cell::<K>(page, i)?;
@@ -284,8 +377,7 @@ fn split<K: Key>(
         return Err(Error::corrupt("a full page has too few cells"));
     }
 
-    // Keys that arrive in ascending order always land at the end. Leaving the
-    // left page full then packs the tree tightly.
+    // The same goes for the pages above the leaves.
     let middle = if appending {
         cells.len() - 2
     } else {
@@ -349,8 +441,14 @@ fn grow<K: Key>(pager: &mut Pager, root: PageNo, split: &Split<K>) -> Result<()>
 
 /// Reads a tree's entries in key order, or in the opposite one, but only one of
 /// these.
+///
+/// It keeps the leaf that it is in, so that it only asks for a page when it gets to the next
+/// one. What it returns is therefore its own, and stays as it was even if the page is
+/// changed.
 pub struct Cursor<K> {
     leaf: PageNo,
+    /// The leaf, and how many entries it has, once it has been read.
+    page: Option<(Arc<Page>, usize)>,
     /// The steps from the root to the leaf.
     path: Vec<Step>,
     /// The index in the leaf of the next entry.
@@ -359,15 +457,20 @@ pub struct Cursor<K> {
 }
 
 impl<K: Key> Cursor<K> {
+    fn from(leaf: PageNo, path: Vec<Step>, index: usize) -> Cursor<K> {
+        Cursor {
+            leaf,
+            page: None,
+            path,
+            index,
+            last_key: None,
+        }
+    }
+
     pub fn new(pager: &mut Pager, root: PageNo) -> Result<Cursor<K>> {
         let mut path = Vec::new();
         let leaf = descend::<K>(pager, root, &mut path, |_| Ok(0))?;
-        Ok(Cursor {
-            leaf,
-            path,
-            index: 0,
-            last_key: None,
-        })
+        Ok(Cursor::from(leaf, path, 0))
     }
 
     /// Starts at the first entry whose key isn't less than `key`.
@@ -375,12 +478,7 @@ impl<K: Key> Cursor<K> {
         let mut path = Vec::new();
         // If that is in the next leaf, `next` goes there.
         let (leaf, index, _) = find(pager, root, key, &mut path)?;
-        Ok(Cursor {
-            leaf,
-            path,
-            index,
-            last_key: None,
-        })
+        Ok(Cursor::from(leaf, path, index))
     }
 
     /// Starts after the last entry whose key is less than `key`, or after the
@@ -397,41 +495,49 @@ impl<K: Key> Cursor<K> {
                 (leaf, node::count(pager.page(leaf)?)?)
             }
         };
-        Ok(Cursor {
-            leaf,
-            path,
-            index,
-            last_key: None,
-        })
+        Ok(Cursor::from(leaf, path, index))
+    }
+
+    /// The leaf that this is in, and how many entries it has.
+    fn load(&mut self, pager: &mut Pager) -> Result<usize> {
+        if let Some((_, count)) = &self.page {
+            return Ok(*count);
+        }
+        let page = pager.shared(self.leaf)?;
+        let count = node::count(&page)?;
+        self.page = Some((page, count));
+        Ok(count)
     }
 
     /// Returns the entry before the last one. The tree must not have changed
     /// since the cursor was made.
-    pub fn previous<'p>(&mut self, pager: &'p mut Pager) -> Result<Option<(K::Ref<'p>, &'p [u8])>> {
+    pub fn previous(&mut self, pager: &mut Pager) -> Result<Option<(K::Ref<'_>, &[u8])>> {
         while self.index == 0 {
             let Some(previous) = self.previous_leaf(pager)? else {
                 return Ok(None);
             };
-            let page = pager.page(previous)?;
-            if node::link(page) != self.leaf {
+            let page = pager.shared(previous)?;
+            if node::link(&page) != self.leaf {
                 return Err(Error::corrupt("a leaf has the wrong link"));
             }
-            self.index = node::count(page)?;
+            self.index = node::count(&page)?;
             if self.index == 0 {
                 return Err(Error::corrupt("a leaf is empty"));
             }
             self.leaf = previous;
+            self.page = Some((page, self.index));
         }
+        self.load(pager)?;
         self.index -= 1;
-        let (key, value) = node::cell::<K>(pager.page(self.leaf)?, self.index)?;
-        if self
-            .last_key
-            .as_ref()
-            .is_some_and(|last| last.compare(&key).is_le())
-        {
-            return Err(Error::corrupt("keys are out of order"));
+        let (page, _) = self.page.as_ref().expect("the leaf has been read");
+        let (key, value) = node::cell::<K>(page, self.index)?;
+        match &mut self.last_key {
+            Some(last) if last.compare(&key).is_le() => {
+                return Err(Error::corrupt("keys are out of order"));
+            }
+            Some(last) => last.set(key),
+            None => self.last_key = Some(K::to_owned(key)),
         }
-        self.last_key = Some(K::to_owned(key));
         Ok(Some((key, value)))
     }
 
@@ -449,39 +555,81 @@ impl<K: Key> Cursor<K> {
         Ok(None)
     }
 
-    /// Returns the next entry. The tree must not have changed since the
-    /// cursor was made.
-    pub fn next<'p>(&mut self, pager: &'p mut Pager) -> Result<Option<(K::Ref<'p>, &'p [u8])>> {
-        while self.index == node::count(pager.page(self.leaf)?)? {
+    /// Goes to the start of the next leaf, if the rest of this one has been read. Returns
+    /// `false` at the end of the tree.
+    fn go_on(&mut self, pager: &mut Pager) -> Result<bool> {
+        while self.index == self.load(pager)? {
             // Only a tree with no entries has an empty leaf.
             if self.index == 0 && !self.path.is_empty() {
                 return Err(Error::corrupt("a leaf is empty"));
             }
             // The link alone would do in an undamaged file. Checking it
             // against the interior pages makes sure that no leaf is missed.
-            let link = node::link(pager.page(self.leaf)?);
+            let link = match &self.page {
+                Some((page, _)) => node::link(page),
+                None => 0,
+            };
             let next = self.next_leaf(pager)?;
             if link != next.unwrap_or(0) {
                 return Err(Error::corrupt("a leaf has the wrong link"));
             }
             let Some(next) = next else {
-                return Ok(None);
+                return Ok(false);
             };
             self.leaf = next;
+            self.page = None;
             self.index = 0;
         }
-        let (key, value) = node::cell::<K>(pager.page(self.leaf)?, self.index)?;
+        Ok(true)
+    }
+
+    /// Makes sure that `key` comes after the last one, and remembers it.
+    fn follow(last_key: &mut Option<K>, key: K::Ref<'_>) -> Result<()> {
         // This also rules out endless loops among damaged pages.
-        if self
-            .last_key
-            .as_ref()
-            .is_some_and(|last| last.compare(&key).is_ge())
-        {
-            return Err(Error::corrupt("keys are out of order"));
+        match last_key {
+            Some(last) if last.compare(&key).is_ge() => {
+                return Err(Error::corrupt("keys are out of order"));
+            }
+            Some(last) => last.set(key),
+            None => *last_key = Some(K::to_owned(key)),
         }
+        Ok(())
+    }
+
+    /// Returns the next entry. The tree must not have changed since the
+    /// cursor was made.
+    pub fn next(&mut self, pager: &mut Pager) -> Result<Option<(K::Ref<'_>, &[u8])>> {
+        if !self.go_on(pager)? {
+            return Ok(None);
+        }
+        let (page, _) = self.page.as_ref().expect("the leaf has been read");
+        let (key, value) = node::cell_in::<K>(page, self.index)?;
+        Cursor::follow(&mut self.last_key, key)?;
         self.index += 1;
-        self.last_key = Some(K::to_owned(key));
         Ok(Some((key, value)))
+    }
+
+    /// Returns all entries that are left in a leaf at once, as its page and the indexes of
+    /// the entries, and goes on to the next leaf. For those who go through the entries of
+    /// many pages at the same time. They have to check the order of the keys in a page
+    /// themselves.
+    pub fn next_leaf_entries(
+        &mut self,
+        pager: &mut Pager,
+    ) -> Result<Option<(Arc<Page>, std::ops::Range<usize>)>> {
+        if !self.go_on(pager)? {
+            return Ok(None);
+        }
+        let (page, count) = self.page.as_ref().expect("the leaf has been read");
+        let first = node::cell_in::<K>(page, self.index)?.0;
+        Cursor::follow(&mut self.last_key, first)?;
+        let last = node::cell_in::<K>(page, count - 1)?.0;
+        if *count - 1 > self.index {
+            Cursor::follow(&mut self.last_key, last)?;
+        }
+        let entries = self.index..*count;
+        self.index = *count;
+        Ok(Some((page.clone(), entries)))
     }
 
     /// Finds the leaf after the current one through the interior pages, and
@@ -723,6 +871,67 @@ pub mod tests {
         free_and_use::<u64>();
         free_and_use::<Vec<u8>>();
         free_and_use::<Piece>();
+    }
+
+    /// Entries that come in order fill one leaf after the other, and the rest still finds
+    /// its place.
+    #[test]
+    fn sorted_entries_are_appended() {
+        let mut pager = Pager::open(Box::new(SimDisk::new())).unwrap();
+        let root = create::<Vec<u8>>(&mut pager).unwrap();
+        pager.set_catalog_root(root);
+        let numbers = (0..6000).filter(|number| number % 7 != 3);
+        let expected: BTreeMap<Vec<u8>, Vec<u8>> = numbers
+            .map(|number| (Vec::<u8>::from_number(number), vec![number as u8; 8]))
+            .collect();
+        let entries = |expected: &BTreeMap<Vec<u8>, Vec<u8>>| {
+            let entries = expected
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone()));
+            entries.collect::<Vec<_>>()
+        };
+        let all = entries(&expected);
+        fn borrowed(entries: &[(Vec<u8>, Vec<u8>)]) -> Vec<(&[u8], &[u8])> {
+            let entries = entries.iter().map(|(key, value)| (&key[..], &value[..]));
+            entries.collect()
+        }
+        let (first, second) = all.split_at(4000);
+        assert!(append_all(&mut pager, root, borrowed(first)).unwrap());
+        assert!(append_all(&mut pager, root, borrowed(second)).unwrap());
+        let pages = check_pages::<Vec<u8>>(&mut pager, root);
+        assert!(contents(&mut pager, root) == expected);
+
+        // The same entries one by one take no more pages than that.
+        let other = create::<Vec<u8>>(&mut pager).unwrap();
+        let mut last = None;
+        for (key, value) in &all {
+            assert!(append_new(&mut pager, other, &mut last, key, value).unwrap());
+        }
+        assert!(contents(&mut pager, other) == expected);
+        let mut used = BTreeSet::new();
+        add_pages::<Vec<u8>>(&mut pager, other, &mut used).unwrap();
+        assert_eq!(used.len(), pages);
+
+        // Some that belong between the others, in any order, and then one that is there.
+        let mut expected = expected;
+        let between: Vec<_> = [5995, 3, 2999, 10, 6500]
+            .map(|number: u64| (Vec::<u8>::from_number(number), vec![1; 8]))
+            .into();
+        assert!(append_all(&mut pager, root, borrowed(&between)).unwrap());
+        expected.extend(between);
+        assert!(contents(&mut pager, root) == expected);
+        let again = [
+            all[5000].clone(),
+            (Vec::<u8>::from_number(7000), vec![2; 8]),
+        ];
+        assert!(!append_all(&mut pager, root, borrowed(&again)).unwrap());
+        let one = (Vec::<u8>::from_number(7000), vec![2; 8]);
+        assert!(append_all(&mut pager, root, borrowed(std::slice::from_ref(&one))).unwrap());
+        assert!(!append_new(&mut pager, root, &mut None, &one.0, &one.1).unwrap());
+        expected.extend([one]);
+        assert!(contents(&mut pager, root) == expected);
+        add_pages::<Vec<u8>>(&mut pager, root, &mut used).unwrap();
+        check_free_pages(&mut pager, &used).unwrap();
     }
 
     #[test]

@@ -489,7 +489,42 @@ pub fn is_constant(expr: &Expr<usize>) -> bool {
 /// Evaluates a bound expression for a row, which must have the columns that
 /// the expression was bound to.
 pub fn evaluate(expr: &Expr<usize>, row: &[Value], runner: &mut dyn Runner) -> Result<Value> {
+    if let Expr::Calculate(..) = expr
+        && let Some(number) = whole(expr, row)
+    {
+        return Ok(Value::Integer(number));
+    }
     value(expr, row, runner).map(Cow::into_owned)
+}
+
+/// The value of an expression that only calculates with whole numbers of a row, which is
+/// by far the most common kind, and takes much less time like this. Returns `None` for
+/// anything else, also for what fails or is `NULL`, which the caller then finds out in the
+/// usual way.
+fn whole(expr: &Expr<usize>, row: &[Value]) -> Option<i64> {
+    match expr {
+        Expr::Column(index) => match row.get(*index)? {
+            Value::Integer(number) => Some(*number),
+            _ => None,
+        },
+        Expr::Literal(Exact(Value::Integer(number))) => Some(*number),
+        Expr::Calculate(first, rest) => {
+            let mut result = whole(first, row)?;
+            for (operator, operand) in rest {
+                let operand = whole(operand, row)?;
+                result = match operator {
+                    Operator::Add => result.checked_add(operand)?,
+                    Operator::Subtract => result.checked_sub(operand)?,
+                    Operator::Multiply => result.checked_mul(operand)?,
+                    Operator::Divide if operand != 0 => result.checked_div(operand)?,
+                    Operator::Remainder if operand != 0 => result.wrapping_rem(operand),
+                    _ => return None,
+                };
+            }
+            Some(result)
+        }
+        _ => None,
+    }
 }
 
 /// Like [`evaluate`], but doesn't copy values that are there already.
@@ -1015,6 +1050,12 @@ pub fn truth(expr: &Expr<usize>, row: &[Value], runner: &mut dyn Runner) -> Resu
 /// that is unknown, which makes no difference for rows that are kept only then.
 pub fn is_true(expr: &Expr<usize>, row: &[Value], runner: &mut dyn Runner) -> Result<bool> {
     let Expr::And(terms) = expr else {
+        if let Expr::Compare(op, left, right) = expr
+            && let Some(left) = whole(left, row)
+            && let Some(right) = whole(right, row)
+        {
+            return Ok(matches(*op, left.cmp(&right)));
+        }
         return Ok(truth(expr, row, runner)? == Some(true));
     };
     for term in terms {

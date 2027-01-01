@@ -40,8 +40,10 @@
 //! what an earlier log might have left in the same place on the disk.
 
 use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
 use std::io;
 
+use super::cache::PageHasher;
 use super::checksum::crc32c;
 use super::disk::{Disk, FileId, LOGS};
 use super::pager::{Header as MainHeader, PAGE_SIZE, Page, PageNo, random};
@@ -59,6 +61,10 @@ const FRAME: usize = FRAME_HEADER + PAGE_SIZE;
 const MIN_GROWTH: u64 = 8 * FRAME as u64;
 const MAX_GROWTH: u64 = 1024 * 1024;
 
+/// How many frames of a commit to write at once. Few in the tests, so that small commits
+/// are interrupted between them too.
+const AT_ONCE: usize = if cfg!(test) { 2 } else { 64 };
+
 pub struct Wal {
     /// The newest state that this session knows of.
     state: State,
@@ -66,7 +72,7 @@ pub struct Wal {
     /// it has been read.
     read: [(u64, u64); 2],
     /// Where the versions of each page are, oldest first.
-    pages: HashMap<PageNo, Vec<Version>>,
+    pages: HashMap<PageNo, Vec<Version>, BuildHasherDefault<PageHasher>>,
 }
 
 /// A version of a page in a log.
@@ -153,7 +159,7 @@ impl Wal {
         Wal {
             state: State::default(),
             read: [(0, 0); 2],
-            pages: HashMap::new(),
+            pages: HashMap::default(),
         }
     }
 
@@ -632,7 +638,8 @@ fn write_commit(
     let started = log.status == LogStatus::InUse;
     let start = if started { log.length } else { HEADER as u64 };
     let end = start + (pages.len() * FRAME) as u64;
-    if end > log.file_length {
+    // Only a sync is faster for it.
+    if end > log.file_length && disk.waits() {
         grow(disk, file, log, end);
     }
 
@@ -662,6 +669,8 @@ fn write_commit(
     }
 
     let commit = state.last_commit + 1;
+    // Many frames are written at once, which takes less time than one after the other.
+    let mut bytes = Vec::with_capacity(pages.len().min(AT_ONCE) * FRAME);
     for (i, &(page_no, page)) in pages.iter().enumerate() {
         let frame = Frame {
             page_no,
@@ -670,9 +679,12 @@ fn write_commit(
             generation: log.generation,
             synced: state.synced,
         };
-        let offset = start + (i * FRAME) as u64;
-        disk.write(file, offset, &encode_frame(&frame, page))
-            .map_err(unchanged)?;
+        bytes.extend_from_slice(&encode_frame(&frame, page));
+        if bytes.len() == AT_ONCE * FRAME || frame.last {
+            let offset = start + (i * FRAME + FRAME - bytes.len()) as u64;
+            disk.write(file, offset, &bytes).map_err(unchanged)?;
+            bytes.clear();
+        }
     }
 
     log.last_commit = commit;
@@ -705,12 +717,13 @@ fn empty(
     Ok(())
 }
 
-/// Makes a log's file longer than `end`, by more the longer it already is.
+/// Makes a log's file longer than `end`, by more the longer it already is. The commit
+/// that goes up to `end` is yet to be written, so there are only zeros after it.
 fn grow(disk: &mut dyn Disk, file: FileId, log: &mut LogState, end: u64) {
     let target = end + end.clamp(MIN_GROWTH, MAX_GROWTH);
-    let zeros = vec![0; (target - log.file_length) as usize];
+    let zeros = vec![0; (target - end) as usize];
     // If there is no space for this, there may still be for the commit.
-    if disk.write(file, log.file_length, &zeros).is_ok() {
+    if disk.write(file, end, &zeros).is_ok() {
         log.file_length = target;
     }
 }

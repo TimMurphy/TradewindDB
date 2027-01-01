@@ -460,7 +460,7 @@ pub fn join(
         expr::add_columns(expr, &mut used);
     }
     let terms = cheap_terms_first(terms, |term| &term.expr);
-    let order = find_order(source, &parts, &terms, &checks)?;
+    let (order, first_rows) = find_order(source, &parts, &terms, &checks)?;
     // Where a term is that the statement has before a later one.
     let mut latest = 0;
     for Term { expr, tables } in terms {
@@ -517,6 +517,7 @@ pub fn join(
                         input,
                         start,
                         width,
+                        row: Vec::new(),
                     }),
                 }
             }
@@ -531,7 +532,9 @@ pub fn join(
                     },
                 };
                 let right = Right::new(input, alone, start..end, used);
-                Box::new(Join::new(left, right, joining, *keep, types)?)
+                // Only the first table's number of rows is more than a guess.
+                let left_rows = first_rows.filter(|_| place == order[1]);
+                Box::new(Join::new(left, right, joining, *keep, types, left_rows)?)
             }
         };
         joined = Some(keep_rows(step, after));
@@ -650,14 +653,17 @@ struct Estimate {
 /// fewest rows are needed, then always the one that leads to the fewest rows.
 /// Tables for which that is the same stay in their order. `LEFT JOIN`s keep
 /// their places, and tables aren't moved past them.
+///
+/// Also returns about how many rows the first table has, if all of them are joined, which
+/// is known from its tree and not a guess about a condition.
 fn find_order(
     source: &mut Source,
     parts: &[Part],
     terms: &[Term],
     checks: &[Checks],
-) -> Result<Vec<usize>> {
+) -> Result<(Vec<usize>, Option<u64>)> {
     if let [_] = parts {
-        return Ok(vec![0]);
+        return Ok((vec![0], None));
     }
     let mut tables = Vec::with_capacity(parts.len());
     for (place, part) in parts.iter().enumerate() {
@@ -698,7 +704,11 @@ fn find_order(
             order.push(place);
         }
     }
-    Ok(order)
+    // The first table has about this many rows for the join, if all of them are needed.
+    let first = &tables[order[0]];
+    let is_table = matches!(parts[order[0]].input, Input::Table(_));
+    let first_rows = (is_table && first.found == first.all).then_some(first.all as u64);
+    Ok((order, first_rows))
 }
 
 /// Whether a table has something to do with those that are done, and how many of

@@ -9,7 +9,7 @@ use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use crate::catalog::{Catalog, Index, Table};
-use crate::changes::{self, Changes, Columns, RowId, Scan, TableId};
+use crate::changes::{self, Changes, Columns, Decoder, RowId, Scan, TableId};
 use crate::error::{Error, Result};
 use crate::expr::{self, ExprType};
 use crate::group::{Distinct, Groups};
@@ -18,12 +18,13 @@ use crate::lookup::{self, Lookup, Ordered};
 use crate::nested;
 use crate::number;
 use crate::order::{self, Part};
+use crate::parallel;
 use crate::runs::{Queue, SortKey, Sorted, Sorter};
 use crate::scope::Scope;
 use crate::sql::ast::{Aggregate, Expr, Item, Name, OrderBy, Select, Summary};
 use crate::storage::btree;
 use crate::storage::large::Piece;
-use crate::storage::pager::Pager;
+use crate::storage::pager::{PageNo, Pager};
 use crate::value::{DataType, Exact, Value};
 
 /// What a query reads from.
@@ -42,6 +43,26 @@ pub type Row = Vec<Value>;
 pub trait Step: Send + Sync {
     /// The next row, or `None` if there are no more.
     fn next(&mut self, source: &mut Source) -> Result<Option<Row>>;
+
+    /// Puts the next row into `row`, in place of what that had, and returns whether there
+    /// was one. A step that can use the memory of `row` again does that here, which takes
+    /// less time for whoever doesn't keep the rows.
+    fn next_into(&mut self, source: &mut Source, row: &mut Row) -> Result<bool> {
+        Ok(match self.next(source)? {
+            Some(next) => {
+                *row = next;
+                true
+            }
+            None => false,
+        })
+    }
+
+    /// Adds rows to groups in a way that takes less time than handing them over one by
+    /// one, if there is one. That can be all rows or only some. The others are still to be
+    /// read.
+    fn summarize(&mut self, _source: &mut Source, _groups: &mut Groups) -> Result<()> {
+        Ok(())
+    }
 
     /// Says how this is going to work. To be called before the first row.
     fn explain(&self, source: &mut Source, plan: &mut Plan) -> Result<()>;
@@ -732,20 +753,39 @@ impl Read {
     }
 
     pub fn next_with_id(&mut self, source: &mut Source) -> Result<Option<(RowId, Row)>> {
+        let mut row = Row::new();
+        let id = self.next_id_into(source, &mut row)?;
+        Ok(id.map(|id| (id, row)))
+    }
+
+    /// Puts the next row into `row`, in place of what that had, and returns its id.
+    pub fn next_id_into(&mut self, source: &mut Source, row: &mut Row) -> Result<Option<RowId>> {
         if self.is_sample {
             self.run_subqueries(source)?;
         }
-        while let Some((id, mut row)) = self.scan.next(source.pager, source.changes)? {
+        while let Some(id) = self.scan.next_into(source.pager, source.changes, row)? {
             // Many rows can be in memory already, or in the same page.
             source.pager.interrupter().check()?;
-            self.check(&row, self.scan.first_columns())?;
-            if meets(&self.filter, &row, source)? {
-                self.scan
-                    .read_rest(source.pager, source.changes, &mut row)?;
-                return Ok(Some((id, row)));
+            self.check(row, self.scan.first_columns())?;
+            if meets(&self.filter, row, source)? {
+                self.scan.read_rest(source.pager, source.changes, row)?;
+                return Ok(Some(id));
             }
         }
         Ok(None)
+    }
+
+    /// Finds the first rows in the order of an index, if only these are wanted. Returns the
+    /// next of them.
+    fn next_of_first(&mut self, source: &mut Source) -> Result<Option<Row>> {
+        if !self.ends.is_empty() {
+            let ends = std::mem::take(&mut self.ends);
+            if let Some(rows) = self.find_first(source, &ends)? {
+                self.first = rows;
+                self.scan.only_changed();
+            }
+        }
+        self.first.next(source.pager)
     }
 
     /// From now on, [`Read::encoded`] has the last row, if this reads the whole
@@ -768,18 +808,48 @@ impl Read {
     /// Makes sure that a row from the file fits its table. Only these columns have
     /// their values for certain.
     fn check(&self, row: &[Value], first: &[bool]) -> Result<()> {
-        let mut columns = self.table.columns.iter().zip(row).zip(first);
-        let fits = row.len() == self.table.columns.len()
-            && columns.all(|((column, value), is_there)| match value {
-                Value::Null => !is_there || !column.not_null,
-                value => number::fits(value, column.data_type),
-            });
-        if fits {
-            Ok(())
-        } else {
-            let message = format!("a row doesn't fit table '{}'", self.table.name);
-            Err(Error::corrupt(message))
+        check_row(&self.table, row, first)
+    }
+
+    /// What it takes to read the table without this, if this is about to read all rows of a
+    /// table in the file as they are there.
+    pub fn whole_table(&self, source: &Source) -> Option<WholeTable> {
+        let filter = self.filter.as_deref();
+        if self.is_sample || !self.ends.is_empty() || filter.is_some_and(nested::has_subquery) {
+            return None;
         }
+        let (root, decoder) = self.scan.whole_table(source.changes)?;
+        Some(WholeTable {
+            root,
+            decoder,
+            table: self.table.clone(),
+            filter: self.filter.clone(),
+        })
+    }
+}
+
+/// A table of which all rows are wanted that meet a condition without subqueries.
+pub struct WholeTable {
+    pub root: PageNo,
+    pub decoder: Decoder,
+    pub table: Arc<Table>,
+    pub filter: Option<Arc<Expr<usize>>>,
+}
+
+/// Makes sure that a row from the file fits its table. Only the columns in `first` have
+/// their values for certain.
+pub fn check_row(table: &Table, row: &[Value], first: &[bool]) -> Result<()> {
+    let mut columns = table.columns.iter().zip(row).zip(first);
+    let fits = row.len() == table.columns.len()
+        && columns.all(|((column, value), is_there)| match value {
+            Value::Null => !is_there || !column.not_null,
+            value => number::fits(value, column.data_type),
+        });
+    if fits {
+        Ok(())
+    } else {
+        let message = format!("a row doesn't fit table '{}'", table.name);
+        Err(Error::corrupt(message))
     }
 }
 
@@ -836,17 +906,27 @@ impl changes::Found for First<'_> {
 
 impl Step for Read {
     fn next(&mut self, source: &mut Source) -> Result<Option<Row>> {
-        if !self.ends.is_empty() {
-            let ends = std::mem::take(&mut self.ends);
-            if let Some(rows) = self.find_first(source, &ends)? {
-                self.first = rows;
-                self.scan.only_changed();
-            }
-        }
-        if let Some(row) = self.first.next(source.pager)? {
+        if let Some(row) = self.next_of_first(source)? {
             return Ok(Some(row));
         }
         Ok(self.next_with_id(source)?.map(|(_, row)| row))
+    }
+
+    fn next_into(&mut self, source: &mut Source, row: &mut Row) -> Result<bool> {
+        if let Some(first) = self.next_of_first(source)? {
+            *row = first;
+            return Ok(true);
+        }
+        Ok(self.next_id_into(source, row)?.is_some())
+    }
+
+    fn summarize(&mut self, source: &mut Source, groups: &mut Groups) -> Result<()> {
+        if let Some(table) = self.whole_table(source)
+            && parallel::summarize(source.pager, &table, groups, None)?
+        {
+            self.scan.skip_all();
+        }
+        Ok(())
     }
 
     fn explain(&self, source: &mut Source, plan: &mut Plan) -> Result<()> {
@@ -949,7 +1029,9 @@ struct Group {
 impl Step for Group {
     fn next(&mut self, source: &mut Source) -> Result<Option<Row>> {
         if let Some(mut input) = self.input.take() {
-            while let Some(row) = input.next(source)? {
+            input.summarize(source, &mut self.groups)?;
+            let mut row = Row::new();
+            while input.next_into(source, &mut row)? {
                 self.groups.push(source, &row)?;
             }
             self.groups.finish(source.pager)?;

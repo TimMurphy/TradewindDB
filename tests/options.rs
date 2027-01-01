@@ -390,3 +390,111 @@ fn the_size_of_the_log_can_be_set() {
     assert!((8..30).contains(&large), "{large}");
     assert_eq!(changes(u64::MAX), 100);
 }
+
+fn rows(db: &mut Database, sql: &str) -> Result<Vec<Vec<Value>>, Error> {
+    match db.execute(sql)? {
+        QueryResult::Rows { rows, .. } => Ok(rows),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A commit that doesn't wait for the disk is there for everybody all the same.
+#[test]
+fn commits_need_not_wait_for_the_disk() {
+    let folder = TempFolder::new("no-wait");
+    let path = folder.file("t.tradewind");
+    let options = Options::new().wait_for_disk(false).log_size(20_000);
+    let mut db = options.open(&path).unwrap();
+    db.execute("CREATE TABLE t (n INTEGER PRIMARY KEY, text TEXT)")
+        .unwrap();
+    let mut other = options.open(&path).unwrap();
+    for n in 0..300 {
+        let db = if n % 2 == 0 { &mut db } else { &mut other };
+        db.execute(&format!("INSERT INTO t VALUES ({n}, 'ship number {n}')"))
+            .unwrap();
+    }
+    other.execute("CREATE INDEX texts ON t (text)").unwrap();
+    assert_eq!(count(&mut db), Value::Integer(300));
+    drop((db, other));
+    assert_eq!(folder.names(), ["t.tradewind"]);
+    let mut db = Database::open(&path).unwrap();
+    assert_eq!(count(&mut db), Value::Integer(300));
+    assert!(db.check().unwrap().is_empty());
+}
+
+/// A query that sums up a large table gives the same with any number of threads.
+#[test]
+fn threads_change_no_results() {
+    let folder = TempFolder::new("threads");
+    let path = folder.file("t.tradewind");
+    let mut db = Options::new().wait_for_disk(false).open(&path).unwrap();
+    db.execute("CREATE TABLE ports (id INTEGER PRIMARY KEY, country TEXT NOT NULL)")
+        .unwrap();
+    db.execute("CREATE TABLE t (n INTEGER PRIMARY KEY, port INTEGER, size REAL, text TEXT)")
+        .unwrap();
+    db.execute("BEGIN").unwrap();
+    for id in 0..40 {
+        db.execute(&format!(
+            "INSERT INTO ports VALUES ({id}, 'country {}')",
+            id % 7
+        ))
+        .unwrap();
+    }
+    for n in 0..40_000 {
+        let port = match n % 50 {
+            0 => "NULL".to_owned(),
+            _ => (n * 7 % 45).to_string(),
+        };
+        let sql = format!(
+            "INSERT INTO t VALUES ({n}, {port}, {}.5, 'a ship with a long name, number {}')",
+            n % 13,
+            n % 1000
+        );
+        db.execute(&sql).unwrap();
+    }
+    db.execute("COMMIT").unwrap();
+    drop(db);
+
+    let queries = [
+        "SELECT COUNT(*), SUM(n), MIN(n), MAX(text), COUNT(port), AVG(n % 10) FROM t",
+        "SELECT SUM(n) FROM t WHERE n % 3 = 1 AND text LIKE '%7'",
+        "SELECT port, COUNT(*), SUM(n % 100), MIN(text), MAX(n) FROM t GROUP BY port",
+        "SELECT text, COUNT(*) FROM t GROUP BY text HAVING COUNT(*) > 39",
+        "SELECT n % 5000, COUNT(DISTINCT port), SUM(size) FROM t GROUP BY n % 5000",
+        "SELECT p.country, COUNT(*), SUM(t.n % 100) FROM t JOIN ports p ON p.id = t.port
+         GROUP BY p.country",
+        "SELECT p.country, COUNT(*), COUNT(p.id) FROM t LEFT JOIN ports p ON p.id = t.port
+         GROUP BY p.country",
+        "SELECT port, SUM(100 / (n - 39999)) FROM t GROUP BY port",
+        "SELECT COUNT(*) FROM t WHERE n < 0",
+        "SELECT port, MIN(size), MAX(size), COUNT(size) FROM t GROUP BY port",
+        "SELECT AVG(size), SUM(size) FROM t",
+        "SELECT COUNT(*), MAX(t.n) FROM ports p JOIN t ON t.port = p.id WHERE p.id > 100",
+    ];
+    let mut results = Vec::new();
+    for threads in [1, 2, 8] {
+        let mut db = Options::new().threads(threads).open(&path).unwrap();
+        let found = queries.map(|sql| {
+            // Groups come in the order in which their first rows do, whoever reads them.
+            rows(&mut db, sql).map_err(|e| e.to_string())
+        });
+        results.push(found);
+        if threads > 1 {
+            // Changes that aren't committed yet are seen, too.
+            db.execute("BEGIN").unwrap();
+            db.execute("UPDATE t SET port = 3 WHERE n % 50 = 0")
+                .unwrap();
+            let found = rows(&mut db, "SELECT port, COUNT(*) FROM t GROUP BY port").unwrap();
+            assert_eq!(found.len(), 45);
+            let three = found
+                .iter()
+                .find(|row| row[0] == Value::Integer(3))
+                .unwrap();
+            assert_eq!(three[1], Value::Integer(800 + 889));
+            db.execute("ROLLBACK").unwrap();
+        }
+    }
+    assert!(results[0][0].is_ok() && results[0][7].is_err());
+    assert_eq!(results[0], results[1]);
+    assert_eq!(results[0], results[2]);
+}

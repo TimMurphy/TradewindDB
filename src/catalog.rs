@@ -243,6 +243,16 @@ impl Index {
         entry::entry(&self.values(row)?, self.unique, id)
     }
 
+    /// Adds the key and the value of a row's entry to `bytes`, and returns the length of
+    /// the key. Fails like [`Index::entry`].
+    pub fn entry_into(&self, row: &[Value], id: u64, bytes: &mut Vec<u8>) -> Result<usize> {
+        if self.columns.iter().any(|&column| column >= row.len()) {
+            return Err(Error::corrupt("a row has too few columns"));
+        }
+        let values = self.columns.iter().map(|&column| &row[column]);
+        entry::entry_into(values, self.unique, id, bytes)
+    }
+
     /// The key that no other row can have as well, if there is one: only a
     /// unique index has any, and not for rows with a `NULL`. Fails if the row's
     /// entry is too large in any case.

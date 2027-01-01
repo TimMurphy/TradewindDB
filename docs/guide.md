@@ -206,7 +206,11 @@ let mut reader = Options::new()
 | `cache_size` | 16 MiB | How much of the file to keep in memory |
 | `log_size` | 4 MiB | How large a log gets before it is copied to the database |
 | `statement_memory` | 16 MiB | How much a step of a query, such as sorting, uses before it needs a temporary file |
+| `threads` | the number of processor cores | How many threads a query that sums up a large table may use, 8 at most |
+| `wait_for_disk` | `true` | Whether a commit waits until the disk has it |
 | `read_only` | `false` | Whether changes fail with `Error::ReadOnly` |
+
+Without `wait_for_disk`, commits are much faster, and a crash of the program still loses nothing. But if the computer loses power or its operating system crashes, the last commits can be lost and the database can be damaged. Use it only for data that can be made again, and with the same setting in every program that has the database open.
 
 With `read_only`, the program doesn't need the permission to write to the file or its folder. If it doesn't have it, nobody can have the database open for writing at the same time.
 

@@ -1632,7 +1632,29 @@ fn a_new_index_is_not_a_timeout() {
 /// commits after that.
 #[test]
 fn sorted_entries_are_corrected() {
-    let (mut again, mut refused, mut steps) = (0, 0, 0);
+    let (again, refused, steps, _) = correct_sorted_entries(false);
+    assert!(
+        again > 20 && refused > 3 && steps > 2000,
+        "{again} {refused} {steps}"
+    );
+}
+
+/// The same with entries that are sorted in memory. They make the whole index in one
+/// commit if nobody else has made one since, and otherwise they are corrected like the
+/// others.
+#[test]
+fn entries_in_memory_are_corrected() {
+    let (again, refused, steps, at_once) = correct_sorted_entries(true);
+    assert!(
+        again > 2 && refused > 2 && steps > 400 && at_once > 30 && at_once < 200,
+        "{again} {refused} {steps} {at_once}"
+    );
+}
+
+/// Returns how many builds started again, how many were refused, how many steps they
+/// took, and how many only took one commit.
+fn correct_sorted_entries(in_memory: bool) -> (u32, u32, u32, u32) {
+    let (mut again, mut refused, mut steps, mut at_once) = (0, 0, 0, 0);
     for seed in 0..300 {
         let mut random = Random::new(seed);
         let disk = SimDisk::new();
@@ -1650,7 +1672,12 @@ fn sorted_entries_are_corrected() {
         db.unsorted_rows = 0;
         db.pager
             .set_memory([200, 1 << 20][random.below(2) as usize]);
+        if in_memory {
+            db.build_rows = usize::MAX;
+            db.pager.set_memory(1 << 20);
+        }
         let (mut progress, mut was_double, mut new) = (None, false, 1000);
+        let mut own_steps = 0;
         let result = loop {
             match db.build_part("i", &mut progress) {
                 Ok(true) => break Ok(()),
@@ -1658,6 +1685,7 @@ fn sorted_entries_are_corrected() {
                 Err(e) => break Err(e),
             }
             steps += 1;
+            own_steps += 1;
             for _ in 0..random.below(4) {
                 let (a, b) = (random.below(32), random.below(32));
                 // No other row has had this.
@@ -1685,6 +1713,8 @@ fn sorted_entries_are_corrected() {
             assert_eq!(other.check().unwrap(), [], "{seed}");
         };
         again += u32::from(progress.unwrap().has_started_again());
+        // Sorting is the first step, and a commit with all entries the second.
+        at_once += u32::from(own_steps == 1 && result.is_ok());
         match result {
             Ok(()) => db.pager.end(),
             Err(Error::Constraint(_)) => {
@@ -1700,10 +1730,7 @@ fn sorted_entries_are_corrected() {
         drop(db);
         assert!(unfinished(&disk).is_empty());
     }
-    assert!(
-        again > 20 && refused > 3 && steps > 2000,
-        "{again} {refused} {steps}"
-    );
+    (again, refused, steps, at_once)
 }
 
 /// A disk error at each operation in turn. Either there is a whole index

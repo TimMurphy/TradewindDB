@@ -14,6 +14,7 @@ use std::fs::File;
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::io::Write;
 use std::ops::RangeInclusive;
+use std::sync::Arc;
 use std::time::Duration;
 
 use super::cache::Cache;
@@ -45,6 +46,10 @@ pub const CHECKPOINT_SIZE: u64 = 4 * 1024 * 1024;
 
 /// How many unchanged pages to keep in memory (16 MiB).
 pub const CACHE_PAGES: usize = 4096;
+
+/// How many pages a checkpoint writes to the main file at once, at most. The tests count
+/// the operations of the disk, which must not depend on which pages follow each other.
+const COPIED_AT_ONCE: usize = if cfg!(test) { 1 } else { 64 };
 
 /// Where page 0 has its checksum: next to the header rather than at the end.
 /// The rest of the page is zeros, so all that matters is in one disk sector,
@@ -178,7 +183,7 @@ pub struct Pager {
     /// Unchanged pages.
     clean: Cache,
     /// Pages changed since the last commit.
-    dirty: BTreeMap<PageNo, Box<Page>>,
+    dirty: BTreeMap<PageNo, Arc<Page>>,
     /// Whether the database is new and nothing has been committed yet.
     new: bool,
     /// Set if the state of the files has become unknown.
@@ -201,6 +206,8 @@ pub struct Pager {
     copied: PageNo,
     /// How much memory a step of a query may use before it uses a file.
     memory: usize,
+    /// How many threads a statement may use at once.
+    threads: usize,
     /// When to give up waiting for a row.
     deadline: Option<Duration>,
     interrupter: Interrupter,
@@ -252,6 +259,7 @@ impl Pager {
             temporary: None,
             copied: 0,
             memory: MEMORY,
+            threads: std::thread::available_parallelism().map_or(1, usize::from),
             deadline: None,
             interrupter: Interrupter::default(),
             // Until the database has been recovered, or somebody else turns
@@ -421,6 +429,15 @@ impl Pager {
 
     pub fn set_memory(&mut self, memory: usize) {
         self.memory = memory;
+    }
+
+    /// How many threads a statement may use at once.
+    pub fn threads(&self) -> usize {
+        self.threads
+    }
+
+    pub fn set_threads(&mut self, threads: usize) {
+        self.threads = threads.max(1);
     }
 
     /// How much fits in a block of the temporary file.
@@ -666,6 +683,12 @@ impl Pager {
         result
     }
 
+    /// The number of the last commit that this session sees now. While it is the same,
+    /// the database is too.
+    pub fn view(&self) -> u64 {
+        self.view
+    }
+
     /// Does nothing for a while, so that others get their turn.
     pub fn pause(&mut self, time: Duration) {
         self.disk.sleep(time);
@@ -881,19 +904,31 @@ impl Pager {
     }
 
     pub fn page(&mut self, no: PageNo) -> Result<&Page> {
+        Ok(&**self.find_page(no)?)
+    }
+
+    /// A page that stays as it is now, whatever is changed after this.
+    pub fn shared(&mut self, no: PageNo) -> Result<Arc<Page>> {
+        self.find_page(no).cloned()
+    }
+
+    fn find_page(&mut self, no: PageNo) -> Result<&Arc<Page>> {
         self.interrupter.check()?;
         self.check_number(no)?;
         // Looked up twice because the borrow checker rejects returning the
         // result of the first lookup from only one branch.
-        if self.dirty.contains_key(&no) {
+        if !self.dirty.is_empty() && self.dirty.contains_key(&no) {
             return Ok(&self.dirty[&no]);
         }
         let key = (no, self.wal.version(no, self.view));
-        if !self.clean.find(&key) {
+        if self.clean.use_page(&key).is_none() {
             let page = self.read(no, self.view)?;
             self.clean.insert(key, page);
         }
-        Ok(self.clean.get(&key))
+        Ok(self
+            .clean
+            .use_page(&key)
+            .expect("the page was just inserted"))
     }
 
     /// Returns a page to change. The change is written by the next commit.
@@ -908,7 +943,9 @@ impl Pager {
             };
             self.dirty.insert(no, page);
         }
-        Ok(self.dirty.get_mut(&no).expect("the page was just inserted"))
+        let page = self.dirty.get_mut(&no).expect("the page was just inserted");
+        // Copies it if a cursor still reads what it had.
+        Ok(Arc::make_mut(page))
     }
 
     /// Finds a page to use: a free one, or else a new one at the end of the
@@ -922,7 +959,7 @@ impl Pager {
                 no
             }
         };
-        self.dirty.insert(no, Box::new([0; PAGE_SIZE]));
+        self.dirty.insert(no, Arc::new([0; PAGE_SIZE]));
         Ok(no)
     }
 
@@ -1059,9 +1096,10 @@ impl Pager {
 
     /// Reads a page as it was after a commit. What the main file has must not
     /// be newer than that.
-    fn read(&mut self, no: PageNo, commit: u64) -> Result<Box<Page>> {
-        let mut page = Box::new([0; PAGE_SIZE]);
-        let place = self.wal.read(self.disk.as_mut(), no, commit, &mut page)?;
+    fn read(&mut self, no: PageNo, commit: u64) -> Result<Arc<Page>> {
+        let mut shared = Arc::new([0; PAGE_SIZE]);
+        let page = Arc::get_mut(&mut shared).expect("nothing else has it yet");
+        let place = self.wal.read(self.disk.as_mut(), no, commit, page)?;
         if let Place::Gone(log) = place {
             let now = self.read_state()?;
             if self.wal.is_same_log(log, &now) {
@@ -1075,14 +1113,14 @@ impl Pager {
                 _ => e.into(),
             })?;
         }
-        check_seal(no, &page)?;
-        Ok(page)
+        check_seal(no, page)?;
+        Ok(shared)
     }
 
     /// Commits by adding the changed pages to the log.
     fn append_to_log(&mut self) -> Result<()> {
         for (no, page) in &mut self.dirty {
-            seal(*no, page);
+            seal(*no, Arc::make_mut(page));
         }
         let header = self.header.encode();
         let mut pages: Vec<(PageNo, &Page)> = Vec::with_capacity(self.dirty.len() + 1);
@@ -1100,7 +1138,7 @@ impl Pager {
     fn create(&mut self) -> std::io::Result<()> {
         let mut write = || {
             for (no, page) in &mut self.dirty {
-                seal(*no, page);
+                seal(*no, Arc::make_mut(page));
                 self.disk.write(FileId::Main, offset(*no), &page[..])?;
             }
             self.disk.sync(FileId::Main)?;
@@ -1218,11 +1256,29 @@ impl Pager {
             generation,
             ..
         } = self.wal.state().logs[older];
+        // Pages that follow each other are written at once, which takes less time.
+        let mut bytes = Vec::new();
+        let mut next = 0;
         for (no, _) in self.wal.newest_in(older) {
-            if no != 0 {
-                let page = self.read(no, last_commit)?;
-                self.disk.write(FileId::Main, offset(no), &page[..])?;
+            if no == 0 {
+                continue;
             }
+            if !bytes.is_empty() && (no != next || bytes.len() >= COPIED_AT_ONCE * PAGE_SIZE) {
+                let first = next - (bytes.len() / PAGE_SIZE) as PageNo;
+                self.disk.write(FileId::Main, offset(first), &bytes)?;
+                bytes.clear();
+            }
+            // What this session has in memory of the log is what the log has.
+            let version = self.wal.version(no, last_commit);
+            match self.clean.use_page(&(no, version)) {
+                Some(page) => bytes.extend_from_slice(&page[..]),
+                None => bytes.extend_from_slice(&self.read(no, last_commit)?[..]),
+            }
+            next = no + 1;
+        }
+        if !bytes.is_empty() {
+            let first = next - (bytes.len() / PAGE_SIZE) as PageNo;
+            self.disk.write(FileId::Main, offset(first), &bytes)?;
         }
         let header = Header {
             id: generation,

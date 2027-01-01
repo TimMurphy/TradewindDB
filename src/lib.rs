@@ -44,6 +44,7 @@ mod exec;
 mod expr;
 mod foreign;
 mod group;
+mod hash;
 mod identity;
 mod interrupt;
 mod join;
@@ -52,6 +53,7 @@ mod nested;
 mod number;
 mod options;
 mod order;
+mod parallel;
 mod prepared;
 mod query;
 mod rows;
@@ -886,9 +888,12 @@ impl Database {
     fn build(&mut self, name: &str) -> Result<()> {
         let mut progress = None;
         loop {
+            // The first part only reads.
+            let has_committed = progress.is_some();
             match self.build_part(name, &mut progress) {
                 Ok(true) => return Ok(()),
-                Ok(false) => self.pager.pause(build::PAUSE),
+                Ok(false) if has_committed => self.pager.pause(build::PAUSE),
+                Ok(false) => {}
                 Err(e) => {
                     self.rollback();
                     if self.pager.check_usable().is_ok() {

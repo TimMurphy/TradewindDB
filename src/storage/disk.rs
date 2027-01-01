@@ -112,6 +112,11 @@ pub trait Disk: Send + Sync {
     fn truncate(&mut self, file: FileId, length: u64) -> io::Result<()>;
     fn sync(&mut self, file: FileId) -> io::Result<()>;
     fn sync_directory(&mut self) -> io::Result<()>;
+    /// Whether a sync waits until the disk has the data. If not, it does nothing, and
+    /// there is no use in preparing for it.
+    fn waits(&self) -> bool {
+        true
+    }
 
     /// Whether a file exists. If that can't be found out, this is true, and
     /// using the file then reports the problem.
@@ -183,6 +188,8 @@ pub struct RealDisk {
     /// The files of the locks that have been used.
     locks: Vec<(Lock, File)>,
     opened: Instant,
+    /// Whether a sync waits until the disk has the data. If not, it does nothing.
+    waits: bool,
 }
 
 struct LogFile {
@@ -281,7 +288,14 @@ impl RealDisk {
             opened: Instant::now(),
             path,
             creates,
+            waits: true,
         })
+    }
+
+    /// Whether to wait until the disk has what is synced. Without that, a power failure
+    /// can lose or damage what this has written.
+    pub fn set_waits(&mut self, waits: bool) {
+        self.waits = waits;
     }
 
     #[cfg(unix)]
@@ -565,7 +579,14 @@ impl Disk for RealDisk {
         self.file(file)?.set_len(length)
     }
 
+    fn waits(&self) -> bool {
+        self.waits
+    }
+
     fn sync(&mut self, file: FileId) -> io::Result<()> {
+        if !self.waits {
+            return Ok(());
+        }
         let file_handle = self.file(file)?;
         match file {
             FileId::Main | FileId::Compact => file_handle.sync_all(),
@@ -577,6 +598,9 @@ impl Disk for RealDisk {
 
     #[cfg(unix)]
     fn sync_directory(&mut self) -> io::Result<()> {
+        if !self.waits {
+            return Ok(());
+        }
         match self.open_directory()?.sync_all() {
             // Some file systems have no such operation.
             Err(e)

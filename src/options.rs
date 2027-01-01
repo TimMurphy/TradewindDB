@@ -34,6 +34,8 @@ pub struct Options {
     log_size: u64,
     statement_memory: usize,
     read_only: bool,
+    wait_for_disk: bool,
+    threads: Option<usize>,
 }
 
 impl Default for Options {
@@ -43,6 +45,8 @@ impl Default for Options {
             log_size: CHECKPOINT_SIZE,
             statement_memory: MEMORY,
             read_only: false,
+            wait_for_disk: true,
+            threads: None,
         }
     }
 }
@@ -78,6 +82,30 @@ impl Options {
         self
     }
 
+    /// How many threads a statement may use at once, at most. Unless this is called, it is
+    /// the number of processor cores that the program can use. A query that reads a whole
+    /// large table to group or sum up its rows divides the work among them, but never among
+    /// more than 8. With 1, every statement runs in the thread that calls it.
+    pub fn threads(mut self, threads: usize) -> Options {
+        self.threads = Some(threads);
+        self
+    }
+
+    /// Whether a commit waits until the disk has it, which it does unless this is called
+    /// with `false`. Waiting is what takes most of the time of a small commit.
+    ///
+    /// Without it, a commit is done once the operating system has the data. If only the
+    /// program crashes, nothing is lost. If the computer loses power or the operating system
+    /// crashes, the last commits can be lost, and **the database can be damaged**, because
+    /// nothing reaches the disk in a certain order any more. Use it for data that can be
+    /// made again, such as when loading a new database or running tests. Every session of
+    /// a database should have the same setting, since one that doesn't wait tells the
+    /// others that its commits are safe.
+    pub fn wait_for_disk(mut self, wait: bool) -> Options {
+        self.wait_for_disk = wait;
+        self
+    }
+
     /// Whether statements that change something fail with [`Error::ReadOnly`]. The database
     /// has to exist then. This is also how to open one that the program can't write to.
     ///
@@ -95,7 +123,10 @@ impl Options {
     pub fn open(&self, path: impl AsRef<Path>) -> Result<Database> {
         let path = path.as_ref();
         let result = RealDisk::open_or_create(path, !self.read_only);
-        let result = result.and_then(|disk| self.open_on(Box::new(disk)));
+        let result = result.and_then(|mut disk| {
+            disk.set_waits(self.wait_for_disk);
+            self.open_on(Box::new(disk))
+        });
         match &result {
             Err(Error::Io(e))
                 if self.read_only
@@ -123,6 +154,9 @@ impl Options {
         pager.set_cache_pages(self.cache_size / PAGE_SIZE);
         pager.set_checkpoint_size(self.log_size);
         pager.set_memory(self.statement_memory);
+        if let Some(threads) = self.threads {
+            pager.set_threads(threads);
+        }
         Database::on(pager, self.read_only)
     }
 }

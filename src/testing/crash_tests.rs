@@ -696,7 +696,8 @@ fn an_unfinished_commit_does_not_mix_with_the_next() {
     // program goes on, or because the program is killed. In the second case,
     // an error then keeps the next open from emptying the log.
     for killed in [false, true] {
-        for failure in 4..8 {
+        // The commit writes its four pages two at a time.
+        for failure in 4..6 {
             for crash in 0.. {
                 let (disk, states) = disk_with_log();
                 let mut db = open(&disk).unwrap();
@@ -1354,7 +1355,7 @@ fn interrupted_queries_leave_no_files() {
             .unwrap();
     }
     let mut interrupted = 0;
-    for checks in (1..).step_by(7) {
+    for checks in (1..).step_by(5) {
         db.interrupter().interrupt_after(checks);
         let result = query_with_little_memory(&mut db);
         db.interrupter().interrupt_after(0);

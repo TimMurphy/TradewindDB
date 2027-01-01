@@ -663,6 +663,7 @@ impl Columns {
 }
 
 /// Gets the values out of encoded rows.
+#[derive(Clone)]
 struct Reader {
     columns: Columns,
     /// What columns have that were added after the row, for each place. Empty if
@@ -674,13 +675,6 @@ struct Reader {
     rest: Vec<(usize, row::Reference)>,
     /// The last row as it is encoded, if that is needed.
     encoded: Option<Vec<u8>>,
-}
-
-/// A row that has just been found. What isn't in the tree has to be read from
-/// somewhere else, once its page isn't needed any more.
-enum Taken {
-    Row(Vec<Value>),
-    Moved(row::Reference),
 }
 
 impl Reader {
@@ -696,49 +690,55 @@ impl Reader {
         }
     }
 
-    fn take(&mut self, cell: &[u8]) -> Result<Taken> {
+    /// Puts the values of a row that has just been found into `row`, in place of what that
+    /// had. If the row isn't in the tree, returns where it is instead. It then has to be
+    /// read from there, once its page isn't needed any more, which [`Reader::finish`] does.
+    fn take(&mut self, cell: &[u8], row: &mut Vec<Value>) -> Result<Option<row::Reference>> {
         if let Some(reference) = row::moved_row(cell)? {
-            return Ok(Taken::Moved(reference));
+            return Ok(Some(reference));
         }
         if let Some(encoded) = &mut self.encoded {
             encoded.clear();
             encoded.extend(cell);
         }
-        let (mut row, rest) = row::decode_some(cell, &self.columns.all)?;
+        self.rest.clear();
+        row::decode_some_into(cell, &self.columns.all, row, &mut self.rest)?;
         while let Some(Some(value)) = self.added.get(row.len()) {
             row.push(match self.columns.all[row.len()] {
                 true => value.clone(),
                 false => Value::Null,
             });
         }
-        self.rest = rest;
-        Ok(Taken::Row(row))
+        Ok(None)
     }
 
-    /// The row, with the values that are needed first.
+    /// Completes the row, with the values that are needed first. `moved` is what
+    /// [`Reader::take`] returned.
     fn finish(
         &mut self,
         pager: &mut Pager,
-        taken: Taken,
+        moved: Option<row::Reference>,
         large: Option<&Pending>,
-    ) -> Result<Vec<Value>> {
+        row: &mut Vec<Value>,
+    ) -> Result<()> {
+        if moved.is_none() && self.rest.is_empty() {
+            return Ok(());
+        }
         let values = self.values(large);
-        let mut row = match taken {
-            Taken::Row(row) => row,
-            Taken::Moved(reference) => match self.take(&values.read(pager, reference)?)? {
-                Taken::Row(row) => row,
-                Taken::Moved(_) => return Err(Error::corrupt("a row is damaged")),
-            },
-        };
+        if let Some(reference) = moved
+            && self.take(&values.read(pager, reference)?, row)?.is_some()
+        {
+            return Err(Error::corrupt("a row is damaged"));
+        }
         if !self.rest.is_empty() {
             let rest = std::mem::take(&mut self.rest).into_iter();
             let first = &self.columns.first;
             let is_first = |place: usize| first.get(place) == Some(&true);
             let (first, rest): (Vec<_>, _) = rest.partition(|(place, _)| is_first(*place));
             self.rest = rest;
-            values.fill(pager, &mut row, first)?;
+            values.fill(pager, row, first)?;
         }
-        Ok(row)
+        Ok(())
     }
 
     fn read_rest(
@@ -759,6 +759,24 @@ impl Reader {
             root: self.root,
             pending,
         }
+    }
+}
+
+/// Gets the values out of the rows of a table that a [`Scan`] would read, for those who go
+/// through many of its pages at the same time, and have no pager for what isn't in them.
+#[derive(Clone)]
+pub struct Decoder(Reader);
+
+impl Decoder {
+    /// Puts the values of a row, as a leaf has it, into `row`, in place of what that had.
+    /// Returns `false` if some of what is wanted of the row is elsewhere.
+    pub fn decode(&mut self, cell: &[u8], row: &mut Vec<Value>) -> Result<bool> {
+        Ok(self.0.take(cell, row)?.is_none() && self.0.rest.is_empty())
+    }
+
+    /// The columns that every row has its values for.
+    pub fn first_columns(&self) -> &[bool] {
+        &self.0.columns.first
     }
 }
 
@@ -826,6 +844,21 @@ impl Scan {
         }
     }
 
+    /// The root page of the table and what reads its rows, if this is about to go through
+    /// all rows of a table in the file, none of which the transaction has changed.
+    pub fn whole_table(&self, changes: &Changes) -> Option<(PageNo, Decoder)> {
+        let is_whole = matches!(self.part, Part::Table)
+            && matches!(self.table, TableId::Stored(_))
+            && !changes.tables.contains_key(&self.table)
+            && self.reader.encoded.is_none();
+        is_whole.then(|| (self.root, Decoder(self.reader.clone())))
+    }
+
+    /// Leaves out all rows that haven't been read yet.
+    pub fn skip_all(&mut self) {
+        self.part = Part::Nothing;
+    }
+
     /// To be called before the first row.
     pub fn set_columns(&mut self, mut columns: Columns) {
         for lookup in self.lookups().into_iter().flatten() {
@@ -887,6 +920,19 @@ impl Scan {
         pager: &mut Pager,
         changes: &Changes,
     ) -> Result<Option<(RowId, Vec<Value>)>> {
+        let mut row = Vec::new();
+        let id = self.next_into(pager, changes, &mut row)?;
+        Ok(id.map(|id| (id, row)))
+    }
+
+    /// Puts the next row into `row`, in place of what that had, and returns its id. This
+    /// uses the memory of `row` again, which takes less time than [`Scan::next`].
+    pub fn next_into(
+        &mut self,
+        pager: &mut Pager,
+        changes: &Changes,
+        row: &mut Vec<Value>,
+    ) -> Result<Option<RowId>> {
         let reader = &mut self.reader;
         let changes = changes.tables.get(&self.table);
         let large = changes.map(|changes| &changes.large);
@@ -903,10 +949,8 @@ impl Scan {
                     };
                     self.part = Part::Found(FoundRows::new(root, lookups));
                 }
-                Part::Found(rows) => match rows.next(pager, reader)? {
-                    Some((id, row)) if changed(id).is_none() => {
-                        return Ok(Some((RowId::Stored(id), row)));
-                    }
+                Part::Found(rows) => match rows.next(pager, reader, row)? {
+                    Some(id) if changed(id).is_none() => return Ok(Some(RowId::Stored(id))),
                     Some(_) => {}
                     None => self.part = Part::Changed(Bound::Unbounded),
                 },
@@ -914,7 +958,7 @@ impl Scan {
                     let Some(id) = ids.next() else {
                         return Ok(None);
                     };
-                    let row = match id {
+                    let cell = match id {
                         RowId::Stored(id) => match changed(id) {
                             Some(row) => row.as_deref(),
                             None => btree::get(pager, root, &id)?,
@@ -924,20 +968,24 @@ impl Scan {
                             row.map(|row| &row[..])
                         }
                     };
-                    let row = reader.take(row.ok_or_else(disagrees)?)?;
-                    return Ok(Some((id, reader.finish(pager, row, large)?)));
+                    let moved = reader.take(cell.ok_or_else(disagrees)?, row)?;
+                    reader.finish(pager, moved, large, row)?;
+                    return Ok(Some(id));
                 }
                 Part::Table => self.part = Part::Tree(Cursor::new(pager, root)?),
                 Part::Tree(cursor) => match cursor.next(pager)? {
-                    Some((id, row)) => {
-                        let row = match changed(id) {
-                            None => row,
-                            Some(Some(row)) => row,
-                            Some(None) => continue,
+                    Some((id, cell)) => {
+                        let cell = match changes {
+                            None => cell,
+                            Some(_) => match changed(id) {
+                                None => cell,
+                                Some(Some(row)) => row,
+                                Some(None) => continue,
+                            },
                         };
-                        let row = reader.take(row)?;
-                        let row = reader.finish(pager, row, large)?;
-                        return Ok(Some((RowId::Stored(id), row)));
+                        let moved = reader.take(cell, row)?;
+                        reader.finish(pager, moved, large, row)?;
+                        return Ok(Some(RowId::Stored(id)));
                     }
                     None => self.part = Part::New(Bound::Unbounded),
                 },
@@ -947,12 +995,12 @@ impl Scan {
                     let rows =
                         changes.map(|changes| changes.stored.range((*last, Bound::Unbounded)));
                     match rows.and_then(|mut rows| rows.next()) {
-                        Some((&id, row)) => {
+                        Some((&id, cell)) => {
                             *last = Bound::Excluded(id);
-                            if let Some(row) = row {
-                                let row = reader.take(row)?;
-                                let row = reader.finish(pager, row, large)?;
-                                return Ok(Some((RowId::Stored(id), row)));
+                            if let Some(cell) = cell {
+                                let moved = reader.take(cell, row)?;
+                                reader.finish(pager, moved, large, row)?;
+                                return Ok(Some(RowId::Stored(id)));
                             }
                         }
                         None => self.part = Part::New(Bound::Unbounded),
@@ -960,13 +1008,13 @@ impl Scan {
                 }
                 Part::New(last) => {
                     let rows = changes.map(|changes| changes.new.range((*last, Bound::Unbounded)));
-                    let Some((&number, row)) = rows.and_then(|mut rows| rows.next()) else {
+                    let Some((&number, cell)) = rows.and_then(|mut rows| rows.next()) else {
                         return Ok(None);
                     };
                     *last = Bound::Excluded(number);
-                    let row = reader.take(row)?;
-                    let row = reader.finish(pager, row, large)?;
-                    return Ok(Some((RowId::New(number), row)));
+                    let moved = reader.take(cell, row)?;
+                    reader.finish(pager, moved, large, row)?;
+                    return Ok(Some(RowId::New(number)));
                 }
             }
         }
@@ -1001,22 +1049,28 @@ impl Rows {
         Rows { root, last: None }
     }
 
-    /// The row with this id, which is from an index.
-    fn get(&mut self, pager: &mut Pager, id: u64, reader: &mut Reader) -> Result<Vec<Value>> {
+    /// Puts the row with this id, which is from an index, into `row`.
+    fn get(
+        &mut self,
+        pager: &mut Pager,
+        id: u64,
+        reader: &mut Reader,
+        row: &mut Vec<Value>,
+    ) -> Result<()> {
         let mut cursor = match self.last.take() {
             Some((cursor, last)) if id > last && id - last <= NEAR => cursor,
             _ => Cursor::at(pager, self.root, &id)?,
         };
-        let row = loop {
+        let moved = loop {
             match cursor.next(pager)? {
                 Some((key, _)) if key < id => {}
-                Some((key, row)) if key == id => break reader.take(row)?,
+                Some((key, cell)) if key == id => break reader.take(cell, row)?,
                 _ => return Err(disagrees()),
             }
         };
         self.last = Some((cursor, id));
         // What others have added to the transaction isn't in the file.
-        reader.finish(pager, row, None)
+        reader.finish(pager, moved, None, row)
     }
 }
 
@@ -1054,11 +1108,13 @@ impl FoundRows {
         }
     }
 
+    /// Puts the next row into `row`, and returns its id.
     fn next(
         &mut self,
         pager: &mut Pager,
         reader: &mut Reader,
-    ) -> Result<Option<(u64, Vec<Value>)>> {
+        row: &mut Vec<Value>,
+    ) -> Result<Option<u64>> {
         loop {
             let Some(id) = self.ids.next() else {
                 if self.find_ids(pager)? {
@@ -1070,9 +1126,9 @@ impl FoundRows {
                 (self.current, self.range) = (self.current + 1, 0);
                 continue;
             };
-            let row = self.rows.get(pager, id, reader)?;
+            self.rows.get(pager, id, reader, row)?;
             let is_in = |lookup: &Lookup| -> Result<bool> {
-                Ok(lookup.contains(&lookup.index.entry(&row, id)?.0))
+                Ok(lookup.contains(&lookup.index.entry(row, id)?.0))
             };
             // If the row belongs somewhere else, others may be missing here.
             if !is_in(&self.lookups[self.current])? {
@@ -1083,7 +1139,7 @@ impl FoundRows {
                 is_new = is_new && !is_in(lookup)?;
             }
             if is_new {
-                return Ok(Some((id, row)));
+                return Ok(Some(id));
             }
         }
     }
@@ -1176,7 +1232,8 @@ pub fn read_in_order(
             continue;
         }
         let key = key.to_vec();
-        let mut row = rows.get(pager, id, &mut reader)?;
+        let mut row = Vec::new();
+        rows.get(pager, id, &mut reader, &mut row)?;
         if index.entry(&row, id)?.0 != key {
             return Err(disagrees());
         }

@@ -60,6 +60,10 @@ pub trait Key: Clone {
     const MAX_CELL: usize;
 
     fn to_owned(key: Self::Ref<'_>) -> Self;
+    /// Makes this the same as a key in a page.
+    fn set(&mut self, key: Self::Ref<'_>) {
+        *self = Self::to_owned(key);
+    }
     fn compare(&self, other: &Self::Ref<'_>) -> Ordering;
     /// Makes sure that an entry is small enough for a tree.
     fn check_size(&self, value: &[u8]) -> Result<()>;
@@ -145,6 +149,12 @@ impl Key for Vec<u8> {
 
     fn to_owned(key: &[u8]) -> Vec<u8> {
         key.to_vec()
+    }
+
+    /// Uses the memory that it has.
+    fn set(&mut self, key: &[u8]) {
+        self.clear();
+        self.extend_from_slice(key);
     }
 
     fn compare(&self, other: &&[u8]) -> Ordering {
@@ -318,6 +328,19 @@ fn locate<K: Key>(
         return Err(damaged());
     }
     Ok((start, key, start + payload..start + end))
+}
+
+/// The key and payload of the cell at `index`, which the caller knows to be less than
+/// [`count`].
+pub fn cell_in<K: Key>(page: &Page, index: usize) -> Result<(K::Ref<'_>, &[u8])> {
+    let start = read_u16(page, HEADER + index * SLOT);
+    if !(HEADER..PAGE_END).contains(&start) {
+        return Err(damaged());
+    }
+    let bytes = &page[start..PAGE_END];
+    let (key, payload, end) = K::read(bytes).ok_or_else(damaged)?;
+    let payload = bytes.get(payload..end).ok_or_else(damaged)?;
+    Ok((key, payload))
 }
 
 /// The key and payload of a cell.
