@@ -22,6 +22,10 @@ pub enum QueryResult {
     RolledBack,
     /// A table was created.
     Created,
+    /// An index was created, and has all rows of its table.
+    IndexCreated,
+    /// An index was dropped.
+    IndexDropped,
     /// This many rows were inserted.
     Inserted(u64),
     /// This many rows matched an `UPDATE`, whether or not their values changed.
@@ -52,11 +56,24 @@ pub fn execute(
             catalog.create_table(pager, name, columns, keys)?;
             Ok(QueryResult::Created)
         }
+        Statement::CreateIndex {
+            name,
+            table,
+            columns,
+            unique,
+        } => {
+            catalog.create_index(pager, name, table, &columns, unique)?;
+            Ok(QueryResult::IndexCreated)
+        }
+        Statement::DropIndex { name } => {
+            catalog.drop_index(pager, &name)?;
+            Ok(QueryResult::IndexDropped)
+        }
         Statement::Insert {
             table,
             columns,
             rows,
-        } => insert(pager, changes, catalog.table(&table)?, columns, rows),
+        } => insert(pager, changes, catalog, &table, columns, rows),
         Statement::Select {
             columns,
             table,
@@ -66,21 +83,20 @@ pub fn execute(
             table,
             changes: assignments,
             filter,
-        } => update(pager, changes, catalog.table(&table)?, assignments, filter),
-        Statement::Delete { table, filter } => {
-            delete(pager, changes, catalog.table(&table)?, filter)
-        }
+        } => update(pager, changes, catalog, &table, assignments, filter),
+        Statement::Delete { table, filter } => delete(pager, changes, catalog, &table, filter),
     }
 }
 
 fn insert(
     pager: &mut Pager,
     changes: &mut Changes,
-    table: &Table,
+    catalog: &Catalog,
+    table: &str,
     columns: Option<Vec<String>>,
     rows: Vec<Vec<Expr>>,
 ) -> Result<QueryResult> {
-    table.check_writable()?;
+    let table = catalog.table(table)?;
     // The index in the table of each value in VALUES.
     let targets = match columns {
         None => (0..table.columns.len()).collect(),
@@ -103,7 +119,7 @@ fn insert(
         keys.add(table, None, Some(&row))?;
         changes.insert(table.id, row::encode(&row)?)?;
     }
-    changes::check_unique(pager, changes, table, &keys)?;
+    changes::check_unique(pager, changes, catalog, table, &keys)?;
     Ok(QueryResult::Inserted(count))
 }
 
@@ -167,11 +183,12 @@ fn select(
 fn update(
     pager: &mut Pager,
     changes: &mut Changes,
-    table: &Table,
+    catalog: &Catalog,
+    table: &str,
     assignments: Vec<(String, Expr)>,
     filter: Option<Expr>,
 ) -> Result<QueryResult> {
-    table.check_writable()?;
+    let table = catalog.table(table)?;
     let mut bound: Vec<(usize, Expr<usize>)> = Vec::with_capacity(assignments.len());
     for (name, value) in assignments {
         let index = table.column_index(&name)?;
@@ -205,17 +222,18 @@ fn update(
     for (id, row) in rows {
         changes.replace(table.id, id, row);
     }
-    changes::check_unique(pager, changes, table, &keys)?;
+    changes::check_unique(pager, changes, catalog, table, &keys)?;
     Ok(QueryResult::Updated(count))
 }
 
 fn delete(
     pager: &mut Pager,
     changes: &mut Changes,
-    table: &Table,
+    catalog: &Catalog,
+    table: &str,
     filter: Option<Expr>,
 ) -> Result<QueryResult> {
-    table.check_writable()?;
+    let table = catalog.table(table)?;
     let (mut ids, mut keys) = (Vec::new(), KeyChanges::default());
     scan(pager, changes, table, filter, |id, row| {
         ids.push(id);
@@ -225,7 +243,7 @@ fn delete(
     for &id in &ids {
         changes.remove(table.id, id);
     }
-    changes::check_unique(pager, changes, table, &keys)?;
+    changes::check_unique(pager, changes, catalog, table, &keys)?;
     Ok(QueryResult::Deleted(ids.len() as u64))
 }
 

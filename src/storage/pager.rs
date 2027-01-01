@@ -538,6 +538,11 @@ impl Pager {
         result
     }
 
+    /// Does nothing for a while, so that others get their turn.
+    pub fn pause(&mut self, time: Duration) {
+        self.disk.sleep(time);
+    }
+
     fn stop_writing(&mut self) {
         if std::mem::take(&mut self.writing) {
             self.disk.unlock(Lock::Commit);
@@ -788,6 +793,12 @@ impl Pager {
     /// This ends the snapshot. If others can commit, the changes must have
     /// been made after [`Pager::start_writing`].
     pub fn commit(&mut self) -> Result<()> {
+        self.commit_part(false)
+    }
+
+    /// Like [`Pager::commit`], but can keep the claims if that succeeds, for
+    /// something that takes several commits.
+    pub fn commit_part(&mut self, keep_claims: bool) -> Result<()> {
         if self.dirty.is_empty() {
             self.rollback();
             return Ok(());
@@ -826,7 +837,9 @@ impl Pager {
             }));
         }
         self.show_synced();
-        self.end();
+        if !keep_claims {
+            self.end();
+        }
         // The commit is safe in the log whether or not this works. If it
         // doesn't, the next commit tries again.
         let _ = self.checkpoint(self.checkpoint_size);

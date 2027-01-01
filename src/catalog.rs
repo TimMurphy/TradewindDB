@@ -6,8 +6,8 @@
 //!
 //! An index is a row somewhere after its table, with its name or `NULL`, the
 //! root pages of the table and of the index, whether it is unique, and how far
-//! it has been built. A row for each of its columns follows, with the column's
-//! position in the table.
+//! it has been built, as [`Build`] says. Right after it comes a row for each of
+//! its columns, with the column's position in the table.
 
 use std::collections::{HashMap, HashSet};
 
@@ -27,7 +27,39 @@ pub struct Table {
     pub indexes: Vec<Index>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+/// How far an index has been built. Until it is finished, only commits use it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Build {
+    /// `NULL` in the file.
+    Finished,
+    /// It has the rows up to the one with this id, and every commit keeps that
+    /// part up to date. A number in the file.
+    To(u64),
+    /// Somebody has committed a row that the index can't have, so whoever is
+    /// building it has to give up. `FALSE` in the file.
+    Failed,
+}
+
+impl Build {
+    fn encode(self) -> Value {
+        match self {
+            Build::Finished => Value::Null,
+            Build::To(row) => Value::Integer(row.cast_signed()),
+            Build::Failed => Value::Boolean(false),
+        }
+    }
+
+    fn decode(value: &Value) -> Result<Build> {
+        match value {
+            Value::Null => Ok(Build::Finished),
+            Value::Integer(row) => Ok(Build::To(row.cast_unsigned())),
+            Value::Boolean(false) => Ok(Build::Failed),
+            _ => Err(damaged()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Index {
     /// `None` if it belongs to a primary key or a `UNIQUE` of its table.
     pub name: Option<String>,
@@ -35,12 +67,45 @@ pub struct Index {
     /// The positions of its columns in the table.
     pub columns: Vec<usize>,
     pub unique: bool,
-    /// While it is being built, the id of the last row that was looked at.
-    /// Those after it aren't in the index yet. `None` if it is finished.
-    pub built_to: Option<u64>,
+    pub build: Build,
+    /// The key of its first row in the catalog.
+    key: u64,
+    /// Whether the current transaction has dropped it.
+    dropped: bool,
 }
 
 impl Index {
+    #[cfg(test)]
+    pub fn sample(root: PageNo, columns: &[usize], unique: bool) -> Index {
+        Index {
+            name: None,
+            root,
+            columns: columns.to_vec(),
+            unique,
+            build: Build::Finished,
+            key: 0,
+            dropped: false,
+        }
+    }
+
+    /// Whether statements can rely on it, and have to keep it unique.
+    pub fn is_usable(&self) -> bool {
+        self.build == Build::Finished && !self.dropped
+    }
+
+    pub fn is_dropped(&self) -> bool {
+        self.dropped
+    }
+
+    /// Whether commits have to keep the entry of this row up to date.
+    pub fn has_row(&self, id: u64) -> bool {
+        match self.build {
+            Build::Finished => true,
+            Build::To(last) => id <= last,
+            Build::Failed => false,
+        }
+    }
+
     /// The values of the index's columns in a row.
     fn values(&self, row: &[Value]) -> Result<Vec<Value>> {
         let values = self.columns.iter().map(|&column| row.get(column).cloned());
@@ -64,26 +129,31 @@ impl Index {
 }
 
 impl Table {
-    /// Fails if changing the rows would leave an index out of date.
-    pub fn check_writable(&self) -> Result<()> {
-        if self.indexes.iter().any(|index| index.built_to.is_some()) {
-            return Err(Error::Semantic(format!(
-                "table '{}' has an unfinished index, which this version can't keep up to date",
-                self.name
-            )));
-        }
-        Ok(())
+    /// The error for two rows with the same key in a unique index.
+    pub fn duplicate(&self, index: &Index) -> Error {
+        let columns = index.columns.iter();
+        let names: Vec<_> = columns
+            .map(|&column| format!("'{}'", self.columns[column].name))
+            .collect();
+        let (value, column) = match names.len() {
+            1 => ("value", "column"),
+            _ => ("values", "columns"),
+        };
+        Error::Constraint(format!(
+            "two rows of table '{}' have the same {value} in {column} {}",
+            self.name,
+            names.join(", ")
+        ))
     }
 
-    /// An index for a key of this table. It has no root page yet.
-    fn new_index(&self, key: &UniqueKey) -> Result<Index> {
-        let mut columns = Vec::with_capacity(key.columns.len());
-        for name in &key.columns {
+    /// A unique index without a name for some columns of this table. It has no
+    /// root page yet.
+    fn new_index(&self, names: &[String]) -> Result<Index> {
+        let mut columns = Vec::with_capacity(names.len());
+        for name in names {
             let column = self.column_index(name)?;
             if columns.contains(&column) {
-                return Err(Error::Semantic(format!(
-                    "column '{name}' is listed twice in a key"
-                )));
+                return Err(Error::Semantic(format!("column '{name}' is listed twice")));
             }
             columns.push(column);
         }
@@ -92,7 +162,9 @@ impl Table {
             root: 0,
             columns,
             unique: true,
-            built_to: None,
+            build: Build::Finished,
+            key: 0,
+            dropped: false,
         })
     }
 
@@ -116,6 +188,10 @@ pub struct Catalog {
     version: u32,
     /// The names of the tables created since the last commit, in order.
     uncommitted: Vec<String>,
+    /// The table of an index created since then, and the index's name.
+    created: Option<(String, String)>,
+    /// The tables of which indexes have been dropped since then.
+    dropped: HashSet<String>,
 }
 
 impl Catalog {
@@ -132,7 +208,7 @@ impl Catalog {
         let mut indexes: Vec<(TableId, Index)> = Vec::new();
         let root = pager.catalog_root();
         let mut cursor = Cursor::<u64>::new(pager, root)?;
-        while let Some((_, entry)) = cursor.next(pager)? {
+        while let Some((key, entry)) = cursor.next(pager)? {
             match row::decode(entry)?.as_slice() {
                 [Value::Text(name), Value::Integer(root)] => tables.push(Table {
                     name: name.clone(),
@@ -157,7 +233,7 @@ impl Catalog {
                     Value::Integer(table),
                     Value::Integer(root),
                     Value::Boolean(unique),
-                    built_to @ (Value::Integer(_) | Value::Null),
+                    build,
                 ] => {
                     let index = Index {
                         name: match name {
@@ -167,10 +243,9 @@ impl Catalog {
                         root: decode_root(*root)?,
                         columns: Vec::new(),
                         unique: *unique,
-                        built_to: match built_to {
-                            Value::Integer(row) => Some(row.cast_unsigned()),
-                            _ => None,
-                        },
+                        build: Build::decode(build)?,
+                        key,
+                        dropped: false,
                     };
                     indexes.push((TableId::Stored(decode_root(*table)?), index));
                 }
@@ -178,6 +253,10 @@ impl Catalog {
                     let (_, index) = indexes.last_mut().ok_or_else(damaged)?;
                     let column = usize::try_from(*column).map_err(|_| damaged())?;
                     index.columns.push(column);
+                    // Removing the index relies on this.
+                    if key - index.key != index.columns.len() as u64 {
+                        return Err(damaged());
+                    }
                 }
                 _ => return Err(damaged()),
             }
@@ -199,50 +278,211 @@ impl Catalog {
             tables,
             version: pager.schema_version(),
             uncommitted: Vec::new(),
+            created: None,
+            dropped: HashSet::new(),
         })
     }
 
     /// Whether the definitions in the file are the ones that this has, leaving
-    /// aside tables created since the last commit.
+    /// aside what was created and dropped since the last commit.
     pub fn is_current(&self, pager: &Pager) -> bool {
         self.version == pager.schema_version()
     }
 
-    /// Writes the definitions of the tables created since the last commit,
-    /// and gives them and their indexes root pages. If this or the commit
-    /// fails, [`Catalog::rollback`] has to follow.
+    /// Reads the definitions as of the newest commit, if they aren't the ones
+    /// that this has. To be called after [`Pager::look_for_changes`].
+    fn newest(&self, pager: &mut Pager) -> Result<Option<Catalog>> {
+        pager.show_written();
+        let newest = match self.is_current(pager) {
+            true => Ok(None),
+            false => Catalog::load(pager).map(Some),
+        };
+        pager.show_snapshot();
+        newest
+    }
+
+    /// Writes the changes of definitions since the last commit, and gives new
+    /// tables and indexes root pages. If this or the commit fails,
+    /// [`Catalog::rollback`] has to follow.
     pub fn apply(&mut self, pager: &mut Pager) -> Result<()> {
         for name in &self.uncommitted {
             let table = self.tables.get_mut(name).ok_or_else(damaged)?;
             let root = btree::create::<u64>(pager)?;
             table.id = TableId::Stored(root);
-            let mut entries = encode_table(name, root, &table.columns)?;
-            for index in &mut table.indexes {
-                index.root = btree::create::<Vec<u8>>(pager)?;
-                entries.extend(encode_index(root, index)?);
-            }
+            let entries = encode_table(name, root, &table.columns)?;
             changes::append(pager, pager.catalog_root(), &entries)?;
+            for index in &mut table.indexes {
+                add_index(pager, root, index)?;
+            }
             pager.schema_changed();
+        }
+        for name in &self.dropped {
+            let table = self.tables.get(name).ok_or_else(damaged)?;
+            for index in table.indexes.iter().filter(|index| index.dropped) {
+                remove_index(pager, index)?;
+            }
+        }
+        if let Some((table, name)) = &self.created {
+            let table = self.tables.get_mut(table).ok_or_else(damaged)?;
+            let TableId::Stored(root) = table.id else {
+                return Err(damaged());
+            };
+            for index in &mut table.indexes {
+                if !index.dropped && index.name.as_ref() == Some(name) {
+                    add_index(pager, root, index)?;
+                }
+            }
         }
         Ok(())
     }
 
-    /// Whether any tables have been created since the last commit.
+    /// Whether any definitions have changed since the last commit.
     pub fn has_changes(&self) -> bool {
-        !self.uncommitted.is_empty()
+        !self.uncommitted.is_empty() || self.created.is_some() || !self.dropped.is_empty()
+    }
+
+    /// The name of an index that was created since the last commit. It is empty,
+    /// and has to be built.
+    pub fn created_index(&self) -> Option<&str> {
+        self.created.as_ref().map(|(_, name)| &name[..])
     }
 
     /// To be called when the pager has committed what [`Catalog::apply`] wrote,
-    /// with the version of the definitions if this has all of them.
-    pub fn commit(&mut self, version: Option<u32>) {
-        self.version = version.unwrap_or(self.version);
+    /// with the version of the definitions. This must have all others.
+    pub fn commit(&mut self, version: u32) {
+        self.version = version;
         self.uncommitted.clear();
+        self.created = None;
+        for name in self.dropped.drain() {
+            if let Some(table) = self.tables.get_mut(&name) {
+                table.indexes.retain(|index| !index.dropped);
+            }
+        }
     }
 
-    /// Forgets the tables created since the last commit.
+    /// Forgets what was created and dropped since the last commit.
     pub fn rollback(&mut self) {
         for name in self.uncommitted.drain(..) {
             self.tables.remove(&name);
+        }
+        if let Some((table, name)) = self.created.take()
+            && let Some(table) = self.tables.get_mut(&table)
+        {
+            let is_new = |index: &Index| !index.dropped && index.name.as_ref() == Some(&name);
+            table.indexes.retain(|index| !is_new(index));
+        }
+        for name in self.dropped.drain() {
+            if let Some(table) = self.tables.get_mut(&name) {
+                for index in &mut table.indexes {
+                    index.dropped = false;
+                }
+            }
+        }
+    }
+
+    /// Finds an index by its name, and the table that it is for.
+    pub fn index(&self, name: &str) -> Option<(&Table, &Index)> {
+        self.tables.values().find_map(|table| {
+            let mut indexes = table.indexes.iter();
+            let index =
+                indexes.find(|index| index.name.as_deref() == Some(name) && !index.dropped)?;
+            Some((table, index))
+        })
+    }
+
+    /// The names of the indexes that somebody has begun to build.
+    pub fn unfinished_indexes(&self) -> Vec<String> {
+        let indexes = self.tables.values().flat_map(|table| &table.indexes);
+        let unfinished = indexes.filter(|index| index.build != Build::Finished);
+        unfinished.filter_map(|index| index.name.clone()).collect()
+    }
+
+    /// Claims the name of an index, before the transaction changes what it
+    /// stands for. Waits if another transaction has done that, and fails if it
+    /// was committed since the snapshot. An index that is still being built has
+    /// its name claimed all the time.
+    fn claim_index(&self, pager: &mut Pager, name: &str) -> Result<()> {
+        // Names of tables have no spaces.
+        let key = changes::hash(format!("index {name}").as_bytes());
+        pager.claim(pager.catalog_root(), &[key])?;
+        if !pager.look_for_changes()? {
+            return Ok(());
+        }
+        if let Some(newest) = self.newest(pager)? {
+            let found = |catalog: &Catalog| {
+                let found = catalog.index(name);
+                found.map(|(table, index)| (table.id, index.clone()))
+            };
+            if found(&newest) != found(self) {
+                pager.settle()?;
+                return Err(Error::Conflict(
+                    "another transaction has created or dropped the same index".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether an index, which this snapshot has, is still there as of the newest
+    /// commit. To be called after [`Pager::look_for_changes`].
+    pub fn still_has(&self, pager: &mut Pager, index: &Index) -> Result<bool> {
+        let Some(newest) = self.newest(pager)? else {
+            return Ok(true);
+        };
+        let mut tables = newest.tables.values();
+        Ok(tables.any(|table| table.indexes.contains(index)))
+    }
+
+    /// Adds an empty index, which has to be built once this is committed, and
+    /// keeps its name claimed. If a session was killed while it was building one
+    /// with the same name, this takes its place.
+    pub fn create_index(
+        &mut self,
+        pager: &mut Pager,
+        name: String,
+        table: String,
+        columns: &[String],
+        unique: bool,
+    ) -> Result<()> {
+        let index = Index {
+            name: Some(name.clone()),
+            unique,
+            build: Build::To(0),
+            ..self.table(&table)?.new_index(columns)?
+        };
+        let exists = self.index(&name);
+        if exists.is_some_and(|(_, index)| index.build == Build::Finished) {
+            return Err(Error::Semantic(format!("index '{name}' already exists")));
+        }
+        btree::check_size(&encode_index(0, &index, index.build)?)?;
+        self.claim_index(pager, &name)?;
+        self.mark_dropped(&name);
+        if let Some(table) = self.tables.get_mut(&table) {
+            table.indexes.push(index);
+        }
+        self.created = Some((table, name));
+        Ok(())
+    }
+
+    /// Drops an index. This also works for an unfinished one, if nobody is
+    /// building it any more.
+    pub fn drop_index(&mut self, pager: &mut Pager, name: &str) -> Result<()> {
+        if self.index(name).is_none() {
+            return Err(Error::Semantic(format!("there is no index '{name}'")));
+        }
+        self.claim_index(pager, name)?;
+        self.mark_dropped(name);
+        Ok(())
+    }
+
+    fn mark_dropped(&mut self, name: &str) {
+        for table in self.tables.values_mut() {
+            for index in &mut table.indexes {
+                if index.name.as_deref() == Some(name) {
+                    index.dropped = true;
+                    self.dropped.insert(table.name.clone());
+                }
+            }
         }
     }
 
@@ -304,7 +544,7 @@ impl Catalog {
             )));
         }
         for key in keys {
-            let index = table.new_index(&key)?;
+            let index = table.new_index(&key.columns)?;
             if key.primary {
                 for &column in &index.columns {
                     table.columns[column].not_null = true;
@@ -321,19 +561,14 @@ impl Catalog {
         // The catalog's rows are never claimed for anything else. Two names
         // with the same hash only make one transaction wait for no reason.
         pager.claim(pager.catalog_root(), &[changes::hash(name.as_bytes())])?;
-        if pager.look_for_changes()? {
-            pager.show_written();
-            let newest = match self.is_current(pager) {
-                true => Ok(None),
-                false => Catalog::load(pager).map(Some),
-            };
-            pager.show_snapshot();
-            if newest?.is_some_and(|newest| newest.tables.contains_key(&name)) {
-                pager.settle()?;
-                return Err(Error::Conflict(
-                    "another transaction has created a table with the same name".into(),
-                ));
-            }
+        if pager.look_for_changes()?
+            && let Some(newest) = self.newest(pager)?
+            && newest.tables.contains_key(&name)
+        {
+            pager.settle()?;
+            return Err(Error::Conflict(
+                "another transaction has created a table with the same name".into(),
+            ));
         }
 
         self.uncommitted.push(name.clone());
@@ -359,22 +594,57 @@ fn encode_table(name: &str, root: PageNo, columns: &[Column]) -> Result<Vec<Vec<
     Ok(entries)
 }
 
-/// The rows of the catalog that define an index. `table` is the root page of
-/// its table.
-fn encode_index(table: PageNo, index: &Index) -> Result<Vec<Vec<u8>>> {
-    let mut entries = vec![row::encode(&[
+/// The first of the rows of the catalog that define an index. `table` is the
+/// root page of its table.
+fn encode_index(table: PageNo, index: &Index, build: Build) -> Result<Vec<u8>> {
+    row::encode(&[
         index.name.clone().map_or(Value::Null, Value::Text),
         Value::Integer(i64::from(table)),
         Value::Integer(i64::from(index.root)),
         Value::Boolean(index.unique),
-        index
-            .built_to
-            .map_or(Value::Null, |row| Value::Integer(row.cast_signed())),
-    ])?];
+        build.encode(),
+    ])
+}
+
+/// Gives an index a root page, and adds it to the catalog in the file. `table`
+/// is the root page of its table.
+fn add_index(pager: &mut Pager, table: PageNo, index: &mut Index) -> Result<()> {
+    index.root = btree::create::<Vec<u8>>(pager)?;
+    let mut entries = vec![encode_index(table, index, index.build)?];
     for &column in &index.columns {
         entries.push(row::encode(&[Value::Integer(column as i64)])?);
     }
-    Ok(entries)
+    index.key = changes::append(pager, pager.catalog_root(), &entries)?;
+    pager.schema_changed();
+    Ok(())
+}
+
+/// Frees the pages of an index, and takes it out of the catalog in the file.
+pub fn remove_index(pager: &mut Pager, index: &Index) -> Result<()> {
+    btree::destroy::<Vec<u8>>(pager, index.root)?;
+    for key in index.key..=index.key + index.columns.len() as u64 {
+        btree::remove(pager, pager.catalog_root(), &key)?;
+    }
+    pager.schema_changed();
+    Ok(())
+}
+
+/// Saves how far an index has been built.
+pub fn set_build(pager: &mut Pager, table: &Table, index: &Index, build: Build) -> Result<()> {
+    let TableId::Stored(root) = table.id else {
+        return Err(damaged());
+    };
+    let entry = encode_index(root, index, build)?;
+    btree::replace(pager, pager.catalog_root(), &index.key, &entry)?;
+    pager.schema_changed();
+    Ok(())
+}
+
+/// Reads how far an index has been built.
+pub fn read_build(pager: &mut Pager, index: &Index) -> Result<Build> {
+    let entry = btree::get(pager, pager.catalog_root(), &index.key)?;
+    let entry = row::decode(entry.ok_or_else(damaged)?)?;
+    Build::decode(entry.get(4).ok_or_else(damaged)?)
 }
 
 fn decode_root(root: i64) -> Result<PageNo> {
@@ -449,65 +719,55 @@ mod tests {
     fn index(name: Option<&str>, root: PageNo, columns: &[usize]) -> Index {
         Index {
             name: name.map(String::from),
-            root,
-            columns: columns.to_vec(),
-            unique: false,
-            built_to: None,
+            ..Index::sample(root, columns, false)
         }
+    }
+
+    /// The rows of an index in the catalog.
+    fn encode(table: PageNo, index: &Index) -> Vec<Vec<u8>> {
+        let mut entries = vec![encode_index(table, index, index.build).unwrap()];
+        for &column in &index.columns {
+            entries.push(row::encode(&[Value::Integer(column as i64)]).unwrap());
+        }
+        entries
     }
 
     #[test]
     fn indexes_are_found_again() {
         let (disk, [a, b]) = disk_with_tables();
-        let of_a = || {
-            let primary = Index {
-                unique: true,
-                ..index(None, 20, &[1, 0])
-            };
-            let unfinished = Index {
-                built_to: Some(u64::MAX),
-                ..index(Some("i"), 21, &[0])
-            };
-            [primary, unfinished, index(None, 22, &[1])]
+        let with_build = |build, index| Index { build, ..index };
+        let first = Index {
+            unique: true,
+            ..index(None, 20, &[1, 0])
         };
-        let of_b = || [index(Some("j"), 23, &[1])];
+        let second = with_build(Build::To(u64::MAX), index(Some("i"), 21, &[0]));
+        let third = with_build(Build::Failed, index(None, 22, &[1]));
+        let other = index(Some("j"), 23, &[1]);
         // Those of one table don't have to be next to each other.
-        let [first, second, third] = of_a();
-        let [other] = of_b();
-        for (table, index) in [(a, first), (b, other), (a, second), (a, third)] {
-            append(&disk, &encode_index(table, &index).unwrap());
+        for (table, index) in [(a, &first), (b, &other), (a, &second), (a, &third)] {
+            append(&disk, &encode(table, index));
         }
 
         let mut pager = open(&disk);
         let catalog = Catalog::load(&mut pager).unwrap();
-        assert_eq!(catalog.tables["a"].indexes, of_a());
-        assert_eq!(catalog.tables["b"].indexes, of_b());
-        pager.close().unwrap();
-
-        // The table can be read, but not changed without updating its indexes.
-        let mut db = Database::open_on(Box::new(disk)).unwrap();
-        db.execute("SELECT * FROM a").unwrap();
-        for sql in [
-            "INSERT INTO a VALUES (2, 'two')",
-            "UPDATE a SET x = 2",
-            "DELETE FROM a",
-        ] {
-            let error = db.execute(sql).unwrap_err().to_string();
-            assert!(error.contains("unfinished index"), "{error}");
-        }
-        db.execute("CREATE TABLE c (x INTEGER)").unwrap();
-        db.execute("INSERT INTO c VALUES (1)").unwrap();
+        let indexes = |table: &str| {
+            let indexes = catalog.tables[table].indexes.iter().cloned();
+            indexes
+                .map(|index| Index { key: 0, ..index })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(indexes("a"), [first, second, third]);
+        assert_eq!(indexes("b"), [other]);
     }
 
     #[test]
     fn damaged_indexes_are_noticed() {
         let (good, [a, _]) = disk_with_tables();
-        let encode = |table, index| encode_index(table, &index).unwrap();
-        let fine = || encode(a, index(Some("i"), 20, &[0]));
+        let fine = || encode(a, &index(Some("i"), 20, &[0]));
         let cases = [
-            ("no such table", encode(20, index(None, 20, &[0]))),
-            ("no columns", encode(a, index(None, 20, &[]))),
-            ("no such column", encode(a, index(None, 20, &[0, 2]))),
+            ("no such table", encode(20, &index(None, 20, &[0]))),
+            ("no columns", encode(a, &index(None, 20, &[]))),
+            ("no such column", encode(a, &index(None, 20, &[0, 2]))),
             ("the same name twice", [fine(), fine()].concat()),
             ("only a column", fine().split_off(1)),
             (

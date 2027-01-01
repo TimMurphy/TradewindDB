@@ -295,6 +295,112 @@ fn keys_that_make_no_sense_are_refused() {
 }
 
 #[test]
+fn indexes_can_be_created_and_dropped() {
+    let file = TempFile::new("indexes");
+    let mut db = sample(&file);
+    let created = db.execute("CREATE INDEX names ON t (name, id)");
+    assert_eq!(created.unwrap(), QueryResult::IndexCreated);
+    db.execute("CREATE UNIQUE INDEX ids ON t (id)").unwrap();
+    let constraint = |db: &mut Database, sql: &str| match db.execute(sql) {
+        Err(Error::Constraint(reason)) => reason,
+        other => panic!("{sql}: {other:?}"),
+    };
+    let reason = constraint(&mut db, "INSERT INTO t VALUES (1, 'again', TRUE)");
+    assert_eq!(
+        reason,
+        "two rows of table 't' have the same value in column 'id'"
+    );
+    db.close().unwrap();
+
+    let mut db = file.open();
+    constraint(&mut db, "UPDATE t SET id = 2 WHERE name = 'one'");
+    let found = rows(&mut db, "SELECT id FROM t WHERE name = 'two'");
+    assert_eq!(found, [[int(2)]]);
+    // Rows that are there already can break the rule too. Those with a NULL
+    // don't count.
+    db.execute("INSERT INTO t VALUES (5, NULL, TRUE)").unwrap();
+    db.execute("CREATE UNIQUE INDEX other ON t (name)").unwrap();
+    db.execute("DROP INDEX other").unwrap();
+    db.execute("INSERT INTO t VALUES (6, 'two', TRUE)").unwrap();
+    let reason = constraint(&mut db, "CREATE UNIQUE INDEX other ON t (name)");
+    assert!(reason.contains("the same value in column 'name'"));
+    db.execute("CREATE INDEX other ON t (name)").unwrap();
+
+    let dropped = db.execute("DROP INDEX ids");
+    assert_eq!(dropped.unwrap(), QueryResult::IndexDropped);
+    db.execute("INSERT INTO t VALUES (1, 'again', TRUE)")
+        .unwrap();
+
+    for (sql, expected) in [
+        (
+            "CREATE INDEX other ON t (id)",
+            "index 'other' already exists",
+        ),
+        ("CREATE INDEX i ON missing (id)", "missing"),
+        ("CREATE INDEX i ON t (missing)", "missing"),
+        ("CREATE INDEX i ON t (id, ID)", "listed twice"),
+        ("DROP INDEX ids", "there is no index 'ids'"),
+    ] {
+        match db.execute(sql) {
+            Err(Error::Semantic(reason)) => assert!(reason.contains(expected), "{sql}: {reason}"),
+            other => panic!("{sql}: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn only_drop_index_can_be_part_of_a_transaction() {
+    let file = TempFile::new("indexes-transaction");
+    let mut db = sample(&file);
+    db.execute("CREATE UNIQUE INDEX i ON t (id)").unwrap();
+    let insert = "INSERT INTO t VALUES (1, 'again', TRUE)";
+    for end in ["ROLLBACK", "COMMIT"] {
+        db.execute("BEGIN").unwrap();
+        db.execute("DROP INDEX i").unwrap();
+        assert!(db.execute("SELECT * FROM t WHERE id = 1").is_ok());
+        db.execute(insert).unwrap();
+        db.execute(end).unwrap();
+        assert_eq!(db.execute("DROP INDEX i").is_ok(), end == "ROLLBACK");
+        if end == "ROLLBACK" {
+            db.execute("CREATE UNIQUE INDEX i ON t (id)").unwrap();
+            assert!(db.execute(insert).is_err());
+        }
+    }
+    assert_eq!(rows(&mut db, "SELECT * FROM t WHERE id = 1").len(), 2);
+
+    db.execute("BEGIN").unwrap();
+    let result = db.execute("CREATE INDEX i ON t (id)");
+    assert!(matches!(result, Err(Error::Semantic(_))), "{result:?}");
+    assert!(matches!(db.execute("COMMIT"), Err(Error::Aborted)));
+}
+
+/// Dropping an index, and failing to create one, gives all of its pages back.
+#[test]
+fn the_space_of_dropped_indexes_is_used_again() {
+    let file = TempFile::new("indexes-space");
+    let mut db = file.open();
+    db.execute("CREATE TABLE t (n INTEGER, text TEXT)").unwrap();
+    // More rows than are added in one commit.
+    let values: Vec<_> = (0..5000)
+        .map(|n| format!("({n}, '{}{n}')", "x".repeat(100)))
+        .collect();
+    db.execute(&format!("INSERT INTO t VALUES {}", values.join(", ")))
+        .unwrap();
+    db.execute("INSERT INTO t VALUES (4999, 'twice')").unwrap();
+    let mut sizes = Vec::new();
+    for _ in 0..4 {
+        db.execute("CREATE INDEX i ON t (text)").unwrap();
+        db.execute("DROP INDEX i").unwrap();
+        let result = db.execute("CREATE UNIQUE INDEX i ON t (n)");
+        assert!(matches!(result, Err(Error::Constraint(_))), "{result:?}");
+        db.close().unwrap();
+        sizes.push(std::fs::metadata(&file).unwrap().len());
+        db = file.open();
+    }
+    assert_eq!(sizes, [sizes[0]; 4]);
+}
+
+#[test]
 fn update_changes_matching_rows() {
     let file = TempFile::new("update");
     let mut db = file.open();
@@ -463,7 +569,9 @@ fn a_database_that_an_older_version_has_open_is_refused() {
     older.lock().unwrap();
     assert!(matches!(Database::open(&file), Err(Error::Locked)));
     assert!(!file.lock_folder().exists());
-    drop(older);
+    // Closing it isn't enough while another test starts a program, which has a
+    // copy of every open file for a moment.
+    older.unlock().unwrap();
     file.open();
 }
 

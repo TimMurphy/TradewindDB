@@ -44,7 +44,7 @@ pub fn find<'t>(table: &'t Table, condition: &Expr<usize>) -> Option<Lookup<'t>>
     let mut best = None;
     for index in &table.indexes {
         // Rows are missing in those that are still being built.
-        if index.built_to.is_some() {
+        if !index.is_usable() {
             continue;
         }
         let equal: Vec<_> = index
@@ -157,6 +157,7 @@ fn least(a: Option<Vec<u8>>, b: Option<Vec<u8>>) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::catalog::Build;
     use crate::changes::TableId;
     use crate::expr;
     use crate::sql::ast::{Column, Command, Statement};
@@ -171,16 +172,9 @@ mod tests {
             data_type: DataType::Integer,
             not_null: false,
         });
-        let indexes = indexes
-            .iter()
-            .enumerate()
-            .map(|(i, (unique, columns))| Index {
-                name: None,
-                root: i as u32,
-                columns: columns.to_vec(),
-                unique: *unique,
-                built_to: None,
-            });
+        let indexes = indexes.iter().enumerate();
+        let indexes =
+            indexes.map(|(i, (unique, columns))| Index::sample(i as u32, columns, *unique));
         Table {
             name: "t".into(),
             id: TableId::New(0),
@@ -237,7 +231,7 @@ mod tests {
             assert_eq!(found, expected, "{sql}");
         }
         // One that is being built lacks rows.
-        table.indexes[2].built_to = Some(5);
+        table.indexes[2].build = Build::To(5);
         assert_eq!(find(&table, &condition(&table, "d = 1")), None);
     }
 

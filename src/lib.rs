@@ -23,6 +23,7 @@
 
 #![forbid(unsafe_code)]
 
+mod build;
 mod catalog;
 mod changes;
 mod error;
@@ -42,6 +43,7 @@ pub use error::{Error, Result};
 pub use exec::QueryResult;
 pub use value::{DataType, Value};
 
+use build::Step;
 use catalog::Catalog;
 use changes::Changes;
 use sql::ast::{Command, Statement};
@@ -58,9 +60,11 @@ const WAIT_LIMIT: Duration = Duration::from_secs(10);
 ///
 /// Transactions see the database as it was at their `BEGIN`, plus their own
 /// changes. They only get in each other's way if they change the same row, use
-/// the same key in a table with a `PRIMARY KEY` or `UNIQUE`, or create tables
-/// with the same name. Then the second waits until the first has
-/// ended, and if that was committed, fails with [`Error::Conflict`].
+/// the same key in a table with a `PRIMARY KEY` or a unique index, or create
+/// or drop something with the same name. Then the second waits until the first
+/// has ended, and if that was committed, fails with [`Error::Conflict`]. So does
+/// a transaction with rows that don't fit an index that was created since its
+/// `BEGIN`.
 pub struct Database {
     pager: Pager,
     catalog: Catalog,
@@ -68,6 +72,8 @@ pub struct Database {
     changes: Changes,
     transaction: Transaction,
     wait_limit: Option<Duration>,
+    /// How many rows each commit adds to an index that is being built.
+    build_rows: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,18 +97,45 @@ impl Database {
         pager.begin()?;
         let catalog = Catalog::load(&mut pager)?;
         pager.end();
-        Ok(Database {
+        let mut db = Database {
             pager,
             catalog,
             changes: Changes::default(),
             transaction: Transaction::None,
             wait_limit: Some(WAIT_LIMIT),
-        })
+            build_rows: build::ROWS,
+        };
+        db.remove_abandoned_indexes();
+        Ok(db)
+    }
+
+    /// Removes indexes whose sessions were closed or killed while they were
+    /// building them. They do no harm, other than taking up space and time, so
+    /// if this doesn't work, it is left to the next session.
+    fn remove_abandoned_indexes(&mut self) {
+        for name in self.catalog.unfinished_indexes() {
+            // The name of one that is still being built is claimed.
+            self.pager.set_wait(Some(Duration::ZERO));
+            let result = self.begin().and_then(|()| {
+                // It may have been finished since the catalog was read. If that
+                // happens after this, dropping it is a conflict.
+                if !self.catalog.unfinished_indexes().contains(&name) {
+                    return Ok(());
+                }
+                self.catalog.drop_index(&mut self.pager, &name)?;
+                self.commit()
+            });
+            if result.is_err() {
+                self.rollback();
+            }
+            self.pager.end();
+        }
     }
 
     /// Sets how long a statement may wait for other transactions that have
-    /// changed the same rows or keys, before it fails with [`Error::Timeout`]. `None`
-    /// is for as long as it takes. It is 10 seconds unless this is called.
+    /// changed the same rows, keys or names, before it fails with
+    /// [`Error::Timeout`]. `None` is for as long as it takes. It is 10 seconds
+    /// unless this is called.
     pub fn set_wait_limit(&mut self, limit: Option<Duration>) {
         self.wait_limit = limit;
     }
@@ -120,6 +153,10 @@ impl Database {
     /// Any error during a transaction aborts it, which also undoes them. From
     /// then on every statement but `ROLLBACK` fails with [`Error::Aborted`].
     /// A transaction's changes are held in memory until it ends.
+    ///
+    /// `CREATE INDEX` can't be part of a transaction, because it takes several
+    /// commits, between which others can commit too. If the program is killed
+    /// before the last one, there is no index.
     ///
     /// A transaction that fails with [`Error::Conflict`] has to be run again.
     /// This does that by itself for a statement outside a transaction.
@@ -175,6 +212,9 @@ impl Database {
                 self.transaction = Transaction::None;
                 Ok(QueryResult::RolledBack)
             }
+            Command::Statement(Statement::CreateIndex { .. }) if open => Err(Error::Semantic(
+                "CREATE INDEX can't be part of a transaction".into(),
+            )),
             Command::Statement(statement) if open => self.run_statement(statement),
             Command::Statement(statement) => self.run_alone(statement, sql),
         }
@@ -196,6 +236,11 @@ impl Database {
             self.begin()?;
             match self.run_statement(statement) {
                 Err(Error::Conflict(_)) => {
+                    // If it has the rows, nobody is left to wait for. Otherwise
+                    // it gave them up because of a circle.
+                    if !self.pager.has_claims() && self.pager.waited_too_long() {
+                        return Err(Error::Timeout);
+                    }
                     // The rows stay claimed. Otherwise a statement that
                     // changes many could conflict again every time.
                     self.pager.end_snapshot();
@@ -204,15 +249,21 @@ impl Database {
                 }
                 result => {
                     let result = result?;
-                    self.commit()?;
-                    self.pager.end();
-                    return Ok(result);
+                    let index = self.catalog.created_index().map(String::from);
+                    match self.commit() {
+                        // Somebody has just finished an index. That wasn't
+                        // waited for, so it doesn't count as a timeout.
+                        Err(Error::Conflict(_)) => {}
+                        Err(e) => return Err(e),
+                        Ok(()) => {
+                            if let Some(name) = index {
+                                self.build(&name)?;
+                            }
+                            self.pager.end();
+                            return Ok(result);
+                        }
+                    }
                 }
-            }
-            // If it has the rows, nobody is left to wait for. Otherwise it gave
-            // them up because of a circle.
-            if !self.pager.has_claims() && self.pager.waited_too_long() {
-                return Err(Error::Timeout);
             }
             // Conflicts are rare, so this is better than keeping a copy of
             // every statement, which can be large.
@@ -220,6 +271,40 @@ impl Database {
                 unreachable!("this was a statement before");
             };
             statement = again;
+        }
+    }
+
+    /// Adds all rows of its table to an index that has just been created, and
+    /// whose name is still claimed.
+    fn build(&mut self, name: &str) -> Result<()> {
+        loop {
+            match self.build_step(name) {
+                Ok(true) => return Ok(()),
+                Ok(false) => self.pager.pause(build::PAUSE),
+                Err(e) => {
+                    self.rollback();
+                    if self.pager.check_usable().is_ok() {
+                        self.remove_abandoned_indexes();
+                    }
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    /// Makes one commit of a build. Returns whether it was the last.
+    fn build_step(&mut self, name: &str) -> Result<bool> {
+        let Some((table, index)) = self.catalog.index(name) else {
+            return Err(Error::corrupt("an index has gone missing"));
+        };
+        self.pager.begin()?;
+        self.pager.start_writing()?;
+        let step = build::step(&mut self.pager, table, index, self.build_rows)?;
+        self.pager.commit_part(matches!(step, Step::Partial))?;
+        match step {
+            Step::Partial => Ok(false),
+            Step::Finished => Ok(true),
+            Step::Removed(e) => Err(e),
         }
     }
 
@@ -232,17 +317,44 @@ impl Database {
         Ok(())
     }
 
+    /// Saves the changes of the transaction, and ends it. If this fails, they
+    /// are forgotten.
     fn commit(&mut self) -> Result<()> {
+        let result = self.apply_and_commit();
+        if result.is_err() {
+            self.rollback();
+        }
+        if let Err(Error::Conflict(_)) = result {
+            // The next snapshot has to have what this conflicts with.
+            self.pager.settle()?;
+        }
+        result
+    }
+
+    fn apply_and_commit(&mut self) -> Result<()> {
         if self.changes.is_empty() && !self.catalog.has_changes() {
             return Ok(());
         }
         self.pager.start_writing()?;
-        let knows_all = self.catalog.is_current(&self.pager);
+        let is_current = self.catalog.is_current(&self.pager);
         self.catalog.apply(&mut self.pager)?;
-        self.changes.apply(&mut self.pager, &self.catalog)?;
-        let version = knows_all.then(|| self.pager.schema_version());
-        self.pager.commit()?;
-        self.catalog.commit(version);
+        // This also has what was just applied.
+        let newest = match is_current {
+            true => None,
+            false => Some(Catalog::load(&mut self.pager)?),
+        };
+        let version = self.pager.schema_version();
+        // If this makes an index fail, the version changes once more, and the
+        // next transaction reads the catalog again.
+        let changes = &self.changes;
+        changes.apply(&mut self.pager, &self.catalog, newest.as_ref())?;
+        // An index that was created still has to be built.
+        let keep_claims = self.catalog.created_index().is_some();
+        self.pager.commit_part(keep_claims)?;
+        match newest {
+            Some(newest) => self.catalog = newest,
+            None => self.catalog.commit(version),
+        }
         self.changes.clear();
         Ok(())
     }

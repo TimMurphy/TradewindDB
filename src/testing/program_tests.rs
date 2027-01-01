@@ -4,7 +4,8 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::changes::tests::check_indexes;
+use crate::changes::tests::{check_indexes, try_check_indexes};
+use crate::sql::{ast::Command, parse};
 use crate::storage::disk::{Disk, FileId, Lock, LockKind};
 use crate::testing::Random;
 use crate::testing::interleave::interleave;
@@ -659,6 +660,386 @@ fn keys_stay_unique_when_programs_use_them_at_the_same_time() {
     );
 }
 
+/// Creates an index, without adding any rows to it yet.
+fn begin_build(db: &mut Database, sql: &str) {
+    let Ok(Command::Statement(statement)) = parse(sql) else {
+        panic!("{sql}");
+    };
+    db.build_rows = 2;
+    db.pager.set_wait(Some(Duration::from_secs(1)));
+    db.begin().unwrap();
+    db.run_statement(statement).unwrap();
+    db.commit().unwrap();
+}
+
+/// A database with the numbers 1 to 5 in a table.
+fn disk_with_numbers() -> SimDisk {
+    let disk = SimDisk::new();
+    let mut db = session(&disk);
+    db.execute("CREATE TABLE t (n INTEGER, text TEXT)").unwrap();
+    db.execute("INSERT INTO t (n) VALUES (1), (2), (3), (4), (5)")
+        .unwrap();
+    disk
+}
+
+fn unfinished(disk: &SimDisk) -> Vec<String> {
+    let mut db = session(disk);
+    db.begin().unwrap();
+    db.catalog.unfinished_indexes()
+}
+
+/// Others change rows that the index has already, and some that it doesn't have
+/// yet, and aren't held up.
+#[test]
+fn others_can_commit_while_an_index_is_built() {
+    let disk = disk_with_numbers();
+    let (mut db, mut other) = (session(&disk), session(&disk));
+    other.set_wait_limit(Some(Duration::ZERO));
+    // It doesn't know the index when it is committed.
+    let mut older = session(&disk);
+    older.execute("BEGIN").unwrap();
+    older.execute("UPDATE t SET n = 20 WHERE n = 2").unwrap();
+    older.execute("INSERT INTO t (n) VALUES (7)").unwrap();
+
+    begin_build(&mut db, "CREATE UNIQUE INDEX i ON t (n)");
+    assert_eq!(check_indexes(&mut other), 0);
+    assert!(!db.build_step("i").unwrap());
+    assert_eq!(check_indexes(&mut other), 2);
+    older.execute("COMMIT").unwrap();
+    for sql in [
+        "INSERT INTO t (n) VALUES (6)",
+        "UPDATE t SET n = -n WHERE n = 1 OR n = 4",
+        "DELETE FROM t WHERE n = 3 OR n = 20",
+        "UPDATE t SET n = 1 WHERE n = 5",
+    ] {
+        other.execute(sql).unwrap();
+        check_indexes(&mut other);
+    }
+    assert_eq!(check_indexes(&mut other), 1);
+    while !db.build_step("i").unwrap() {
+        check_indexes(&mut other);
+    }
+    // -1, -4, 1, 7 and 6.
+    assert_eq!(check_indexes(&mut other), 5);
+    let result = other.execute("INSERT INTO t (n) VALUES (7)");
+    assert!(matches!(result, Err(Error::Constraint(_))), "{result:?}");
+}
+
+/// Whatever others commit during a build is fine for them. If it doesn't fit
+/// the index, the build fails.
+#[test]
+fn a_build_gives_way_to_other_changes() {
+    for (sql, fits) in [
+        // The first two rows are in the index by then, and the last one isn't.
+        ("UPDATE t SET n = 1 WHERE n = 2", true),
+        ("UPDATE t SET n = 1 WHERE n = 5", true),
+        ("INSERT INTO t VALUES (1, '')", true),
+        ("UPDATE t SET text = 'LONG' WHERE n = 1", false),
+        ("INSERT INTO t VALUES (9, 'LONG')", false),
+    ] {
+        let disk = disk_with_numbers();
+        let (mut db, mut other) = (session(&disk), session(&disk));
+        other.execute("UPDATE t SET text = ''").unwrap();
+        begin_build(&mut db, "CREATE UNIQUE INDEX i ON t (n, text)");
+        assert!(!db.build_step("i").unwrap());
+        other.execute(&sql.replace("LONG", &long_key())).unwrap();
+        // It doesn't get in the way after it has failed either.
+        other.execute("UPDATE t SET n = 3 WHERE n = 4").unwrap();
+        other.execute("DELETE FROM t WHERE n = 3").unwrap();
+        let error = db.build("i").unwrap_err();
+        let is_right = match error {
+            Error::Constraint(_) => fits || sql.starts_with("UPDATE"),
+            Error::Limit(_) => !fits && sql.starts_with("INSERT"),
+            _ => false,
+        };
+        assert!(is_right, "{sql}: {error}");
+        assert!(unfinished(&disk).is_empty());
+        other.execute("SELECT * FROM t").unwrap();
+        assert!(other.catalog.index("i").is_none());
+    }
+}
+
+/// Fits in a row, but not in an index, where each of these takes two bytes.
+fn long_key() -> String {
+    "\0".repeat(600)
+}
+
+/// A transaction that began before there was an index has to be run again if
+/// its rows don't fit. A single statement does that by itself.
+#[test]
+fn older_transactions_can_conflict_with_an_index() {
+    let long = long_key();
+    let disk = disk_with_numbers();
+    let mut db = session(&disk);
+    let changes = [
+        "INSERT INTO t (n) VALUES (5)".to_string(),
+        "UPDATE t SET n = 1 WHERE n = 2".to_string(),
+        format!("INSERT INTO t VALUES (6, '{long}')"),
+    ];
+    for sql in &changes {
+        let mut older = session(&disk);
+        older.execute("BEGIN").unwrap();
+        older.execute(sql).unwrap();
+        db.execute("CREATE UNIQUE INDEX i ON t (n)").unwrap();
+        db.execute("CREATE INDEX j ON t (text, n)").unwrap();
+        let result = older.execute("COMMIT");
+        assert!(matches!(result, Err(Error::Conflict(_))), "{result:?}");
+        older.execute("ROLLBACK").unwrap();
+        older.execute("BEGIN").unwrap();
+        let result = older.execute(sql);
+        let is_right = match sql.contains(&long) {
+            true => matches!(result, Err(Error::Limit(_))),
+            false => matches!(result, Err(Error::Constraint(_))),
+        };
+        assert!(is_right, "{result:?}");
+        db.execute("DROP INDEX i").unwrap();
+        db.execute("DROP INDEX j").unwrap();
+    }
+
+    // If the index has gone, neither its pages nor its rules matter.
+    db.execute("CREATE UNIQUE INDEX i ON t (n)").unwrap();
+    let mut older = session(&disk);
+    older.execute("BEGIN").unwrap();
+    db.execute("DROP INDEX i").unwrap();
+    db.execute("CREATE TABLE other (n INTEGER PRIMARY KEY)")
+        .unwrap();
+    db.execute("INSERT INTO other VALUES (8)").unwrap();
+    older.execute("INSERT INTO t (n) VALUES (8)").unwrap();
+    let result = older.execute("SELECT text FROM t WHERE n = 5").unwrap();
+    assert!(matches!(result, QueryResult::Rows { rows, .. } if rows.len() == 1));
+    older.execute("COMMIT").unwrap();
+    db.execute("INSERT INTO t (n) VALUES (8)").unwrap();
+    assert_eq!(check_indexes(&mut db), 1);
+}
+
+/// While an index is built, its name is taken. If the session is gone, so is
+/// the index.
+#[test]
+fn abandoned_builds_are_cleaned_up() {
+    let create = "CREATE INDEX i ON t (n)";
+    let disk = disk_with_numbers();
+    let mut other = session(&disk);
+    other.set_wait_limit(Some(Duration::from_secs(1)));
+    for how in ["open", create, "DROP INDEX i", "finish"] {
+        let mut db = session(&disk);
+        begin_build(&mut db, create);
+        assert!(!db.build_step("i").unwrap());
+        // Opening the database leaves it alone.
+        assert_eq!(unfinished(&disk), ["i"]);
+        for sql in ["CREATE UNIQUE INDEX i ON t (text)", "DROP INDEX i"] {
+            let result = other.execute(sql);
+            assert!(matches!(result, Err(Error::Timeout)), "{result:?}");
+        }
+        if how == "finish" {
+            db.build("i").unwrap();
+            let result = other.execute(create);
+            assert!(matches!(result, Err(Error::Semantic(_))), "{result:?}");
+            assert_eq!(check_indexes(&mut other), 5);
+            continue;
+        }
+        drop(db);
+        if how != "open" {
+            other.execute(how).unwrap();
+        }
+        assert!(unfinished(&disk).is_empty(), "{how}");
+        if how == create {
+            assert_eq!(check_indexes(&mut other), 5);
+            other.execute("DROP INDEX i").unwrap();
+        }
+        assert_eq!(check_indexes(&mut other), 0);
+    }
+}
+
+/// A session has read that an index is unfinished, and by the time that it wants
+/// to clean up, the index is finished.
+#[test]
+fn a_finished_index_is_not_taken_for_an_abandoned_one() {
+    let disk = disk_with_numbers();
+    let (mut db, mut other) = (session(&disk), session(&disk));
+    begin_build(&mut db, "CREATE INDEX i ON t (n)");
+    other.begin().unwrap();
+    other.pager.end();
+    assert_eq!(other.catalog.unfinished_indexes(), ["i"]);
+    db.build("i").unwrap();
+    other.remove_abandoned_indexes();
+    assert_eq!(check_indexes(&mut db), 5);
+}
+
+/// A statement that is run again because of a new index has waited for nobody.
+#[test]
+fn a_new_index_is_not_a_timeout() {
+    let mut refused = 0;
+    for seed in 0..300 {
+        let disk = disk_with_numbers();
+        let outcome = interleave(&disk, seed, 2, |index, disk| {
+            let mut db = Database::open_on(Box::new(disk)).unwrap();
+            if index == 0 {
+                let result = db.execute("CREATE UNIQUE INDEX i ON t (n)");
+                assert!(matches!(result, Ok(_) | Err(Error::Constraint(_))));
+                return false;
+            }
+            db.set_wait_limit(Some(Duration::ZERO));
+            for _ in 0..seed % 10 {
+                db.execute("SELECT * FROM t").unwrap();
+            }
+            match db.execute("INSERT INTO t (n) VALUES (5)") {
+                Ok(_) => false,
+                Err(Error::Constraint(_)) => true,
+                Err(e) => panic!("seed {seed}: {e}"),
+            }
+        });
+        refused += outcome.results.iter().filter(|&&refused| refused).count();
+    }
+    assert!(refused > 20 && refused < 280, "{refused}");
+}
+
+/// A disk error at each operation in turn. Either there is a whole index
+/// afterwards, or nothing is left of it.
+#[test]
+fn a_build_that_fails_leaves_nothing_behind() {
+    let (mut operation, mut failed) = (0, 0);
+    loop {
+        let disk = disk_with_numbers();
+        let mut db = session(&disk);
+        db.build_rows = 2;
+        let fault = disk.operations() + operation;
+        disk.set_fault(fault, Fault::Error);
+        let result = db.execute("CREATE INDEX i ON t (n)");
+        if disk.operations() <= fault {
+            break;
+        }
+        let usable = db.execute("INSERT INTO t (n) VALUES (6)").is_ok();
+        if usable {
+            check_indexes(&mut db);
+            if result.is_err() {
+                assert!(db.catalog.unfinished_indexes().is_empty(), "{operation}");
+            }
+        }
+        drop(db);
+        let mut db = session(&disk);
+        let count = check_indexes(&mut db);
+        assert!(unfinished(&disk).is_empty(), "{operation}");
+        if result.is_ok() {
+            assert!(count >= 5, "{operation}");
+        }
+        failed += u32::from(result.is_err());
+        operation += 1;
+    }
+    assert!(failed > 20, "{failed}");
+}
+
+/// Programs create and drop indexes while others change the rows, and some of
+/// them are killed. Then the power fails.
+#[test]
+fn indexes_are_built_while_programs_change_rows() {
+    let (mut kills, mut built, mut refused, mut conflicts, mut left) = (0, 0, 0, 0, 0);
+    for seed in 0..300 {
+        let disk = SimDisk::new();
+        let mut db = session(&disk);
+        db.execute("CREATE TABLE t (a INTEGER, b TEXT)").unwrap();
+        let rows: Vec<_> = (0..30).map(|a| format!("({a}, 'b{a}')")).collect();
+        db.execute(&format!("INSERT INTO t VALUES {}", rows.join(", ")))
+            .unwrap();
+        db.close().unwrap();
+        let mut random = Random::new(seed);
+        for _ in 0..random.below(3) {
+            disk.set_fault(disk.operations() + random.below(1500), Fault::Kill);
+        }
+        let counts = Mutex::new((0, 0, 0));
+        let outcome = interleave(&disk, seed, 4, |index, disk| {
+            let mut random = Random::new(seed * 10 + index as u64);
+            let mut run = || {
+                let mut db = Database::open_on(Box::new(disk.clone()))?;
+                db.pager.set_checkpoint_size(20_000);
+                db.build_rows = 1 + random.below(8) as usize;
+                for _ in 0..6 {
+                    if index < 2 {
+                        let name = ["i", "j"][random.below(2) as usize];
+                        let sql = match random.below(5) {
+                            0..=1 => format!("CREATE UNIQUE INDEX {name} ON t (a)"),
+                            2 => format!("CREATE INDEX {name} ON t (b, a)"),
+                            _ => format!("DROP INDEX {name}"),
+                        };
+                        match db.execute(&sql) {
+                            Ok(QueryResult::IndexCreated) => counts.lock().unwrap().0 += 1,
+                            // It exists already, or doesn't.
+                            Ok(_) | Err(Error::Semantic(_)) => {}
+                            Err(Error::Constraint(_)) => counts.lock().unwrap().1 += 1,
+                            Err(e) => return Err(e),
+                        }
+                        try_check_indexes(&mut db)?;
+                        continue;
+                    }
+                    let in_transaction = random.below(2) == 0;
+                    let mut statements = Vec::new();
+                    for _ in 0..if in_transaction { 3 } else { 1 } {
+                        let a = random.below(40);
+                        // Mostly unique, so that some builds get through.
+                        let new = match random.below(6) {
+                            0 => random.below(40),
+                            _ => 100 + random.below(1000),
+                        };
+                        statements.push(match random.below(4) {
+                            0 | 1 => format!("INSERT INTO t VALUES ({new}, 'new')"),
+                            2 => format!("UPDATE t SET a = {new} WHERE a = {a}"),
+                            _ => format!("DELETE FROM t WHERE a = {a} OR a > 900"),
+                        });
+                    }
+                    if in_transaction {
+                        statements.insert(0, "BEGIN".into());
+                        statements.push("COMMIT".into());
+                    }
+                    for sql in &statements {
+                        match db.execute(sql) {
+                            Ok(_) => continue,
+                            Err(Error::Constraint(_)) => {}
+                            Err(Error::Conflict(_)) => {
+                                assert!(in_transaction, "seed {seed}: {sql}");
+                                counts.lock().unwrap().2 += 1;
+                            }
+                            Err(e) => return Err(e),
+                        }
+                        if in_transaction {
+                            db.execute("ROLLBACK")?;
+                            break;
+                        }
+                    }
+                }
+                db.close()
+            };
+            if let Err(e) = run() {
+                assert!(disk.killed(), "seed {seed}: {e}");
+            }
+            disk.killed()
+        });
+        assert!(!outcome.deadlock, "seed {seed}");
+        let killed = outcome.results.iter().filter(|&&killed| killed).count();
+        kills += killed;
+        let counts = counts.into_inner().unwrap();
+        built += counts.0;
+        refused += counts.1;
+        conflicts += counts.2;
+        for survival in [Survival::None, Survival::All, Survival::Writes(seed)] {
+            let disk = disk.restart(survival);
+            // As the killed programs left it, before anything is cleaned up.
+            let mut pager = crate::storage::pager::Pager::open(Box::new(disk.clone())).unwrap();
+            pager.begin().unwrap();
+            let catalog = crate::catalog::Catalog::load(&mut pager).unwrap();
+            let abandoned = catalog.unfinished_indexes().len();
+            assert!(abandoned <= killed, "seed {seed}");
+            left += abandoned;
+            drop(pager);
+            let mut db = session(&disk);
+            check_indexes(&mut db);
+            assert!(unfinished(&disk).is_empty(), "seed {seed}");
+        }
+    }
+    assert!(
+        kills > 100 && built > 300 && refused > 50 && conflicts > 50 && left > 20,
+        "{kills}, {built}, {refused}, {conflicts}, {left}"
+    );
+}
+
 /// Programs that keep changing single rows don't keep another from changing
 /// all of them at once.
 #[test]
@@ -821,7 +1202,7 @@ fn a_database_that_another_version_has_open_is_refused() {
     let mut state = vec![0; length];
     file.read(FileId::State, 0, &mut state).unwrap();
 
-    assert_eq!(state[..12], *b"TRADEWST\x03\0\0\0");
+    assert_eq!(state[..12], *b"TRADEWST\x04\0\0\0");
     // The first version had its slots where the version number is now.
     let mut without_number = state.clone();
     without_number.drain(8..16);

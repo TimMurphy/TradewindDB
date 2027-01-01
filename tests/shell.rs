@@ -86,6 +86,15 @@ it's; -- fine
 }
 
 #[test]
+fn indexes_are_reported() {
+    let file = TempFile::new("indexes");
+    let script = "CREATE TABLE t (a INTEGER);\nCREATE INDEX i ON t (a);\nDROP INDEX i;\n";
+    let (output, errors, success) = shell(&file.0, script);
+    assert_eq!(output, "Table created.\nIndex created.\nIndex dropped.\n");
+    assert!(success && errors.is_empty(), "{errors}");
+}
+
+#[test]
 fn updates_and_deletes_report_a_count() {
     let file = TempFile::new("counts");
     let script = format!(
