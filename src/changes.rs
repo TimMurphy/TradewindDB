@@ -93,8 +93,8 @@ impl Changes {
             };
             for (&key, row) in &changes.stored {
                 match row {
-                    Some(row) => btree::replace(pager, root, key, row)?,
-                    None => btree::remove(pager, root, key)?,
+                    Some(row) => btree::replace(pager, root, &key, row)?,
+                    None => btree::remove(pager, root, &key)?,
                 }
             }
             append(pager, root, changes.new.values())?;
@@ -131,9 +131,9 @@ pub fn claim(pager: &mut Pager, table: TableId, ids: &[RowId]) -> Result<()> {
 fn check_unchanged(pager: &mut Pager, root: PageNo, keys: &[u64]) -> Result<()> {
     for &key in keys {
         pager.show_snapshot();
-        let before = btree::get(pager, root, key)?.map(<[u8]>::to_vec);
+        let before = btree::get(pager, root, &key)?.map(<[u8]>::to_vec);
         pager.show_written();
-        if btree::get(pager, root, key)? != before.as_deref() {
+        if btree::get(pager, root, &key)? != before.as_deref() {
             return Err(Error::Conflict(
                 "another transaction has changed the same row".into(),
             ));
@@ -157,7 +157,7 @@ pub fn append<'r>(
         last = last
             .checked_add(1)
             .ok_or_else(|| Error::Limit("the table has run out of row ids".into()))?;
-        btree::insert(pager, root, last, row)?;
+        btree::insert(pager, root, &last, row)?;
     }
     Ok(())
 }
@@ -172,7 +172,7 @@ pub fn scan(
 ) -> Result<()> {
     let changes = changes.tables.get(&table);
     if let TableId::Stored(root) = table {
-        let mut cursor = Cursor::new(pager, root)?;
+        let mut cursor = Cursor::<u64>::new(pager, root)?;
         while let Some((key, row)) = cursor.next(pager)? {
             match changes.and_then(|changes| changes.stored.get(&key)) {
                 None => found(RowId::Stored(key), row)?,

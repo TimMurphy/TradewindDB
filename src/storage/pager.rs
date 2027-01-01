@@ -1408,9 +1408,9 @@ mod tests {
     fn any_changed_byte_is_noticed() {
         let disk = SimDisk::new();
         let mut pager = open(&disk);
-        let root = btree::create(&mut pager).unwrap();
+        let root = btree::create::<u64>(&mut pager).unwrap();
         pager.set_catalog_root(root);
-        btree::insert(&mut pager, root, 1, b"value").unwrap();
+        btree::insert(&mut pager, root, &1u64, b"value").unwrap();
         pager.commit().unwrap();
         drop(pager);
         let content = disk.content(FileId::Main);
