@@ -12,7 +12,7 @@ use crate::order;
 use crate::prepared;
 use crate::query::{self, Plan, Query, Read, Source};
 use crate::scope::Scope;
-use crate::sql::ast::{Alteration, Column, Expr, Item, Name, NewRows, Select, Statement};
+use crate::sql::ast::{Alteration, Column, Expr, Identity, Item, Name, NewRows, Select, Statement};
 use crate::storage::large::{NewField, NewRow};
 use crate::storage::pager::Pager;
 use crate::time::Timestamp;
@@ -113,10 +113,11 @@ pub fn execute(
             table,
             columns,
             rows,
+            overriding,
             now,
             returning,
         } => insert(
-            pager, changes, catalog, &table, columns, rows, now, returning,
+            pager, changes, catalog, &table, columns, rows, overriding, now, returning,
         ),
         Statement::Select(statement) => select(pager, changes, catalog, *statement),
         Statement::Update {
@@ -166,11 +167,13 @@ fn explain(source: &mut Source, statement: Statement) -> Result<QueryResult> {
             table,
             columns,
             rows,
+            overriding,
             now,
             returning,
         } => {
             let table = catalog.table(&table)?;
             let targets = bind_targets(table, columns)?;
+            check_identity(table, &targets, &rows, overriding)?;
             let defaults = defaults_for_rows(table, now, &targets, &rows)?;
             let returning = Returning::new(source, table, returning)?;
             let name = &table.name;
@@ -315,7 +318,9 @@ fn alter_table(
         }
         Alteration::AddColumn(mut column, keys) => {
             let value = default_value(&column, Timestamp::now())?;
-            let problem = if !keys.is_empty() {
+            let problem = if column.identity.is_some() {
+                Some("its numbers are assigned automatically")
+            } else if !keys.is_empty() {
                 Some("it is a key")
             } else if column.not_null && value == Value::Null {
                 Some("it can't be NULL and has no default")
@@ -372,6 +377,43 @@ fn defaults(
     values.collect()
 }
 
+/// Makes sure that an `INSERT` doesn't give a column its numbers that only gets them
+/// automatically.
+fn check_identity(
+    table: &Table,
+    targets: &[usize],
+    rows: &NewRows,
+    overriding: bool,
+) -> Result<()> {
+    let Some(column) = table.identity().filter(|_| !overriding) else {
+        return Ok(());
+    };
+    let Some(place) = targets.iter().position(|&target| target == column) else {
+        return Ok(());
+    };
+    let has_values = match rows {
+        NewRows::Values(rows) => {
+            let mut values = rows.iter().filter_map(|row| row.get(place));
+            values.any(|value| *value != Expr::Default)
+        }
+        NewRows::Query(_) => true,
+    };
+    match has_values {
+        true => check_by_default(&table.columns[column]),
+        false => Ok(()),
+    }
+}
+
+fn check_by_default(column: &Column) -> Result<()> {
+    if column.identity != Some(Identity::Always) {
+        return Ok(());
+    }
+    Err(Error::Semantic(format!(
+        "column '{}' is GENERATED ALWAYS, so it can only be set to DEFAULT",
+        column.name
+    )))
+}
+
 /// The defaults that an `INSERT` uses, for the columns without a value, and where
 /// it says `DEFAULT`.
 fn defaults_for_rows(
@@ -404,10 +446,13 @@ fn insert(
     table: &str,
     columns: Option<Vec<String>>,
     rows: NewRows,
+    overriding: bool,
     now: Option<Timestamp>,
     returning: Vec<Item>,
 ) -> Result<QueryResult> {
     let table = catalog.table(table)?;
+    let mut numbers = changes.take_numbers(table);
+    let identity = table.identity();
     let source = &mut Source {
         pager,
         changes,
@@ -416,11 +461,23 @@ fn insert(
     };
     let mut returning = Returning::new(source, table, returning)?;
     let targets = bind_targets(table, columns)?;
+    check_identity(table, &targets, &rows, overriding)?;
     let defaults = defaults_for_rows(table, now, &targets, &rows)?;
+    let place = identity.and_then(|column| targets.iter().position(|&target| target == column));
     let mut keys = KeyChanges::default();
     // Queries don't see any of the new rows, so these are added at the end.
     let mut encoded = Vec::new();
-    let mut add = |source: &mut Source, row: Vec<Value>| {
+    let mut add = |source: &mut Source, mut row: Vec<Value>, has_number: bool| {
+        if let Some(identity) = identity {
+            match row[identity] {
+                _ if !has_number => {
+                    let number = numbers.next(source.pager, catalog, table)?;
+                    row[identity] = Value::Integer(number);
+                }
+                Value::Integer(number) => numbers.add(number),
+                _ => {}
+            }
+        }
         for (column, value) in row.iter().enumerate() {
             check_not_null(table, column, value)?;
         }
@@ -435,8 +492,10 @@ fn insert(
         NewRows::Values(rows) => {
             for row in rows {
                 source.pager.interrupter().check()?;
+                let value = place.and_then(|place| row.get(place));
+                let has_number = value.is_some_and(|value| *value != Expr::Default);
                 let row = build_row(source, table, &targets, &defaults, row)?;
-                add(source, row)?;
+                add(source, row, has_number)?;
             }
         }
         NewRows::Query(query) => {
@@ -446,12 +505,14 @@ fn insert(
                 for (&index, value) in targets.iter().zip(found) {
                     row[index] = number::widen(value, table.columns[index].data_type)?;
                 }
-                add(source, row)?;
+                add(source, row, place.is_some())?;
             }
         }
     }
     source.pager.remove_temporary();
     let count = encoded.len() as u64;
+    numbers.claim(pager, catalog, table)?;
+    changes.put_numbers(table, numbers);
     for row in encoded {
         changes.insert(table.id, row);
     }
@@ -610,6 +671,8 @@ fn update(
     returning: Vec<Item>,
 ) -> Result<QueryResult> {
     let table = catalog.table(table)?;
+    let mut numbers = changes.take_numbers(table);
+    let identity = table.identity();
     let source = &mut Source {
         pager,
         changes,
@@ -630,8 +693,16 @@ fn update(
     scan(source, table, filter, used, |source, id, row, encoded| {
         let mut new = row.to_vec();
         for (index, value) in &bound {
-            let value = expr::evaluate(value, row, source)?;
+            let value = match value {
+                Expr::Default => Value::Integer(numbers.next(source.pager, catalog, table)?),
+                value => expr::evaluate(value, row, source)?,
+            };
             new[*index] = number::widen(value, table.columns[*index].data_type)?;
+            if let Value::Integer(number) = new[*index]
+                && identity == Some(*index)
+            {
+                numbers.add(number);
+            }
             check_not_null(table, *index, &new[*index])?;
         }
         keys.add(table, Some(row), Some(&new))?;
@@ -654,6 +725,8 @@ fn update(
     let ids: Vec<_> = rows.iter().map(|(id, _)| *id).collect();
     changes::claim(pager, catalog, table, &ids)?;
     let count = rows.len() as u64;
+    numbers.claim(pager, catalog, table)?;
+    changes.put_numbers(table, numbers);
     for (id, row) in rows {
         changes.replace(table.id, id, row)?;
     }
@@ -663,6 +736,7 @@ fn update(
 }
 
 /// The place in the table of each column that an UPDATE sets, and its new value.
+/// That is only `DEFAULT` for a number that each row gets automatically.
 fn bind_assignments(
     source: &mut Source,
     table: &Table,
@@ -682,7 +756,15 @@ fn bind_assignments(
             return Err(Error::Semantic(format!("column '{name}' is set twice")));
         }
         let user = format!("column '{name}'");
-        let data_type = table.columns[index].data_type;
+        let column = &table.columns[index];
+        let data_type = column.data_type;
+        if column.identity.is_some() {
+            if value == Expr::Default {
+                bound.push((index, Expr::Default));
+                continue;
+            }
+            check_by_default(column)?;
+        }
         let value = or_default(value, &defaults[index]);
         let value = nested::prepare(source, value, &scope)?;
         let value = expr::bind_as(value, data_type, &user, &|name| scope.resolve(name))?;

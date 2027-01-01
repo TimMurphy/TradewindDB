@@ -11,6 +11,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{BuildHasher, Hasher, RandomState};
+use std::ops::RangeInclusive;
 use std::time::Duration;
 
 use super::checksum::crc32c;
@@ -474,8 +475,22 @@ impl Pager {
         self.claims.any()
     }
 
-    /// Keeps other transactions from changing rows of the table with this root
-    /// page, until [`Pager::end`]. Waits while any of them have changed one.
+    /// Takes numbers for rows of a table, as [`Claims::take_numbers`] says.
+    pub fn take_numbers(
+        &mut self,
+        table: u32,
+        least: i64,
+        count: i64,
+    ) -> Result<Option<RangeInclusive<i64>>> {
+        let (least, count) = (least.max(0).cast_unsigned(), count.cast_unsigned());
+        let taken = self
+            .claims
+            .take_numbers(self.disk.as_mut(), table, least, count)?;
+        Ok(taken.map(|taken| taken.start().cast_signed()..=taken.end().cast_signed()))
+    }
+
+    /// Keeps other transactions from changing rows of the table with this
+    /// number, until [`Pager::end`]. Waits while any of them have changed one.
     /// Returns the keys that weren't claimed already. These may have been
     /// changed since the snapshot, which the caller has to check.
     pub fn claim(&mut self, table: u32, keys: &[u64]) -> Result<Vec<u64>> {

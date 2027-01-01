@@ -32,6 +32,7 @@ mod error;
 mod exec;
 mod expr;
 mod group;
+mod identity;
 mod interrupt;
 mod join;
 mod lookup;

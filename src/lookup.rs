@@ -562,6 +562,7 @@ mod tests {
     fn table(indexes: &[(bool, &[usize])]) -> Table {
         let columns = ["a", "b", "c", "d"].map(|name| Column {
             default: None,
+            identity: None,
             added: None,
             name: name.into(),
             data_type: DataType::Integer,

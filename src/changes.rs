@@ -9,6 +9,7 @@ use std::ops::{Bound, ControlFlow};
 
 use crate::catalog::{self, Build, Catalog, Index, Table};
 use crate::error::{Error, Result};
+use crate::identity::Numbers;
 use crate::lookup::{Lookup, Ordered};
 use crate::query::Source;
 use crate::storage::btree::{self, Cursor, Key};
@@ -48,6 +49,8 @@ struct TableChanges {
     /// many there ever were.
     large: Pending,
     next_large: u64,
+    /// For the column that gets its numbers automatically.
+    numbers: Numbers,
     /// For each index of the table, the unique keys of all the rows above.
     keys: Vec<HashSet<Vec<u8>>>,
 }
@@ -146,6 +149,19 @@ impl Changes {
 
     pub fn is_empty(&self) -> bool {
         self.tables.is_empty()
+    }
+
+    /// The numbers that the transaction has for a table. They have to be put back.
+    pub fn take_numbers(&mut self, table: &Table) -> Numbers {
+        let changes = self.tables.get_mut(&table.id);
+        changes.map_or_else(Numbers::default, |c| std::mem::take(&mut c.numbers))
+    }
+
+    pub fn put_numbers(&mut self, table: &Table, numbers: Numbers) {
+        // A statement that did nothing mustn't look like a change.
+        if numbers != Numbers::default() {
+            self.tables.entry(table.id).or_default().numbers = numbers;
+        }
     }
 
     /// The tables that have changes.
@@ -286,6 +302,9 @@ impl TableChanges {
             catalog::set_values(pager, table, writer.root)?;
         }
         writer.finish(pager)?;
+        if table.identity().is_some() && self.numbers.last > 0 {
+            catalog::raise_last_number(pager, table, self.numbers.last)?;
+        }
         if !indexes.is_empty() {
             for (id, row) in (first..).zip(self.new.values()) {
                 let mut row = values.decode(pager, row, &columns)?;
@@ -1097,6 +1116,16 @@ pub mod tests {
                     unreachable!()
                 };
                 rows.push((id, row));
+            }
+            if let Some(column) = table.identity() {
+                let last = catalog.last_number(&mut db.pager, table)?;
+                let numbers = rows.iter().map(|(_, row)| &row[column]);
+                for number in numbers {
+                    assert!(
+                        matches!(number, Value::Integer(n) if *n <= last),
+                        "{number}"
+                    );
+                }
             }
             for index in &table.indexes {
                 btree::tests::add_pages::<Vec<u8>>(&mut db.pager, index.root, &mut pages)?;
