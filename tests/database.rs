@@ -559,7 +559,6 @@ fn invalid_statements_are_refused() {
     let file = TempFile::new("invalid");
     let mut db = sample(&file);
     let before = rows(&mut db, "SELECT * FROM t");
-    let long = format!("INSERT INTO t VALUES (1, '{}', NULL)", "x".repeat(1000));
 
     let mut check = |sql: &str, matches: fn(&Error) -> bool| {
         let error = db.execute(sql).unwrap_err();
@@ -609,10 +608,6 @@ fn invalid_statements_are_refused() {
         "UPDATE t SET id = NULL",
     ] {
         check(sql, |e| matches!(e, Error::Constraint(_)));
-    }
-    let longer = format!("UPDATE t SET name = '{}' WHERE id = 1", "x".repeat(1000));
-    for sql in [&long, &longer] {
-        check(sql, |e| matches!(e, Error::Limit(_)));
     }
     check("INSERT INTO t (id) VALUES (-(-9223372036854775808))", |e| {
         matches!(e, Error::Arithmetic(_))
@@ -844,7 +839,8 @@ fn update_changes_matching_rows() {
 fn an_update_stops_at_the_first_row_that_is_too_large() {
     let file = TempFile::new("update-size");
     let mut db = file.open();
-    db.execute("CREATE TABLE t (a INTEGER, name TEXT)").unwrap();
+    db.execute("CREATE TABLE t (a INTEGER, name TEXT UNIQUE)")
+        .unwrap();
     // Negating the second row's number is an error too.
     db.execute("INSERT INTO t VALUES (1, 'x'), (-9223372036854775808, 'y')")
         .unwrap();
@@ -3018,4 +3014,152 @@ fn rows_can_come_from_a_query() {
         let error = db.execute(sql).unwrap_err().to_string();
         assert!(error.contains(expected), "{sql}: {error}");
     }
+}
+
+/// Texts of any length up to 1 GB can be stored, compared and changed.
+#[test]
+fn rows_can_be_large() {
+    let file = TempFile::new("large");
+    let mut db = file.open();
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, b TEXT, c INTEGER)")
+        .unwrap();
+    let long = |id: i64, length: usize| -> String {
+        let letters = (0..length).map(|i| char::from(b'a' + ((i as i64 * id / 7) % 26) as u8));
+        letters.collect()
+    };
+    let lengths = [0, 10, 900, 1001, 5000, 300_000];
+    for (id, length) in (1..).zip(lengths) {
+        let values = [
+            int(id),
+            text(&long(id, length)),
+            text(&long(id + 1, 800)),
+            int(0),
+        ];
+        let sql = "INSERT INTO t VALUES (?, ?, ?, ?)";
+        db.execute_with(sql, &values).unwrap();
+    }
+    let check = |db: &mut Database, change: &str| {
+        let found = rows(db, "SELECT id, a, b FROM t ORDER BY id");
+        assert_eq!(found.len(), lengths.len());
+        for (row, (id, length)) in found.iter().zip((1..).zip(lengths)) {
+            let a = long(id, length) + change;
+            assert!(
+                *row == [int(id), text(&a), text(&long(id + 1, 800))],
+                "{id}"
+            );
+        }
+    };
+    check(&mut db, "");
+    db.execute("UPDATE t SET c = 5 WHERE LENGTH(a) > 900")
+        .unwrap();
+    check(&mut db, "");
+    db.execute("BEGIN").unwrap();
+    db.execute("UPDATE t SET a = a || '!'").unwrap();
+    check(&mut db, "!");
+    db.execute("ROLLBACK").unwrap();
+    check(&mut db, "");
+    db.execute("UPDATE t SET a = a || '!'").unwrap();
+    drop(db);
+    let mut db = file.open();
+    check(&mut db, "!");
+    let found = rows(
+        &mut db,
+        "SELECT c, COUNT(*), MAX(LENGTH(a)) FROM t GROUP BY c ORDER BY c",
+    );
+    assert_eq!(
+        found,
+        [[int(0), int(3), int(901)], [int(5), int(3), int(300_001)]]
+    );
+    let sql = "SELECT x.id FROM t x JOIN t y ON x.a = y.a WHERE y.c = 5 ORDER BY x.id";
+    assert_eq!(rows(&mut db, sql), [[int(4)], [int(5)], [int(6)]]);
+    db.execute("DELETE FROM t WHERE c = 5").unwrap();
+    assert_eq!(rows(&mut db, "SELECT id FROM t").len(), 3);
+    // An index has its own limit.
+    db.execute("INSERT INTO t (id, a) VALUES (9, NULL)")
+        .unwrap();
+    db.execute("CREATE INDEX i ON t (a)").unwrap();
+    let insert = "INSERT INTO t (id, a) VALUES (10, ?)";
+    let result = db.execute_with(insert, &[text(&long(1, 5000))]);
+    assert!(matches!(result, Err(Error::Limit(_))), "{result:?}");
+}
+
+/// Rows with many columns can have up to 8,160 bytes.
+#[test]
+fn tables_can_have_many_columns() {
+    let file = TempFile::new("wide");
+    let mut db = file.open();
+    let create = |name: &str, count: usize| {
+        let columns: Vec<_> = (0..count).map(|i| format!("c{i} INTEGER")).collect();
+        format!("CREATE TABLE {name} ({})", columns.join(", "))
+    };
+    let result = db.execute(&create("t", 1601));
+    assert!(matches!(result, Err(Error::Limit(_))), "{result:?}");
+    db.execute(&create("t", 1600)).unwrap();
+    let numbers = |count: usize| {
+        let numbers: Vec<_> = (0..count).map(|i| i.to_string()).collect();
+        let names: Vec<_> = (0..count).map(|i| format!("c{i}")).collect();
+        let (names, numbers) = (names.join(", "), numbers.join(", "));
+        format!("INSERT INTO t ({names}) VALUES ({numbers})")
+    };
+    // Numbers take 9 bytes, and NULL 1.
+    db.execute("CREATE INDEX i ON t (c500)").unwrap();
+    db.execute(&numbers(820)).unwrap();
+    let result = db.execute(&numbers(821));
+    let error = result.unwrap_err().to_string();
+    assert!(
+        error.contains("8168 bytes") && error.contains("8160"),
+        "{error}"
+    );
+    db.execute(&numbers(700)).unwrap();
+    db.execute("UPDATE t SET c500 = -c500, c1599 = 7 WHERE c800 IS NULL")
+        .unwrap();
+    let sql = "SELECT c1, c500, c699, c800, c1599 FROM t WHERE c500 = ";
+    let found = rows(&mut db, &format!("{sql}500"));
+    assert_eq!(found, [[int(1), int(500), int(699), int(800), Value::Null]]);
+    drop(db);
+    let mut db = file.open();
+    let found = rows(&mut db, &format!("{sql}-500"));
+    assert_eq!(found, [[int(1), int(-500), int(699), Value::Null, int(7)]]);
+    assert_eq!(rows(&mut db, "SELECT * FROM t")[0].len(), 1600);
+    db.execute("DELETE FROM t").unwrap();
+    assert!(rows(&mut db, "SELECT c1 FROM t").is_empty());
+}
+
+/// This file is from before rows could be large, and before it was saved which
+/// key is the primary one.
+#[test]
+fn a_file_of_version_5_is_upgraded() {
+    let file = TempFile::new("version-5");
+    std::fs::write(&file, include_bytes!("data/version-5")).unwrap();
+    let mut db = file.open();
+    let tables: Vec<_> = db.tables().unwrap().into_iter().map(|t| t.sql).collect();
+    assert!(
+        tables[0].contains("id INTEGER NOT NULL UNIQUE"),
+        "{tables:?}"
+    );
+    assert_eq!(
+        rows(
+            &mut db,
+            "SELECT id, LENGTH(name), depth, open FROM ports ORDER BY id"
+        ),
+        [
+            [int(1), int(6), int(17), Value::Boolean(true)],
+            [int(2), int(5), int(4), Value::Boolean(false)],
+            [int(3), int(900), Value::Null, Value::Null],
+        ]
+    );
+    let long = "y".repeat(3000);
+    db.execute("DROP INDEX by_depth").unwrap();
+    db.execute(&format!("INSERT INTO ships VALUES (4, 2, '{long}')"))
+        .unwrap();
+    db.execute("CREATE TABLE new (id INTEGER PRIMARY KEY)")
+        .unwrap();
+    drop(db);
+    assert_eq!(std::fs::read(&file).unwrap()[8], 6);
+    let mut db = file.open();
+    let sql = "SELECT s.id, s.name FROM ships s JOIN ports p ON p.id = s.port ORDER BY s.id";
+    assert_eq!(
+        rows(&mut db, sql),
+        [[int(1), text("one")], [int(4), text(&long)]]
+    );
 }

@@ -1,13 +1,19 @@
 //! Table definitions.
 //!
-//! The catalog is a B+tree of rows. A table is a row with its name and root
-//! page, followed by a row for each column with its name, type and whether it
-//! is `NOT NULL`. Being spread over rows, a definition can be any size.
+//! The catalog is a B+tree of rows. A table is a row with its name, and a number
+//! with the root page of its large values, or 0 if it has none, in the upper half
+//! and its own root page in the lower. It is followed by a row for each column
+//! with its name, type and whether it is `NOT NULL`. Being spread over rows, a
+//! definition can be any size.
 //!
 //! An index is a row somewhere after its table, with its name or `NULL`, the
-//! root pages of the table and of the index, whether it is unique, and how far
-//! it has been built, as [`Build`] says. Right after it comes a row for each of
-//! its columns, with the column's position in the table.
+//! root pages of the table and of the index, whether it is unique, how far it has
+//! been built, as [`Build`] says, and whether it is the table's primary key.
+//! Right after it comes a row for each of its columns, with the column's position
+//! in the table.
+//!
+//! What was written before version 6 of the format lacks the last value of a
+//! table and of an index.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -27,6 +33,11 @@ pub struct Table {
     pub id: TableId,
     pub columns: Vec<Column>,
     pub indexes: Vec<Index>,
+    /// The root page of the tree for its large values, or 0 as long as there
+    /// haven't been any.
+    pub values: PageNo,
+    /// The key of its first row in the catalog.
+    key: u64,
 }
 
 /// How far an index has been built. Until it is finished, only commits use it.
@@ -69,6 +80,9 @@ pub struct Index {
     /// The positions of its columns in the table.
     pub columns: Vec<usize>,
     pub unique: bool,
+    /// Whether it belongs to the primary key. Isn't known if an older version has
+    /// created the table, and then this is `false`.
+    pub primary: bool,
     pub build: Build,
     /// The key of its first row in the catalog.
     key: u64,
@@ -84,6 +98,7 @@ impl Index {
             root,
             columns: columns.to_vec(),
             unique,
+            primary: false,
             build: Build::Finished,
             key: 0,
             dropped: false,
@@ -131,22 +146,45 @@ impl Index {
 }
 
 impl Table {
+    #[cfg(test)]
+    pub fn sample(columns: Vec<Column>, indexes: Vec<Index>) -> Table {
+        Table {
+            name: "t".into(),
+            id: TableId::New(0),
+            columns,
+            indexes,
+            values: 0,
+            key: 0,
+        }
+    }
+
     /// The statement that creates this table, without its indexes that have a
-    /// name. It isn't known which of its keys is the `PRIMARY KEY`, so that is
-    /// written as `NOT NULL` and `UNIQUE`, which is the same.
+    /// name.
     pub fn sql(&self) -> String {
         let mut keys: Vec<&Index> = self.indexes.iter().collect();
         keys.retain(|index| index.name.is_none());
         let columns = self.columns.iter().enumerate().map(|(place, column)| {
-            let not_null = if column.not_null { " NOT NULL" } else { "" };
-            let count = keys.len();
-            keys.retain(|key| key.columns != [place]);
-            let unique = if keys.len() < count { " UNIQUE" } else { "" };
-            format!("{} {}{not_null}{unique}", column.name, column.data_type)
+            let own = keys.iter().position(|key| key.columns == [place]);
+            let own = own.map(|number| keys.remove(number));
+            let key = match own {
+                Some(key) if key.primary => " PRIMARY KEY",
+                Some(_) => " UNIQUE",
+                None => "",
+            };
+            // The primary key says that already.
+            let is_primary = own.is_some_and(|key| key.primary);
+            let not_null = if column.not_null && !is_primary {
+                " NOT NULL"
+            } else {
+                ""
+            };
+            format!("{} {}{not_null}{key}", column.name, column.data_type)
         });
         let mut lines: Vec<_> = columns.collect();
-        let keys = keys.iter().map(|key| self.column_names(key));
-        lines.extend(keys.map(|columns| format!("UNIQUE ({columns})")));
+        lines.extend(keys.iter().map(|key| {
+            let kind = if key.primary { "PRIMARY KEY" } else { "UNIQUE" };
+            format!("{kind} ({})", self.column_names(key))
+        }));
         format!("CREATE TABLE {} (\n  {}\n)", self.name, lines.join(",\n  "))
     }
 
@@ -200,10 +238,20 @@ impl Table {
             root: 0,
             columns,
             unique: true,
+            primary: false,
             build: Build::Finished,
             key: 0,
             dropped: false,
         })
+    }
+
+    /// Whether each column of the table is in one of these lists.
+    pub fn columns_in<'i>(&self, lists: impl Iterator<Item = &'i [usize]>) -> Vec<bool> {
+        let mut found = vec![false; self.columns.len()];
+        for &column in lists.flatten() {
+            found[column] = true;
+        }
+        found
     }
 
     pub fn column_index(&self, name: &str) -> Result<usize> {
@@ -243,12 +291,17 @@ impl Catalog {
         let mut cursor = Cursor::<u64>::new(pager, root)?;
         while let Some((key, entry)) = cursor.next(pager)? {
             match row::decode(entry)?.as_slice() {
-                [Value::Text(name), Value::Integer(root)] => tables.push(Table {
-                    name: name.clone(),
-                    id: TableId::Stored(decode_root(*root)?),
-                    columns: Vec::new(),
-                    indexes: Vec::new(),
-                }),
+                [Value::Text(name), Value::Integer(roots)] => {
+                    let roots = roots.cast_unsigned();
+                    tables.push(Table {
+                        name: name.clone(),
+                        id: TableId::Stored(roots as PageNo),
+                        columns: Vec::new(),
+                        indexes: Vec::new(),
+                        values: (roots >> 32) as PageNo,
+                        key,
+                    });
+                }
                 [
                     Value::Text(name),
                     Value::Integer(data_type),
@@ -267,7 +320,8 @@ impl Catalog {
                     Value::Integer(root),
                     Value::Boolean(unique),
                     build,
-                ] => {
+                    primary @ ..,
+                ] if matches!(primary, [] | [Value::Boolean(_)]) => {
                     let index = Index {
                         name: match name {
                             Value::Text(name) => Some(name.clone()),
@@ -276,6 +330,7 @@ impl Catalog {
                         root: decode_root(*root)?,
                         columns: Vec::new(),
                         unique: *unique,
+                        primary: *primary == [Value::Boolean(true)],
                         build: Build::decode(build)?,
                         key,
                         dropped: false,
@@ -346,8 +401,8 @@ impl Catalog {
             let table = Arc::make_mut(table);
             let root = btree::create::<u64>(pager)?;
             table.id = TableId::Stored(root);
-            let entries = encode_table(name, root, &table.columns)?;
-            changes::append(pager, pager.catalog_root(), &entries)?;
+            let entries = encode_table(name, root, 0, &table.columns)?;
+            table.key = changes::append(pager, pager.catalog_root(), &entries)?;
             for index in &mut table.indexes {
                 add_index(pager, root, index)?;
             }
@@ -563,6 +618,12 @@ impl Catalog {
         if self.tables.contains_key(&name) {
             return Err(Error::Semantic(format!("table '{name}' already exists")));
         }
+        if columns.len() > MAX_COLUMNS {
+            return Err(Error::Limit(format!(
+                "table '{name}' has {} columns, but the most allowed is {MAX_COLUMNS}",
+                columns.len()
+            )));
+        }
         for (i, column) in columns.iter().enumerate() {
             if columns[..i].iter().any(|c| c.name == column.name) {
                 return Err(Error::Semantic(format!(
@@ -577,6 +638,8 @@ impl Catalog {
             id: TableId::New(self.uncommitted.len()),
             columns,
             indexes: Vec::new(),
+            values: 0,
+            key: 0,
         };
         if keys.iter().filter(|key| key.primary).count() > 1 {
             return Err(Error::Semantic(format!(
@@ -584,7 +647,10 @@ impl Catalog {
             )));
         }
         for key in keys {
-            let index = table.new_index(&key.columns)?;
+            let index = Index {
+                primary: key.primary,
+                ..table.new_index(&key.columns)?
+            };
             if key.primary {
                 for &column in &index.columns {
                     table.columns[column].not_null = true;
@@ -594,7 +660,7 @@ impl Catalog {
         }
 
         // The root page isn't known yet, but any takes up the same space.
-        for entry in encode_table(&name, 0, &table.columns)? {
+        for entry in encode_table(&name, 0, 0, &table.columns)? {
             btree::check_size(&entry)?;
         }
 
@@ -617,11 +683,23 @@ impl Catalog {
     }
 }
 
-/// The rows of the catalog that define a table.
-fn encode_table(name: &str, root: PageNo, columns: &[Column]) -> Result<Vec<Vec<u8>>> {
+/// The most columns that a table can have, as in PostgreSQL.
+const MAX_COLUMNS: usize = 1600;
+
+/// The rows of the catalog that define a table. `values` is the root of the tree
+/// for its large values.
+fn encode_table(
+    name: &str,
+    root: PageNo,
+    values: PageNo,
+    columns: &[Column],
+) -> Result<Vec<Vec<u8>>> {
+    // Both are in one number, so that the entry always has the same length. Older
+    // versions have a 0 in the upper half.
+    let roots = u64::from(values) << 32 | u64::from(root);
     let table = [
         Value::Text(name.to_string()),
-        Value::Integer(i64::from(root)),
+        Value::Integer(roots.cast_signed()),
     ];
     let mut entries = vec![row::encode(&table)?];
     for column in columns {
@@ -643,6 +721,7 @@ fn encode_index(table: PageNo, index: &Index, build: Build) -> Result<Vec<u8>> {
         Value::Integer(i64::from(index.root)),
         Value::Boolean(index.unique),
         build.encode(),
+        Value::Boolean(index.primary),
     ])
 }
 
@@ -665,6 +744,17 @@ pub fn remove_index(pager: &mut Pager, index: &Index) -> Result<()> {
     for key in index.key..=index.key + index.columns.len() as u64 {
         btree::remove(pager, pager.catalog_root(), &key)?;
     }
+    pager.schema_changed();
+    Ok(())
+}
+
+/// Saves where the large values of a table are.
+pub fn set_values(pager: &mut Pager, table: &Table, values: PageNo) -> Result<()> {
+    let TableId::Stored(root) = table.id else {
+        return Err(damaged());
+    };
+    let entry = encode_table(&table.name, root, values, &[])?.remove(0);
+    btree::replace(pager, pager.catalog_root(), &table.key, &entry)?;
     pager.schema_changed();
     Ok(())
 }

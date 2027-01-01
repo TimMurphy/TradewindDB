@@ -688,6 +688,32 @@ fn unfinished(disk: &SimDisk) -> Vec<String> {
     db.catalog.unfinished_indexes()
 }
 
+/// The first large value of a table is added while it gets an index, which has
+/// to find it.
+#[test]
+fn a_build_finds_new_large_values() {
+    let disk = SimDisk::new();
+    let (mut db, mut other) = (session(&disk), session(&disk));
+    let text = "x".repeat(900);
+    other.execute("CREATE TABLE u (a TEXT, b TEXT)").unwrap();
+    for i in 0..4 {
+        other
+            .execute_with("INSERT INTO u (a) VALUES (?)", &[i.to_string().into()])
+            .unwrap();
+    }
+    begin_build(&mut db, "CREATE INDEX j ON u (a)");
+    assert!(!db.build_step("j").unwrap());
+    let values = [text.clone().into(), "z".repeat(800).into()];
+    other
+        .execute_with("INSERT INTO u VALUES (?, ?)", &values)
+        .unwrap();
+    while !db.build_step("j").unwrap() {}
+    check_indexes(&mut db);
+    let sql = format!("SELECT LENGTH(b) FROM u WHERE a = '{text}'");
+    let result = db.execute(&sql).unwrap();
+    assert!(matches!(result, QueryResult::Rows { rows, .. } if rows == [[Value::Integer(800)]]));
+}
+
 /// Others change rows that the index has already, and some that it doesn't have
 /// yet, and aren't held up.
 #[test]
@@ -1202,7 +1228,7 @@ fn a_database_that_another_version_has_open_is_refused() {
     let mut state = vec![0; length];
     file.read(FileId::State, 0, &mut state).unwrap();
 
-    assert_eq!(state[..12], *b"TRADEWST\x05\0\0\0");
+    assert_eq!(state[..12], *b"TRADEWST\x06\0\0\0");
     // The first version had its slots where the version number is now.
     let mut without_number = state.clone();
     without_number.drain(8..16);

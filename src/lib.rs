@@ -678,10 +678,11 @@ impl Database {
 
     /// Makes one commit of a build. Returns whether it was the last.
     fn build_step(&mut self, name: &str) -> Result<bool> {
+        // The table may have got its first large values since the last step.
+        self.begin()?;
         let Some((table, index)) = self.catalog.index(name) else {
             return Err(Error::corrupt("an index has gone missing"));
         };
-        self.pager.begin()?;
         self.pager.start_writing()?;
         let step = build::step(&mut self.pager, table, index, self.build_rows)?;
         self.pager

@@ -9,7 +9,7 @@ use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use crate::catalog::{Catalog, Index, Table};
-use crate::changes::{self, Changes, RowId, Scan, TableId};
+use crate::changes::{self, Changes, Columns, RowId, Scan, TableId};
 use crate::error::{Error, Result};
 use crate::expr::{self, ExprType};
 use crate::group::{Distinct, Groups};
@@ -17,10 +17,11 @@ use crate::join::Input;
 use crate::lookup::{self, Lookup, Ordered};
 use crate::nested;
 use crate::order::{self, Part};
-use crate::runs::{self, SortKey, Sorted, Sorter};
+use crate::runs::{Queue, SortKey, Sorted, Sorter};
 use crate::scope::Scope;
 use crate::sql::ast::{Aggregate, Expr, Item, Name, OrderBy, Select, Summary};
 use crate::storage::btree;
+use crate::storage::large::Piece;
 use crate::storage::pager::Pager;
 use crate::value::{DataType, Value};
 
@@ -156,7 +157,10 @@ pub fn plan(source: &mut Source, mut select: Select) -> Result<Query> {
         let placed = exprs.into_iter().map(|expr| bound.place(expr));
         exprs = placed.collect::<Result<_>>()?;
     }
-    let mut read = table.map(|table| Read::new(&table, filter.clone()));
+    let mut read = table.map(|table| {
+        let used = vec![false; bound.types.len()].into();
+        Read::new(&table, filter.clone(), used)
+    });
     if let Some(read) = &mut read
         && let Some(keep) = keep
         && !has_groups
@@ -172,8 +176,14 @@ pub fn plan(source: &mut Source, mut select: Select) -> Result<Query> {
             read.only_first(&[order], keep, false);
         }
     }
+    // The columns whose values are needed for more than the condition.
+    let mut used = vec![false; bound.types.len()];
     let mut groups = None;
-    if has_groups {
+    if !has_groups {
+        exprs
+            .iter()
+            .for_each(|expr| expr::add_columns(expr, &mut used));
+    } else {
         // From here on, expressions use the columns of the groups.
         let names = |index: usize| scope.name(index);
         let mut aggregates = Vec::new();
@@ -206,16 +216,23 @@ pub fn plan(source: &mut Source, mut select: Select) -> Result<Query> {
         {
             read.only_first(&ends, 1, true);
         }
+        let operands = aggregates.iter().filter_map(|a| a.operand.as_ref());
+        for expr in keys.iter().chain(operands) {
+            expr::add_columns(expr, &mut used);
+        }
         groups = Some((Groups::new(keys, aggregates), filter));
     }
 
     let mut step: Box<dyn Step> = match read {
-        Some(read) => Box::new(read),
+        Some(mut read) => {
+            read.set_used(used.into());
+            Box::new(read)
+        }
         None if bound.parts.is_empty() => Box::new(Once {
             filter,
             done: false,
         }),
-        None => order::join(source, bound.parts, filter, &bound.types)?,
+        None => order::join(source, bound.parts, filter, used, &bound.types)?,
     };
     if let Some((groups, filter)) = groups {
         step = Box::new(Group {
@@ -506,6 +523,10 @@ pub struct Read {
     scan: Scan,
     table: Arc<Table>,
     filter: Option<Arc<Expr<usize>>>,
+    /// Whether each column is needed for more than the filter.
+    used: Arc<[bool]>,
+    /// Whether the rows are also needed as they are encoded.
+    keeps_encoded: bool,
     /// Whether the indexes depend on the values of subqueries. Until they have
     /// run, `scan` is only an example of how the indexes are used.
     is_sample: bool,
@@ -516,15 +537,21 @@ pub struct Read {
     /// How many that are.
     keep: u64,
     /// The rows that have been found in this way.
-    first: std::vec::IntoIter<Row>,
+    first: Queue,
 }
 
 impl Read {
-    pub fn new(table: &Arc<Table>, filter: Option<Expr<usize>>) -> Read {
-        Read::filtered(table, filter.map(Arc::new))
+    /// Reads the rows that meet `filter`. Columns that neither that nor `used`
+    /// have are `NULL`.
+    pub fn new(table: &Arc<Table>, filter: Option<Expr<usize>>, used: Arc<[bool]>) -> Read {
+        Read::filtered(table, filter.map(Arc::new), used)
     }
 
-    pub fn filtered(table: &Arc<Table>, filter: Option<Arc<Expr<usize>>>) -> Read {
+    pub fn filtered(
+        table: &Arc<Table>,
+        filter: Option<Arc<Expr<usize>>>,
+        used: Arc<[bool]>,
+    ) -> Read {
         let find = |filter: &_| lookup::find(table, filter);
         let lookups = filter.as_deref().and_then(find);
         if let Some(condition) = filter.as_deref()
@@ -535,27 +562,38 @@ impl Read {
         {
             return Read {
                 is_sample: true,
-                ..Read::with_lookups(table, filter, samples)
+                ..Read::with_lookups(table, filter, used, samples)
             };
         }
-        Read::with_lookups(table, filter, lookups)
+        Read::with_lookups(table, filter, used, lookups)
     }
 
     /// Reads the rows that these indexes lead to, or all without them.
     pub fn with_lookups(
         table: &Arc<Table>,
         filter: Option<Arc<Expr<usize>>>,
+        used: Arc<[bool]>,
         lookups: Option<Vec<Lookup>>,
     ) -> Read {
         Read {
-            scan: Scan::new(table.id, lookups),
+            scan: Scan::new(table, columns(filter.as_deref(), &used), lookups),
             table: table.clone(),
             filter,
+            used,
+            keeps_encoded: false,
             is_sample: false,
             ends: Vec::new(),
             keep: 0,
-            first: Vec::new().into_iter(),
+            first: Queue::default(),
         }
+    }
+
+    /// Says which columns are needed for more than the filter. To be called before
+    /// the first row.
+    fn set_used(&mut self, used: Arc<[bool]>) {
+        self.scan
+            .set_columns(columns(self.filter.as_deref(), &used));
+        self.used = used;
     }
 
     /// Lets this leave out rows other than the first ones in each of these
@@ -580,54 +618,54 @@ impl Read {
     /// Going to a row through an index takes less time than reading a page of the
     /// table and its rows.
     fn most_entries(&self, source: &mut Source) -> Result<u64> {
-        Ok(match self.table.id {
-            TableId::Stored(root) => 100 + btree::estimate_leaves::<u64>(source.pager, root)? / 2,
-            TableId::New(_) => 0,
-        })
+        let TableId::Stored(root) = self.table.id else {
+            return Ok(0);
+        };
+        let mut pages = btree::estimate_leaves::<u64>(source.pager, root)?;
+        let mut columns = self.table.columns.iter().zip(&*self.used);
+        if self.table.values != 0
+            && columns.any(|(column, used)| *used && column.data_type == DataType::Text)
+        {
+            // All of these may have to be read for the whole table.
+            pages += btree::estimate_leaves::<Piece>(source.pager, self.table.values)?;
+        }
+        Ok(100 + pages / 2)
     }
 
     /// Finds these first rows, without those that the transaction has changed.
     /// Gives up if that could take longer than reading the whole table, because
-    /// few rows meet the condition, or if they take up too much memory.
-    fn find_first(&self, source: &mut Source, ends: &[Ordered]) -> Result<Option<Vec<Row>>> {
-        let (mut rows, mut used) = (Vec::new(), 0);
-        let memory = source.pager.memory();
+    /// few rows meet the condition.
+    fn find_first(&self, source: &mut Source, ends: &[Ordered]) -> Result<Option<Queue>> {
+        let mut found = First {
+            read: self,
+            changes: source.changes,
+            catalog: source.catalog,
+            is_sample: source.is_sample,
+            count: 0,
+            rows: Queue::default(),
+        };
         let most = self.most_entries(source)?;
         if self.keep > most {
             return Ok(None);
         }
         for end in ends {
-            let mut count = 0;
+            found.count = 0;
+            let columns = columns(self.filter.as_deref(), &self.used);
             let done = changes::read_in_order(
                 source.pager,
                 source.changes,
-                self.table.id,
+                &self.table,
+                columns,
                 end,
                 most,
-                &mut |pager, row| {
-                    let source = &mut Source {
-                        pager,
-                        changes: source.changes,
-                        catalog: source.catalog,
-                        is_sample: source.is_sample,
-                    };
-                    self.check(&row)?;
-                    if meets(&self.filter, &row, source)? {
-                        used += runs::size(&row);
-                        rows.push(row);
-                        count += 1;
-                    }
-                    Ok(match count == self.keep || used > memory {
-                        true => ControlFlow::Break(()),
-                        false => ControlFlow::Continue(()),
-                    })
-                },
+                &mut found,
             )?;
-            if !done || used > memory {
+            if !done {
                 return Ok(None);
             }
         }
-        Ok(Some(rows))
+        found.rows.finish(source.pager)?;
+        Ok(Some(found.rows))
     }
 
     pub fn explain(&self, source: &mut Source, plan: &mut Plan) -> Result<()> {
@@ -680,7 +718,11 @@ impl Read {
         self.is_sample = false;
         if let Some(filter) = self.filter.as_deref() {
             let filter = nested::insert_values(&self.table, filter.clone(), &mut Some(source))?;
-            self.scan = Scan::new(self.table.id, lookup::find(&self.table, &filter));
+            let columns = columns(self.filter.as_deref(), &self.used);
+            self.scan = Scan::new(&self.table, columns, lookup::find(&self.table, &filter));
+            if self.keeps_encoded {
+                self.scan.keep_encoded();
+            }
         }
         Ok(())
     }
@@ -689,15 +731,29 @@ impl Read {
         if self.is_sample {
             self.run_subqueries(source)?;
         }
-        while let Some((id, row)) = self.scan.next(source.pager, source.changes)? {
+        while let Some((id, mut row)) = self.scan.next(source.pager, source.changes)? {
             // Many rows can be in memory already, or in the same page.
             source.pager.interrupter().check()?;
-            self.check(&row)?;
+            self.check(&row, self.scan.first_columns())?;
             if meets(&self.filter, &row, source)? {
+                self.scan
+                    .read_rest(source.pager, source.changes, &mut row)?;
                 return Ok(Some((id, row)));
             }
         }
         Ok(None)
+    }
+
+    /// From now on, [`Read::encoded`] has the last row, if this reads the whole
+    /// table or goes by lookups.
+    pub fn keep_encoded(&mut self) {
+        self.keeps_encoded = true;
+        self.scan.keep_encoded();
+    }
+
+    /// The values of the last row, as they are encoded.
+    pub fn encoded(&self) -> Result<Vec<&[u8]>> {
+        self.scan.encoded()
     }
 
     /// How many rows this has looked at so far, about.
@@ -705,13 +761,14 @@ impl Read {
         self.scan.count()
     }
 
-    /// Makes sure that a row from the file fits its table.
-    fn check(&self, row: &[Value]) -> Result<()> {
-        let mut columns = self.table.columns.iter().zip(row);
+    /// Makes sure that a row from the file fits its table. Only these columns have
+    /// their values for certain.
+    fn check(&self, row: &[Value], first: &[bool]) -> Result<()> {
+        let mut columns = self.table.columns.iter().zip(row).zip(first);
         let fits = row.len() == self.table.columns.len()
-            && columns.all(|(column, value)| match value.data_type() {
+            && columns.all(|((column, value), is_there)| match value.data_type() {
                 Some(data_type) => data_type == column.data_type,
-                None => !column.not_null,
+                None => !is_there || !column.not_null,
             });
         if fits {
             Ok(())
@@ -722,16 +779,67 @@ impl Read {
     }
 }
 
+/// The columns that a scan has to read.
+fn columns(filter: Option<&Expr<usize>>, used: &[bool]) -> Columns {
+    let mut first = vec![false; used.len()];
+    if let Some(filter) = filter {
+        expr::add_columns(filter, &mut first);
+    }
+    let all = first.iter().zip(used).map(|(first, used)| *first || *used);
+    Columns {
+        all: all.collect(),
+        first,
+    }
+}
+
+/// The first rows that a [`Read`] finds in the order of an index.
+struct First<'r> {
+    read: &'r Read,
+    changes: &'r Changes,
+    catalog: &'r Catalog,
+    is_sample: bool,
+    /// How many rows there are of the current order.
+    count: u64,
+    rows: Queue,
+}
+
+impl changes::Found for First<'_> {
+    fn is_wanted(&mut self, pager: &mut Pager, row: &[Value]) -> Result<bool> {
+        let source = &mut Source {
+            pager,
+            changes: self.changes,
+            catalog: self.catalog,
+            is_sample: self.is_sample,
+        };
+        let filter = &self.read.filter;
+        let mut first = vec![false; row.len()];
+        filter
+            .iter()
+            .for_each(|filter| expr::add_columns(filter, &mut first));
+        self.read.check(row, &first)?;
+        meets(filter, row, source)
+    }
+
+    fn add(&mut self, pager: &mut Pager, row: Row) -> Result<ControlFlow<()>> {
+        self.rows.push(pager, row)?;
+        self.count += 1;
+        Ok(match self.count == self.read.keep {
+            true => ControlFlow::Break(()),
+            false => ControlFlow::Continue(()),
+        })
+    }
+}
+
 impl Step for Read {
     fn next(&mut self, source: &mut Source) -> Result<Option<Row>> {
         if !self.ends.is_empty() {
             let ends = std::mem::take(&mut self.ends);
             if let Some(rows) = self.find_first(source, &ends)? {
-                self.first = rows.into_iter();
-                self.scan = Scan::changed(self.table.id);
+                self.first = rows;
+                self.scan.only_changed();
             }
         }
-        if let Some(row) = self.first.next() {
+        if let Some(row) = self.first.next(source.pager)? {
             return Ok(Some(row));
         }
         Ok(self.next_with_id(source)?.map(|(_, row)| row))
@@ -1307,6 +1415,30 @@ mod tests {
             "SELECT DISTINCT b FROM t ORDER BY b LIMIT 1",
         );
         assert_eq!(found, [[Value::Text(String::new())]]);
+    }
+
+    /// Queries for a few large rows neither read nor write many others.
+    #[test]
+    fn the_first_rows_can_be_large() {
+        let disk = SimDisk::new();
+        let mut db = Database::open_on(Box::new(disk.clone())).unwrap();
+        db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER, a TEXT)")
+            .unwrap();
+        for id in 0..300 {
+            let values = [id.into(), (id * 7 % 300).into(), "x".repeat(20_000).into()];
+            db.execute_with("INSERT INTO t VALUES (?, ?, ?)", &values)
+                .unwrap();
+        }
+        for (column, steps, most) in [("id", 8000, 2500), ("n", 0, 15_000)] {
+            let sql = format!("SELECT {column}, a FROM t ORDER BY {column} LIMIT 10");
+            db.interrupter().interrupt_after(steps);
+            let (found, blocks) = run_with(&mut db, &disk, 50_000, &sql);
+            db.interrupter().interrupt_after(0);
+            let found: Vec<_> = found.iter().map(|row| row[0].clone()).collect();
+            assert_eq!(found, (0..10).map(Value::Integer).collect::<Vec<_>>());
+            // All rows together need about 30,000 blocks.
+            assert!(blocks > 0 && blocks < most, "{column}: {blocks}");
+        }
     }
 
     /// Joins are done in blocks if the rows don't fit in memory.

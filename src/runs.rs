@@ -89,6 +89,44 @@ impl Run {
     }
 }
 
+/// Rows in the order in which they were added. They are in memory as long as they
+/// fit.
+#[derive(Default)]
+pub struct Queue {
+    /// The first rows, if they didn't.
+    run: Run,
+    rows: VecDeque<Row>,
+    /// How much memory these take up.
+    used: usize,
+}
+
+impl Queue {
+    /// Must not be called any more once reading has begun.
+    pub fn push(&mut self, pager: &mut Pager, row: Row) -> Result<()> {
+        self.used += size(&row);
+        self.rows.push_back(row);
+        if self.used > pager.memory() {
+            for row in self.rows.drain(..) {
+                self.run.push(pager, &row)?;
+            }
+            self.used = 0;
+        }
+        Ok(())
+    }
+
+    /// To be called after the last row.
+    pub fn finish(&mut self, pager: &mut Pager) -> Result<()> {
+        self.run.finish(pager)
+    }
+
+    pub fn next(&mut self, pager: &mut Pager) -> Result<Option<Row>> {
+        match self.run.next(pager)? {
+            Some(row) => Ok(Some(row)),
+            None => Ok(self.rows.pop_front()),
+        }
+    }
+}
+
 /// A column to sort by, and whether the order is turned around.
 pub type SortKey = (usize, bool);
 
@@ -117,6 +155,12 @@ pub struct Sorter {
     used: usize,
     /// Sorted parts, from the first rows to the last.
     runs: Vec<Run>,
+    /// The last rows of some of them, sorted, and how many rows each run has. In
+    /// all, these are as many as are needed, as soon as there are enough. Only the
+    /// columns to sort by have their values.
+    ends: Vec<(Row, usize)>,
+    /// Whether rows after the last of these aren't needed.
+    has_enough: bool,
 }
 
 impl Sorter {
@@ -129,6 +173,8 @@ impl Sorter {
             rows: Vec::new(),
             used: 0,
             runs: Vec::new(),
+            ends: Vec::new(),
+            has_enough: false,
         }
     }
 
@@ -138,6 +184,12 @@ impl Sorter {
     }
 
     pub fn push(&mut self, pager: &mut Pager, row: Row) -> Result<()> {
+        if self.has_enough
+            && let Some((end, _)) = self.ends.last()
+            && compare(&self.order, &row, end).is_ge()
+        {
+            return Ok(());
+        }
         self.used += size(&row);
         self.rows.push(row);
         let mut most = pager.memory();
@@ -162,9 +214,36 @@ impl Sorter {
         self.rows.truncate(self.keep);
     }
 
+    /// Finds out which rows aren't needed any more once those in memory have
+    /// become a run.
+    fn find_end(&mut self) {
+        let Some(last) = self.rows.last().filter(|_| self.keep < usize::MAX) else {
+            return;
+        };
+        let mut end = vec![Value::Null; last.len()];
+        for &(column, _) in self.order.iter() {
+            end[column].clone_from(&last[column]);
+        }
+        let order = &self.order;
+        let place = self
+            .ends
+            .partition_point(|(other, _)| compare(order, other, &end).is_le());
+        self.ends.insert(place, (end, self.rows.len()));
+        let mut count = 0;
+        let enough = self.ends.iter().position(|(_, rows)| {
+            count += rows;
+            count >= self.keep
+        });
+        if let Some(enough) = enough {
+            self.ends.truncate(enough + 1);
+            self.has_enough = true;
+        }
+    }
+
     /// Writes the rows in memory to a file.
     fn write(&mut self, pager: &mut Pager) -> Result<()> {
         self.sort();
+        self.find_end();
         let mut run = Run::default();
         for row in std::mem::take(&mut self.rows) {
             run.push(pager, &row)?;
