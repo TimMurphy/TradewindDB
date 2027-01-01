@@ -1915,6 +1915,141 @@ fn tables_are_altered_while_programs_change_rows() {
     );
 }
 
+/// The name of the only table, and its columns with the smaller and the larger number.
+/// Names of columns can be the wrong way round.
+fn sizes(db: &mut Database) -> Result<[String; 3], Error> {
+    let table = db.tables()?.remove(0).name;
+    // This row always stays.
+    let sql = format!("SELECT a < b FROM {table} WHERE a + b = 3");
+    let QueryResult::Rows { rows, .. } = db.execute(&sql)? else {
+        unreachable!()
+    };
+    let names = match rows[..] {
+        [_] if rows[0] == [Value::Boolean(true)] => ["a", "b"],
+        [_] => ["b", "a"],
+        _ => panic!("{rows:?}"),
+    };
+    Ok([table, names[0].into(), names[1].into()])
+}
+
+/// Reads a view, if it is there. In each row, the second number has to be twice the
+/// first one.
+fn check_view(db: &mut Database, view: &str) -> Result<usize, Error> {
+    let rows = match db.execute(&format!("SELECT * FROM {view}")) {
+        Ok(QueryResult::Rows { rows, .. }) => rows,
+        Ok(other) => panic!("{other:?}"),
+        Err(Error::Semantic(e)) if e == format!("there is no table '{view}'") => return Ok(0),
+        Err(e) => return Err(e),
+    };
+    for row in &rows {
+        match row[..] {
+            [Value::Integer(small), Value::Integer(large)] => assert_eq!(small * 2, large),
+            _ => panic!("{row:?}"),
+        }
+    }
+    assert!(!rows.is_empty());
+    Ok(rows.len())
+}
+
+/// Programs rename a table and its columns, and create and drop views of it, while
+/// others change rows, and some are killed. Each view goes on meaning the same columns.
+#[test]
+fn views_stay_right_while_programs_change_definitions() {
+    let (mut kills, mut done, mut conflicts, mut read) = (0, 0, 0, 0);
+    for seed in 0..300 {
+        let disk = SimDisk::new();
+        session(&disk)
+            .execute_script("CREATE TABLE t (a INTEGER, b INTEGER); INSERT INTO t VALUES (1, 2)")
+            .unwrap();
+        let mut random = Random::new(seed);
+        for _ in 0..random.below(3) {
+            disk.set_fault(disk.operations() + random.below(1500), Fault::Kill);
+        }
+        let counts = Mutex::new((0, 0, 0));
+        let outcome = interleave(&disk, seed, 4, |index, disk| {
+            let mut random = Random::new(seed * 10 + index as u64);
+            let mut change = |db: &mut Database| {
+                db.execute("BEGIN")?;
+                let [table, small, large] = sizes(db)?;
+                let n = random.below(50) + 3;
+                let other = if table == "t" { "u" } else { "t" };
+                let sql = match random.below(10) {
+                    0 | 1 if index >= 2 => format!("DELETE FROM {table} WHERE a + b > {n}"),
+                    2 if index >= 2 => {
+                        format!("UPDATE {table} SET a = a * 3, b = b * 3 WHERE a + b > {n}")
+                    }
+                    _ if index >= 2 => {
+                        format!("INSERT INTO {table} ({small}, {large}) VALUES ({n}, {n} * 2)")
+                    }
+                    0 => format!("ALTER TABLE {table} RENAME TO {other}"),
+                    1 | 2 => format!(
+                        "ALTER TABLE {table} RENAME a TO x; ALTER TABLE {table} RENAME b TO a; \
+                         ALTER TABLE {table} RENAME x TO b"
+                    ),
+                    3 => format!("ALTER TABLE {table} ADD small INTEGER DEFAULT 9"),
+                    4 => format!("ALTER TABLE {table} DROP small"),
+                    5 | 6 => {
+                        format!("CREATE VIEW v AS SELECT {small} AS small, {large} FROM {table}")
+                    }
+                    7 => "CREATE VIEW w AS SELECT * FROM v WHERE small IN (SELECT small FROM v)"
+                        .into(),
+                    8 => "DROP VIEW v".into(),
+                    _ => "DROP VIEW w".into(),
+                };
+                db.execute_script(&sql)?;
+                db.execute("COMMIT")
+            };
+            let mut run = || {
+                let mut db = Database::open_on(Box::new(disk.clone()))?;
+                db.pager.set_checkpoint_size(20_000);
+                for _ in 0..8 {
+                    let result = change(&mut db);
+                    match result {
+                        Ok(_) => counts.lock().unwrap().0 += 1,
+                        // Something exists already, or doesn't, or is used.
+                        Err(Error::Semantic(_)) => {}
+                        Err(Error::Conflict(_)) => counts.lock().unwrap().1 += 1,
+                        Err(e) => return Err(e),
+                    }
+                    if db.in_transaction() {
+                        db.execute("ROLLBACK")?;
+                    }
+                    let found = check_view(&mut db, "v")? + check_view(&mut db, "w")?;
+                    counts.lock().unwrap().2 += found;
+                }
+                db.close()
+            };
+            if let Err(e) = run() {
+                assert!(disk.killed(), "seed {seed}: {e}");
+            }
+            disk.killed()
+        });
+        assert!(!outcome.deadlock, "seed {seed}");
+        kills += outcome.results.iter().filter(|&&killed| killed).count();
+        let counts = counts.into_inner().unwrap();
+        (done, conflicts, read) = (done + counts.0, conflicts + counts.1, read + counts.2);
+        for survival in [Survival::None, Survival::All, Survival::Writes(seed)] {
+            let mut db = session(&disk.restart(survival));
+            let counts = ["v", "w"].map(|view| check_view(&mut db, view).unwrap());
+            // What is shown as their SQL is also right.
+            let views = db.views().unwrap();
+            db.execute("DROP VIEW IF EXISTS w").unwrap();
+            db.execute("DROP VIEW IF EXISTS v").unwrap();
+            for view in views {
+                db.execute(&view.sql).unwrap();
+            }
+            assert_eq!(
+                ["v", "w"].map(|view| check_view(&mut db, view).unwrap()),
+                counts
+            );
+        }
+    }
+    assert!(
+        kills > 100 && done > 1000 && conflicts > 100 && read > 1000,
+        "{kills}, {done}, {conflicts}, {read}"
+    );
+}
+
 /// Programs that keep changing single rows don't keep another from changing
 /// all of them at once.
 #[test]

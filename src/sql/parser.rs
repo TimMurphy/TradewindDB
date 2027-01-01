@@ -712,11 +712,7 @@ impl<'a> Parser<'a> {
             self.expect(&Token::LeftParen)?;
             let condition = self.condition()?;
             self.expect(&Token::RightParen)?;
-            rules.checks.push(NewCheck {
-                name,
-                column: column.map(String::from),
-                condition,
-            });
+            rules.checks.push(NewCheck { name, condition });
             return Ok(());
         }
         let columns = match column {
