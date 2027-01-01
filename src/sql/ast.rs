@@ -358,6 +358,18 @@ pub struct ColumnDefault {
 pub struct Rules {
     pub keys: Vec<UniqueKey>,
     pub checks: Vec<NewCheck>,
+    pub foreign_keys: Vec<NewForeignKey>,
+}
+
+/// A foreign key in a statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewForeignKey {
+    pub name: Option<String>,
+    pub columns: Vec<String>,
+    /// The table that it refers to.
+    pub table: String,
+    /// The columns of that, or `None` for its primary key.
+    pub others: Option<Vec<String>>,
 }
 
 /// A `CHECK` in a statement.

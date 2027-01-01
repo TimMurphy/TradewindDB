@@ -18,7 +18,10 @@
 //!
 //! The rules of the table are next: for each `CHECK`, there is a row with `TRUE`, its
 //! name and the SQL of its condition. If that is long, it goes on in rows that have
-//! `NULL` in place of the name.
+//! `NULL` in place of the name. Then, for each foreign key, there is a row with
+//! `FALSE`, its name and the number of the table that it refers to, and one for each
+//! of its columns with `FALSE`, its position, and the position of the column that it
+//! refers to.
 //!
 //! An index is a row somewhere after its table, with its name or `NULL`, the
 //! number of the table, the root page of the index, whether it is unique, how far
@@ -37,7 +40,9 @@ use std::sync::Arc;
 use crate::changes::{self, TableId};
 use crate::error::{Error, Result};
 use crate::rules::Checks;
-use crate::sql::ast::{Column, ColumnDefault, Condition, Identity, NewCheck, Rules, UniqueKey};
+use crate::sql::ast::{
+    Column, ColumnDefault, Condition, Identity, NewCheck, NewForeignKey, Rules, UniqueKey,
+};
 use crate::sql::{Renamed, parse_condition, parse_default, quoted, rename_in_condition};
 use crate::storage::btree::{self, Cursor};
 use crate::storage::entry;
@@ -59,6 +64,7 @@ pub struct Table {
     pub columns: Vec<Column>,
     pub indexes: Vec<Index>,
     pub checks: Vec<Check>,
+    pub foreign_keys: Vec<ForeignKey>,
     /// The root page of the tree for its large values, or 0 as long as there
     /// haven't been any.
     pub values: PageNo,
@@ -80,6 +86,32 @@ impl Check {
             .expr
             .for_each_column(&mut |column| found |= column.column == name);
         found
+    }
+}
+
+/// Columns of a table whose values another table has to have too, or the same one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForeignKey {
+    pub name: String,
+    /// The positions of the columns.
+    pub columns: Vec<usize>,
+    /// The table that it refers to.
+    pub table: TableId,
+    /// The position there of what each of the columns refers to. They are in
+    /// ascending order, so that all keys for the same columns are alike. There
+    /// always is a unique index for them.
+    pub others: Vec<usize>,
+}
+
+impl ForeignKey {
+    /// How a statement defines it. `table` is the one that has it.
+    pub fn sql(&self, table: &Table, catalog: &Catalog) -> String {
+        let (name, others) = match catalog.table_with_id(self.table) {
+            Some(other) => (quoted(&other.name), other.names_of(&self.others)),
+            None => Default::default(),
+        };
+        let columns = table.names_of(&self.columns);
+        format!("FOREIGN KEY ({columns}) REFERENCES {name} ({others})")
     }
 }
 
@@ -202,6 +234,7 @@ impl Table {
             columns,
             indexes,
             checks: Vec::new(),
+            foreign_keys: Vec::new(),
             values: 0,
             key: 0,
         }
@@ -241,12 +274,34 @@ impl Table {
 
     /// Whether another version of this table has the same name, columns and rules.
     fn is_same(&self, other: &Table) -> bool {
-        self.name == other.name && self.columns == other.columns && self.checks == other.checks
+        self.name == other.name
+            && self.columns == other.columns
+            && self.checks == other.checks
+            && self.foreign_keys == other.foreign_keys
+    }
+
+    /// The place of an index that keeps the values of exactly these columns unique.
+    pub fn unique_index(&self, columns: &[usize]) -> Option<usize> {
+        self.indexes.iter().position(|index| {
+            index.unique
+                && index.is_usable()
+                && index.columns.len() == columns.len()
+                && index.columns.iter().all(|column| columns.contains(column))
+        })
+    }
+
+    /// Whether a later version of this table lacks one of its unique indexes.
+    fn has_lost_key(&self, newest: &Table) -> bool {
+        let mut keys = self.indexes.iter().filter(|index| index.unique);
+        keys.any(|key| {
+            let mut others = newest.indexes.iter();
+            key.number != 0 && !others.any(|other| other.number == key.number)
+        })
     }
 
     /// The statement that creates this table, without its indexes that have a
     /// name.
-    pub fn sql(&self) -> String {
+    pub fn sql(&self, catalog: &Catalog) -> String {
         let mut keys: Vec<&Index> = self.indexes.iter().collect();
         keys.retain(|index| index.name.is_none());
         let columns = self.columns.iter().enumerate();
@@ -278,11 +333,15 @@ impl Table {
         let mut lines: Vec<_> = columns.collect();
         lines.extend(keys.iter().map(|key| {
             let kind = if key.primary { "PRIMARY KEY" } else { "UNIQUE" };
-            format!("{kind} ({})", self.column_names(key))
+            format!("{kind} ({})", self.names_of(&key.columns))
         }));
         lines.extend(self.checks.iter().map(|check| {
             let (name, condition) = (quoted(&check.name), &check.condition.sql);
             format!("CONSTRAINT {name} CHECK ({condition})")
+        }));
+        lines.extend(self.foreign_keys.iter().map(|key| {
+            let (name, key) = (quoted(&key.name), key.sql(self, catalog));
+            format!("CONSTRAINT {name} {key}")
         }));
         format!(
             "CREATE TABLE {} (\n  {}\n)",
@@ -295,7 +354,7 @@ impl Table {
     pub fn index_sql(&self, index: &Index) -> Option<String> {
         let name = index.name.as_ref()?;
         let unique = if index.unique { "UNIQUE " } else { "" };
-        let columns = self.column_names(index);
+        let columns = self.names_of(&index.columns);
         Some(format!(
             "CREATE {unique}INDEX {} ON {} ({columns})",
             quoted(name),
@@ -303,9 +362,9 @@ impl Table {
         ))
     }
 
-    fn column_names(&self, index: &Index) -> String {
-        let columns = index.columns.iter();
-        let names = columns.map(|&column| quoted(&self.columns[column].name));
+    fn names_of(&self, columns: &[usize]) -> String {
+        let names = columns.iter();
+        let names = names.map(|&column| quoted(&self.columns[column].name));
         names.collect::<Vec<_>>().join(", ")
     }
 
@@ -352,23 +411,8 @@ impl Table {
     /// Adds rules for each row. Those without a name get one, as in PostgreSQL.
     fn add_checks(&mut self, checks: Vec<NewCheck>) -> Result<()> {
         for check in checks {
-            let is_free = |name: &str| self.checks.iter().all(|check| check.name != name);
-            let name = match check.name {
-                Some(name) if is_free(&name) => name,
-                Some(name) => {
-                    return Err(Error::Semantic(format!(
-                        "table '{}' already has a rule '{name}'",
-                        self.name
-                    )));
-                }
-                None => {
-                    let column = check.column.map_or(String::new(), |name| name + "_");
-                    let base = format!("{}_{column}check", self.name);
-                    let others = (1..).map(|number| format!("{base}{number}"));
-                    let mut names = std::iter::once(base.clone()).chain(others);
-                    names.find(|name| is_free(name)).unwrap_or_default()
-                }
-            };
+            let column = check.column.map_or(String::new(), |name| name + "_");
+            let name = self.new_rule_name(check.name, &format!("{column}check"))?;
             self.checks.push(Check {
                 name,
                 condition: check.condition,
@@ -376,6 +420,27 @@ impl Table {
         }
         // This finds mistakes in them.
         Checks::new(self, Timestamp::now(), |_| true).map(|_| ())
+    }
+
+    /// The name of a new rule. If it has none, it gets one that ends like this.
+    fn new_rule_name(&self, name: Option<String>, end: &str) -> Result<String> {
+        let is_free = |name: &str| {
+            self.checks.iter().all(|check| check.name != name)
+                && self.foreign_keys.iter().all(|key| key.name != name)
+        };
+        match name {
+            Some(name) if is_free(&name) => Ok(name),
+            Some(name) => Err(Error::Semantic(format!(
+                "table '{}' already has a rule '{name}'",
+                self.name
+            ))),
+            None => {
+                let base = format!("{}_{end}", self.name);
+                let others = (1..).map(|number| format!("{base}{number}"));
+                let mut names = std::iter::once(base.clone()).chain(others);
+                Ok(names.find(|name| is_free(name)).unwrap_or_default())
+            }
+        }
     }
 
     /// The table with one more column.
@@ -404,6 +469,21 @@ impl Table {
     /// A unique index without a name for some columns of this table. It has no
     /// root page yet.
     fn new_index(&self, names: &[String]) -> Result<Index> {
+        Ok(Index {
+            name: None,
+            number: 0,
+            root: 0,
+            columns: self.places_of(names)?,
+            unique: true,
+            primary: false,
+            build: Build::Finished,
+            key: 0,
+            dropped: false,
+        })
+    }
+
+    /// The positions of columns, which have to be different ones.
+    fn places_of(&self, names: &[String]) -> Result<Vec<usize>> {
         let mut columns = Vec::with_capacity(names.len());
         for name in names {
             let column = self.column_index(name)?;
@@ -412,17 +492,7 @@ impl Table {
             }
             columns.push(column);
         }
-        Ok(Index {
-            name: None,
-            number: 0,
-            root: 0,
-            columns,
-            unique: true,
-            primary: false,
-            build: Build::Finished,
-            key: 0,
-            dropped: false,
-        })
+        Ok(columns)
     }
 
     /// Whether each column of the table is in one of these lists.
@@ -469,6 +539,8 @@ impl Catalog {
         let mut indexes: Vec<(TableId, Index)> = Vec::new();
         // Each with the place of its table, and its name.
         let mut checks: Vec<(usize, String, String)> = Vec::new();
+        // Each with the place of its table.
+        let mut foreign_keys: Vec<(usize, ForeignKey)> = Vec::new();
         // The key after the last row that belongs to a table.
         let mut end = 0;
         let root = pager.catalog_root();
@@ -490,6 +562,7 @@ impl Catalog {
                         columns: Vec::new(),
                         indexes: Vec::new(),
                         checks: Vec::new(),
+                        foreign_keys: Vec::new(),
                         values: (roots >> 32) as PageNo,
                         key,
                     });
@@ -535,6 +608,36 @@ impl Catalog {
                         (_, Some((last, _, start))) if *last == table => start.push_str(sql),
                         _ => return Err(damaged()),
                     }
+                    end += 1;
+                }
+                [
+                    Value::Boolean(false),
+                    Value::Text(name),
+                    Value::Integer(other),
+                ] if key == end => {
+                    let other = u32::try_from(*other).map_err(|_| damaged())?;
+                    let key = ForeignKey {
+                        name: name.clone(),
+                        columns: Vec::new(),
+                        table: TableId::Stored(other),
+                        others: Vec::new(),
+                    };
+                    let table = tables.len().checked_sub(1).ok_or_else(damaged)?;
+                    foreign_keys.push((table, key));
+                    end += 1;
+                }
+                [
+                    Value::Boolean(false),
+                    Value::Integer(column),
+                    Value::Integer(other),
+                ] if key == end => {
+                    let place = |column: i64| usize::try_from(column).map_err(|_| damaged());
+                    let (table, key) = foreign_keys.last_mut().ok_or_else(damaged)?;
+                    if *table + 1 != tables.len() {
+                        return Err(damaged());
+                    }
+                    key.columns.push(place(*column)?);
+                    key.others.push(place(*other)?);
                     end += 1;
                 }
                 [
@@ -598,6 +701,16 @@ impl Catalog {
             }
             table.indexes.push(index);
         }
+        for (table, key) in foreign_keys {
+            let other = tables.iter().find(|other| other.id == key.table);
+            let other = other.ok_or_else(damaged)?;
+            let count = tables[table].columns.len();
+            let fits = key.columns.iter().all(|&column| column < count);
+            if !fits || key.columns.is_empty() || other.unique_index(&key.others).is_none() {
+                return Err(damaged());
+            }
+            tables[table].foreign_keys.push(key);
+        }
         let mut by_name = HashMap::new();
         for table in tables {
             let is_new = numbers.insert(table.number);
@@ -623,7 +736,7 @@ impl Catalog {
 
     /// Reads the definitions as of the newest commit, if they aren't the ones
     /// that this has. To be called after [`Pager::look_for_changes`].
-    fn newest(&self, pager: &mut Pager) -> Result<Option<Catalog>> {
+    pub fn newest(&self, pager: &mut Pager) -> Result<Option<Catalog>> {
         pager.show_written();
         let newest = match self.is_current(pager) {
             true => Ok(None),
@@ -650,6 +763,7 @@ impl Catalog {
     /// of the newest commit, if they aren't the ones of the snapshot. If this or
     /// the commit fails, [`Catalog::rollback`] has to follow.
     pub fn apply(&mut self, pager: &mut Pager, newest: Option<&Catalog>) -> Result<()> {
+        self.number_tables(pager)?;
         let Some(before) = &self.before else {
             return Ok(());
         };
@@ -729,7 +843,7 @@ impl Catalog {
         for name in new {
             let table = self.tables.get_mut(&name).ok_or_else(damaged)?;
             let table = Arc::make_mut(table);
-            if table.number == 0 {
+            if table.root == 0 {
                 add_table(pager, table)?;
             }
             for index in &mut table.indexes {
@@ -739,6 +853,60 @@ impl Catalog {
             }
         }
         Ok(())
+    }
+
+    /// Gives the tables that the transaction has created their numbers, which foreign
+    /// keys need. They keep their ids until [`Catalog::commit`].
+    fn number_tables(&mut self, pager: &mut Pager) -> Result<()> {
+        let new = self.tables().filter(|table| table.number == 0);
+        let mut new: Vec<_> = new.map(|table| (table.id, table.name.clone())).collect();
+        new.sort_unstable();
+        let mut numbers = HashMap::new();
+        for (id, name) in new {
+            let table = self.tables.get_mut(&name).ok_or_else(damaged)?;
+            let table = Arc::make_mut(table);
+            table.number = new_number(pager)?;
+            numbers.insert(id, TableId::Stored(table.number));
+        }
+        let is_new = |key: &ForeignKey| matches!(key.table, TableId::New(_));
+        for table in self.tables.values_mut() {
+            if table.foreign_keys.iter().any(is_new) {
+                for key in &mut Arc::make_mut(table).foreign_keys {
+                    key.table = *numbers.get(&key.table).unwrap_or(&key.table);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The foreign keys that refer to a table, each with the table that has it.
+    pub fn references_to(&self, table: TableId) -> impl Iterator<Item = (&Table, &ForeignKey)> {
+        references(&self.tables, table)
+    }
+
+    /// The foreign keys that the transaction has added, each with its table.
+    pub fn new_foreign_keys(&self) -> Vec<(&Table, &ForeignKey)> {
+        let Some(before) = &self.before else {
+            return Vec::new();
+        };
+        let keys = self.tables().flat_map(|table| {
+            let old = before.values().find(|old| old.id == table.id);
+            let keys = table.foreign_keys.iter();
+            let keys =
+                keys.filter(move |key| old.is_none_or(|old| !old.foreign_keys.contains(key)));
+            keys.map(move |key| (table, key))
+        });
+        keys.collect()
+    }
+
+    /// Whether a newer version has foreign keys that refer to a table, and that the
+    /// snapshot doesn't have.
+    fn has_new_reference(&self, newest: &Catalog, table: TableId) -> bool {
+        let mut new = newest.references_to(table);
+        new.any(|(from, key)| {
+            let mut known = references(self.snapshot(), table);
+            !known.any(|(other, known)| other.id == from.id && known == key)
+        })
     }
 
     /// Whether any definitions have changed since the last commit.
@@ -784,14 +952,17 @@ impl Catalog {
     }
 
     /// Whether a table is still the same as in the snapshot as far as its rows are
-    /// concerned, and hasn't been dropped.
+    /// concerned, and hasn't been dropped. It isn't if a new foreign key refers to it,
+    /// because the transaction hasn't paid attention to that.
     pub fn is_unaltered(&self, table: TableId, newest: &Catalog) -> bool {
         let is_it = |other: &&Arc<Table>| other.id == table;
         match (
             self.snapshot().values().find(is_it),
             newest.tables.values().find(is_it),
         ) {
-            (Some(known), Some(newest)) => known.is_same(newest),
+            (Some(known), Some(other)) => {
+                known.is_same(other) && !self.has_new_reference(newest, table)
+            }
             // Nobody else knows a new one.
             (None, _) => true,
             (Some(_), None) => false,
@@ -829,6 +1000,108 @@ impl Catalog {
                         .into(),
                 ));
             }
+        }
+        Ok(())
+    }
+
+    /// Claims the name of a table because of what refers to it, or is going to. Waits
+    /// and fails like [`Catalog::claim_table`], and also if one of its unique indexes
+    /// is gone by now. If `is_needed` says that nothing else may refer to it, it fails
+    /// if there is something new.
+    fn claim_references(&self, pager: &mut Pager, table: &Table, is_needed: bool) -> Result<()> {
+        // Nobody else knows a new one.
+        let TableId::Stored(_) = table.id else {
+            return Ok(());
+        };
+        self.claim_table(pager, &table.name)?;
+        if !pager.look_for_changes()? {
+            return Ok(());
+        }
+        let Some(newest) = self.newest(pager)? else {
+            return Ok(());
+        };
+        let has_lost_key = match newest.table_with_id(table.id) {
+            Some(newest) => table.has_lost_key(newest),
+            None => true,
+        };
+        if has_lost_key || is_needed && self.has_new_reference(&newest, table.id) {
+            pager.settle()?;
+            return Err(table_has_changed());
+        }
+        Ok(())
+    }
+
+    /// Adds foreign keys to a table, which isn't in the catalog yet with its other
+    /// changes.
+    fn add_foreign_keys(&self, table: &mut Table, keys: Vec<NewForeignKey>) -> Result<()> {
+        for key in keys {
+            let other = match key.table == table.name {
+                true => &*table,
+                false => self.table(&key.table)?,
+            };
+            let columns = table.places_of(&key.columns)?;
+            let others = match &key.others {
+                Some(names) => other.places_of(names)?,
+                None => {
+                    let primary = other.indexes.iter().find(|index| index.primary);
+                    let primary = primary.ok_or_else(|| {
+                        Error::Semantic(format!(
+                            "REFERENCES needs the columns that it refers to, because table '{}' \
+                             has no primary key",
+                            other.name
+                        ))
+                    })?;
+                    primary.columns.clone()
+                }
+            };
+            if columns.len() != others.len() {
+                return Err(Error::Semantic(format!(
+                    "a foreign key with {} can't refer to {}",
+                    count_columns(columns.len()),
+                    count_columns(others.len())
+                )));
+            }
+            for (&column, &place) in columns.iter().zip(&others) {
+                let (column, referred) = (&table.columns[column], &other.columns[place]);
+                if !is_alike(column.data_type, referred.data_type) {
+                    return Err(Error::Semantic(format!(
+                        "column '{}' is {} and can't refer to column '{}', which is {}",
+                        column.name, column.data_type, referred.name, referred.data_type
+                    )));
+                }
+            }
+            if other.unique_index(&others).is_none() {
+                return Err(Error::Semantic(format!(
+                    "a foreign key has to refer to a primary key or something unique, and table \
+                     '{}' has none with exactly these columns: {}",
+                    other.name,
+                    other.names_of(&others)
+                )));
+            }
+            let id = other.id;
+            let name = table.new_rule_name(key.name, &format!("{}_fkey", key.columns.join("_")))?;
+            let mut places: Vec<_> = others.into_iter().zip(columns).collect();
+            places.sort_unstable();
+            let (others, columns) = places.into_iter().unzip();
+            table.foreign_keys.push(ForeignKey {
+                name,
+                columns,
+                table: id,
+                others,
+            });
+        }
+        Ok(())
+    }
+
+    /// Claims the tables that the foreign keys of this one refer to, from the one at
+    /// `start` on, so that nobody drops them or their unique indexes meanwhile.
+    fn claim_referred(&self, pager: &mut Pager, table: &Table, start: usize) -> Result<()> {
+        for key in &table.foreign_keys[start..] {
+            let other = match key.table == table.id {
+                true => table,
+                false => self.table_with_id(key.table).ok_or_else(damaged)?,
+            };
+            self.claim_references(pager, other, false)?;
         }
         Ok(())
     }
@@ -936,10 +1209,24 @@ impl Catalog {
     /// Drops an index. This also works for an unfinished one, if nobody is
     /// building it any more.
     pub fn drop_index(&mut self, pager: &mut Pager, name: &str) -> Result<()> {
-        if self.index(name).is_none() {
+        let Some((table, index)) = self.index(name) else {
             return Err(Error::Semantic(format!("there is no index '{name}'")));
-        }
+        };
         self.claim_index(pager, name)?;
+        if index.unique && index.is_usable() {
+            let mut without = table.clone();
+            without.indexes.retain(|other| other != index);
+            let mut users = self.references_to(table.id);
+            if let Some((user, key)) =
+                users.find(|(_, key)| without.unique_index(&key.others).is_none())
+            {
+                return Err(Error::Semantic(format!(
+                    "index '{name}' can't be dropped, because the rule '{}' of table '{}' needs it",
+                    key.name, user.name
+                )));
+            }
+            self.claim_references(pager, table, true)?;
+        }
         self.mark_dropped(name);
         Ok(())
     }
@@ -1036,14 +1323,17 @@ impl Catalog {
             columns,
             indexes: Vec::new(),
             checks: Vec::new(),
+            foreign_keys: Vec::new(),
             values: 0,
             key: 0,
         };
         table.add_keys(rules.keys)?;
         table.add_checks(rules.checks)?;
+        self.add_foreign_keys(&mut table, rules.foreign_keys)?;
         check_table(&table)?;
 
         self.claim_table(pager, &name)?;
+        self.claim_referred(pager, &table, 0)?;
         self.new_tables += 1;
         self.change().insert(name, Arc::new(table));
         Ok(())
@@ -1107,11 +1397,15 @@ impl Catalog {
         pager: &mut Pager,
         table: &str,
         column: Column,
-        rules: Rules,
+        mut rules: Rules,
     ) -> Result<()> {
         // What can't be added isn't claimed.
-        let altered = self.table(table)?.with_column(column, rules)?;
+        let foreign_keys = std::mem::take(&mut rules.foreign_keys);
+        let mut altered = self.table(table)?.with_column(column, rules)?;
+        let count = altered.foreign_keys.len();
+        self.add_foreign_keys(&mut altered, foreign_keys)?;
         self.claim_to_alter(pager, table)?;
+        self.claim_referred(pager, &altered, count)?;
         self.replace(altered)
     }
 
@@ -1137,6 +1431,13 @@ impl Catalog {
             return Err(Error::Semantic(format!(
                 "column '{name}' can't be dropped, because the rule '{}' uses it",
                 check.name
+            )));
+        }
+        let mut foreign_keys = old.foreign_keys.iter();
+        if let Some(key) = foreign_keys.find(|key| key.columns.contains(&place)) {
+            return Err(Error::Semantic(format!(
+                "column '{name}' can't be dropped, because the rule '{}' uses it",
+                key.name
             )));
         }
         if old
@@ -1181,8 +1482,15 @@ impl Catalog {
     /// changed its rows aren't waited for. They notice it when they commit.
     pub fn drop_table(&mut self, pager: &mut Pager, name: &str) -> Result<TableId> {
         let table = Arc::clone(self.table(name)?);
+        let others = self.references_to(table.id);
+        if let Some((user, key)) = { others }.find(|(user, _)| user.id != table.id) {
+            return Err(Error::Semantic(format!(
+                "table '{name}' can't be dropped, because the rule '{}' of table '{}' refers to it",
+                key.name, user.name
+            )));
+        }
         if let TableId::Stored(_) = table.id {
-            self.claim_table(pager, name)?;
+            self.claim_references(pager, &table, true)?;
             for index in table.indexes.iter().filter(|index| !index.dropped) {
                 if let Some(name) = &index.name {
                     self.claim_index(pager, name)?;
@@ -1202,6 +1510,33 @@ const LAST_NUMBER: u64 = 0;
 
 /// The most columns that a table can have, as in PostgreSQL.
 const MAX_COLUMNS: usize = 1600;
+
+/// The foreign keys of these tables that refer to one of them.
+fn references(
+    tables: &HashMap<String, Arc<Table>>,
+    table: TableId,
+) -> impl Iterator<Item = (&Table, &ForeignKey)> {
+    let keys = tables.values().flat_map(|from| {
+        let keys = from.foreign_keys.iter();
+        keys.map(move |key| (&**from, key))
+    });
+    keys.filter(move |(_, key)| key.table == table)
+}
+
+/// Whether the same values of these types are also the same in the key of an index.
+fn is_alike(a: DataType, b: DataType) -> bool {
+    match (a, b) {
+        (DataType::Decimal(Some(a)), DataType::Decimal(Some(b))) => a.scale == b.scale,
+        _ => a == b,
+    }
+}
+
+fn count_columns(count: usize) -> String {
+    match count {
+        1 => "1 column".into(),
+        _ => format!("{count} columns"),
+    }
+}
 
 fn find_index<'t>(
     tables: impl Iterator<Item = &'t Arc<Table>>,
@@ -1384,6 +1719,25 @@ fn encode_table(table: &Table, last: i64) -> Result<Vec<Vec<u8>>> {
             (name, rest) = (Value::Null, others);
         }
     }
+    for key in &table.foreign_keys {
+        let other = match key.table {
+            TableId::Stored(number) => number,
+            // Only to find out whether this fits.
+            TableId::New(_) => 0,
+        };
+        entries.push(row::encode(&[
+            Value::Boolean(false),
+            Value::Text(key.name.clone()),
+            Value::Integer(i64::from(other)),
+        ])?);
+        for (&column, &other) in key.columns.iter().zip(&key.others) {
+            entries.push(row::encode(&[
+                Value::Boolean(false),
+                Value::Integer(column as i64),
+                Value::Integer(other as i64),
+            ])?);
+        }
+    }
     Ok(entries)
 }
 
@@ -1406,10 +1760,9 @@ fn encode_index(table: u32, index: &Index, build: Build) -> Result<Vec<u8>> {
     row::encode(&values)
 }
 
-/// Gives a table a number and a root page, and adds it to the catalog in the
+/// Gives a table that has a number a root page, and adds it to the catalog in the
 /// file.
 fn add_table(pager: &mut Pager, table: &mut Table) -> Result<()> {
-    table.number = new_number(pager)?;
     table.root = btree::create::<u64>(pager)?;
     let entries = encode_table(table, 0)?;
     table.key = changes::append(pager, pager.catalog_root(), &entries)?;
@@ -1828,6 +2181,57 @@ mod tests {
         append(&good.fork(), &fine());
         for (case, entries) in cases {
             let disk = good.fork();
+            append(&disk, &entries);
+            let result = Database::open_on(Box::new(disk));
+            assert!(matches!(result, Err(Error::Corrupt(_))), "{case}");
+        }
+    }
+
+    #[test]
+    fn damaged_foreign_keys_are_noticed() {
+        let disk = SimDisk::new();
+        let mut db = Database::open_on(Box::new(disk.clone())).unwrap();
+        db.execute("CREATE TABLE p (a INTEGER, b INTEGER, UNIQUE (b, a))")
+            .unwrap();
+        let p = db.catalog.table("p").unwrap().number;
+        let column = db.catalog.table("p").unwrap().columns[0].clone();
+        let table = |keys: Vec<ForeignKey>| {
+            let table = Table {
+                name: "c".into(),
+                number: 90,
+                root: 91,
+                foreign_keys: keys,
+                ..Table::sample(vec![column.clone()], Vec::new())
+            };
+            encode_table(&table, 0).unwrap()
+        };
+        let key = |table: u32, columns: &[usize], others: &[usize]| ForeignKey {
+            name: "k".into(),
+            columns: columns.to_vec(),
+            table: TableId::Stored(table),
+            others: others.to_vec(),
+        };
+        let fine = || table(vec![key(p, &[0, 0], &[0, 1])]);
+        let mut without_name = fine();
+        without_name.remove(2);
+        let other = row::encode(&[Value::Text("x".into()), Value::Integer(95)]).unwrap();
+        let mut in_other = fine();
+        in_other.insert(3, other);
+        let cases = [
+            ("no such table", table(vec![key(80, &[0], &[0])])),
+            ("no columns", table(vec![key(p, &[], &[])])),
+            ("no such column", table(vec![key(p, &[0, 1], &[0, 1])])),
+            ("no unique index", table(vec![key(p, &[0], &[0])])),
+            ("only columns", without_name),
+            ("columns of another table", in_other),
+        ];
+        db.close().unwrap();
+        let good = disk.fork();
+        append(&good, &fine());
+        let db = Database::open_on(Box::new(good)).unwrap();
+        assert_eq!(db.catalog.references_to(TableId::Stored(p)).count(), 1);
+        for (case, entries) in cases {
+            let disk = disk.fork();
             append(&disk, &entries);
             let result = Database::open_on(Box::new(disk));
             assert!(matches!(result, Err(Error::Corrupt(_))), "{case}");

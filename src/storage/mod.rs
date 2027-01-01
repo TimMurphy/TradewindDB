@@ -2,7 +2,7 @@
 
 pub mod btree;
 pub mod checksum;
-mod claims;
+pub mod claims;
 pub mod disk;
 pub mod entry;
 pub mod large;

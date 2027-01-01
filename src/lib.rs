@@ -31,6 +31,7 @@ mod decimal;
 mod error;
 mod exec;
 mod expr;
+mod foreign;
 mod group;
 mod identity;
 mod interrupt;
@@ -553,7 +554,7 @@ impl Database {
             indexes.sort_by(|a, b| a.name.cmp(&b.name));
             TableInfo {
                 name: table.name.clone(),
-                sql: table.sql(),
+                sql: table.sql(&self.catalog),
                 indexes,
             }
         });
@@ -742,6 +743,10 @@ impl Database {
             && !tables.all(|table| self.catalog.is_unaltered(table, newest))
         {
             return Err(catalog::table_has_changed());
+        }
+        if self.pager.is_outdated() {
+            let (pager, changes) = (&mut self.pager, &mut self.changes);
+            foreign::check_new(pager, changes, &self.catalog)?;
         }
         if self.catalog.has_changes() {
             self.catalog.apply(&mut self.pager, newest.as_ref())?;
