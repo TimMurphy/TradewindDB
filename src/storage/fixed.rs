@@ -14,8 +14,7 @@ use super::pager::PAGE_SIZE;
 use crate::error::{Error, Result};
 
 pub struct FixedDisk {
-    /// Locked as long as this is open, as by older versions. Whoever wants to write has to
-    /// get this lock first.
+    /// Locked as long as this is open. Whoever wants to write has to get this lock first.
     main: File,
     path: PathBuf,
     /// What would be in the lock folder.
@@ -92,10 +91,6 @@ fn is_in_memory(file: FileId) -> bool {
 }
 
 impl Disk for FixedDisk {
-    fn can_write(&self) -> bool {
-        false
-    }
-
     fn length(&mut self, file: FileId) -> io::Result<u64> {
         match file {
             FileId::Main => Ok(self.main.metadata()?.len()),

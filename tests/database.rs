@@ -1226,36 +1226,6 @@ fn databases_can_be_copied_and_compacted() {
     db.back_up(&copy).unwrap();
 }
 
-/// Tables and indexes from before they had numbers have their old root pages instead.
-#[test]
-fn old_databases_can_be_compacted() {
-    let file = TempFile::new("compact-version-5");
-    std::fs::write(&file, include_bytes!("data/version-5")).unwrap();
-    let mut db = file.open();
-    let read = |db: &mut Database| {
-        let tables = db.tables().unwrap();
-        let rows = tables.iter().map(|table| {
-            let name = &table.name;
-            rows(db, &format!("SELECT * FROM {name}"))
-        });
-        (rows.collect::<Vec<_>>(), tables.clone())
-    };
-    // Then there are fewer pages than the largest number that something has, which is its
-    // old root page. New numbers have to be larger.
-    db.execute("DROP TABLE ports").unwrap();
-    let before = read(&mut db);
-    for round in 0..3 {
-        db.compact().unwrap();
-        assert_eq!(read(&mut db), before);
-        db.execute(&format!("CREATE TABLE new{round} (a INTEGER PRIMARY KEY)"))
-            .unwrap();
-        assert_eq!(db.check().unwrap(), []);
-        db.close().unwrap();
-        db = file.open();
-        db.execute(&format!("DROP TABLE new{round}")).unwrap();
-    }
-}
-
 #[test]
 fn indexes_can_be_built_again() {
     let file = TempFile::new("reindex");
@@ -1479,17 +1449,17 @@ fn data_survives_reopening() {
 }
 
 #[test]
-fn a_database_that_an_older_version_has_open_is_refused() {
+fn a_database_whose_file_is_locked_is_refused() {
     let file = TempFile::new("lock");
     drop(sample(&file));
-    // That version keeps the file itself locked.
-    let older = std::fs::File::open(&file).unwrap();
-    older.lock().unwrap();
+    // As by somebody who can only read it, without the permission to write.
+    let other = std::fs::File::open(&file).unwrap();
+    other.lock().unwrap();
     assert!(matches!(Database::open(&file), Err(Error::Locked)));
     assert!(!file.lock_folder().exists());
     // Closing it isn't enough while another test starts a program, which has a
     // copy of every open file for a moment.
-    older.unlock().unwrap();
+    other.unlock().unwrap();
     file.open();
 }
 
@@ -1508,13 +1478,20 @@ fn other_files_are_refused_and_left_alone() {
 }
 
 #[test]
-fn version_1_files_are_refused_with_advice() {
-    let file = TempFile::new("version-1");
-    let mut content = b"TRADEWND\x01\0\0\0\0\x10\0\0".to_vec();
-    content.resize(8192, 0);
-    std::fs::write(&file, &content).unwrap();
-    let error = Database::open(&file).err().unwrap().to_string();
-    assert!(error.contains("recreated"), "{error}");
+fn files_of_other_versions_are_refused_and_left_alone() {
+    let file = TempFile::new("other-version");
+    drop(sample(&file));
+    let good = std::fs::read(&file).unwrap();
+    assert_eq!(good[8..12], [1, 0, 0, 0]);
+    for version in [0, 2, 9] {
+        let mut content = good.clone();
+        content[8] = version;
+        std::fs::write(&file, &content).unwrap();
+        let error = Database::open(&file).err().unwrap().to_string();
+        let expected = format!("format version {version} is not supported");
+        assert!(error.contains(&expected), "{error}");
+        assert!(std::fs::read(&file).unwrap() == content);
+    }
 }
 
 #[test]
@@ -3666,45 +3643,6 @@ fn tables_can_have_many_columns() {
         assert_eq!(rows(&mut db, "SELECT * FROM u"), [values]);
         db.execute("DELETE FROM u").unwrap();
     }
-}
-
-/// This file is from before rows could be large, and before it was saved which
-/// key is the primary one.
-#[test]
-fn a_file_of_version_5_is_upgraded() {
-    let file = TempFile::new("version-5");
-    std::fs::write(&file, include_bytes!("data/version-5")).unwrap();
-    let mut db = file.open();
-    let tables: Vec<_> = db.tables().unwrap().into_iter().map(|t| t.sql).collect();
-    assert!(
-        tables[0].contains("id INTEGER NOT NULL UNIQUE"),
-        "{tables:?}"
-    );
-    assert_eq!(
-        rows(
-            &mut db,
-            "SELECT id, LENGTH(name), depth, open FROM ports ORDER BY id"
-        ),
-        [
-            [int(1), int(6), int(17), Value::Boolean(true)],
-            [int(2), int(5), int(4), Value::Boolean(false)],
-            [int(3), int(900), Value::Null, Value::Null],
-        ]
-    );
-    let long = "y".repeat(3000);
-    db.execute("DROP INDEX by_depth").unwrap();
-    db.execute(&format!("INSERT INTO ships VALUES (4, 2, '{long}')"))
-        .unwrap();
-    db.execute("CREATE TABLE new (id INTEGER PRIMARY KEY)")
-        .unwrap();
-    drop(db);
-    assert_eq!(std::fs::read(&file).unwrap()[8], 9);
-    let mut db = file.open();
-    let sql = "SELECT s.id, s.name FROM ships s JOIN ports p ON p.id = s.port ORDER BY s.id";
-    assert_eq!(
-        rows(&mut db, sql),
-        [[int(1), text("one")], [int(4), text(&long)]]
-    );
 }
 
 fn real(number: f64) -> Value {

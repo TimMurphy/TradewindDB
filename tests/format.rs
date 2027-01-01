@@ -165,7 +165,7 @@ impl File {
     fn new(bytes: Vec<u8>) -> File {
         let mut header = Bytes(&bytes[..PAGE]);
         assert_eq!(header.take(8), b"TRADEWND");
-        assert_eq!((header.u32(), header.u32()), (9, 4096));
+        assert_eq!((header.u32(), header.u32()), (1, 4096));
         let (page_count, catalog) = (header.u32(), header.u32());
         let _id = header.u64();
         let checksum = header.u32();
@@ -476,10 +476,10 @@ fn read(bytes: Vec<u8>) -> Found {
     let definitions = catalog.iter();
     let definitions = definitions.map(|(_, row)| none.row(row, &mut BTreeMap::new()));
     let mut definitions: Vec<_> = definitions.collect();
-    let has_last = catalog[0].0 == [0; 8];
-    let last = has_last.then(|| definitions.remove(0)[0].integer());
+    // It is there as soon as there is anything else.
+    assert_eq!(catalog[0].0, [0; 8]);
+    let last = definitions.remove(0)[0].integer();
     let names = definitions.iter().filter_map(|row| match &row[..] {
-        [Field::Text(name), Field::Integer(root)] => Some((root & 0xFFFF_FFFF, name.clone())),
         [Field::Text(name), Field::Integer(_), Field::Integer(number)] => {
             Some((*number, name.clone()))
         }
@@ -494,15 +494,13 @@ fn read(bytes: Vec<u8>) -> Found {
     for row in definitions {
         use Field::{Boolean, Integer, Null, Text};
         match &row[..] {
-            [Text(name), Integer(roots), number @ ..] if matches!(number, [] | [Integer(_)]) => {
-                let root = *roots as u32;
-                let number = number.first().map_or(root.into(), Field::integer);
-                numbers.push(number);
+            [Text(name), Integer(roots), Integer(number)] => {
+                numbers.push(*number);
                 tables.push(Table {
                     name: name.clone(),
-                    root,
+                    root: *roots as u32,
                     values: (roots >> 32) as u32,
-                    number,
+                    number: *number,
                     columns: Vec::new(),
                 });
             }
@@ -540,10 +538,10 @@ fn read(bytes: Vec<u8>) -> Found {
                 Integer(root),
                 Boolean(unique),
                 Null,
-                rest @ ..,
+                Boolean(_),
+                Integer(number),
             ] => {
-                assert!(matches!(rest, [] | [Boolean(_)] | [Boolean(_), _]));
-                numbers.push(rest.get(1).map_or(*root, Field::integer));
+                numbers.push(*number);
                 let name = (*name != Null).then(|| name.text().to_string());
                 indexes.push(Index {
                     name,
@@ -571,7 +569,6 @@ fn read(bytes: Vec<u8>) -> Found {
     numbers.sort();
     numbers.dedup();
     assert_eq!(numbers.len(), count);
-    let last = last.unwrap_or(i64::MAX);
     assert!(numbers.iter().all(|number| (1..=last).contains(number)));
 
     for table in &tables {
@@ -846,11 +843,11 @@ fn files_are_as_documented() {
     compare(&read(bytes), &mut Database::open(&file.0).unwrap());
 }
 
-/// This file was made when the format had just become version 9. It has to stay as it is,
+/// This file was made when the format had just become version 1. It has to stay as it is,
 /// because every later version has to open it.
 #[test]
-fn a_file_of_version_9_can_be_opened() {
-    let bytes = include_bytes!("data/version-9");
+fn a_file_of_version_1_can_be_opened() {
+    let bytes = include_bytes!("data/version-1");
     let file = TempFile::new("old");
     std::fs::write(&file.0, bytes).unwrap();
     let mut db = Database::open(&file.0).unwrap();
@@ -863,30 +860,6 @@ fn a_file_of_version_9_can_be_opened() {
     let ships = db.query("SELECT * FROM all_homes", &[]).unwrap();
     assert_eq!(ships.count(), 4);
     assert_eq!(db.check().unwrap(), []);
-}
-
-/// What an early version has written mostly stays as it was when a file is upgraded.
-#[test]
-fn an_upgraded_file_is_as_documented() {
-    let file = TempFile::new("upgraded");
-    std::fs::write(&file.0, include_bytes!("data/version-5")).unwrap();
-    for statement in ["SELECT 1", "CREATE TABLE new (id INTEGER PRIMARY KEY)"] {
-        let mut db = Database::open(&file.0).unwrap();
-        db.execute(statement).unwrap();
-        drop(db);
-        let found = read(std::fs::read(&file.0).unwrap());
-        assert!(
-            found.indexes.contains("by_depth (depth, name)"),
-            "{:?}",
-            found.indexes
-        );
-        let mut db = Database::open(&file.0).unwrap();
-        for (name, (_, expected)) in &found.tables {
-            let rows = db.query(&format!("SELECT * FROM {name}"), &[]).unwrap();
-            let rows: Vec<_> = rows.map(|row| row.unwrap().into_values()).collect();
-            assert!(rows == *expected, "{name}");
-        }
-    }
 }
 
 #[test]

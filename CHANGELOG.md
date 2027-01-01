@@ -13,4 +13,4 @@ The first release.
 - Transactions with snapshot isolation. What was committed survives a crash or a power failure.
 - Any number of programs and threads can use a database at once. Reading never waits for writing.
 - Backups of a database in use, checking for damage, building indexes again, compacting, and dumps as SQL.
-- The file format has version 9, and every later version will be able to open it.
+- The file format has version 1, and every later version will be able to open it.

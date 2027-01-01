@@ -2,7 +2,7 @@
 
 This is what a database has in its file, for writing tools that read it, or for getting something out of a damaged one. To only use TradewindDB, you don't need to know any of this.
 
-**This describes version 9 of the format.** From version 1.0 of TradewindDB on, every later version can open such files. If the format changes, it gets a new number, and a file is upgraded when a newer version opens it for writing. Older versions then refuse to open it.
+**This describes version 1 of the format.** From version 1.0 of TradewindDB on, every later version can open such files. If the format changes, it gets a new number, and a file is upgraded when a newer version opens it for writing. Older versions then refuse to open it.
 
 Two warnings before you use this:
 
@@ -18,7 +18,7 @@ A file is a list of pages of 4096 bytes, numbered from 0. Page 0 is the header:
 | Bytes | | |
 | --- | --- | --- |
 | 0–7 | | The letters `TRADEWND` |
-| 8–11 | `u32` | The version of the format: 9 |
+| 8–11 | `u32` | The version of the format: 1 |
 | 12–15 | `u32` | The size of a page: 4096 |
 | 16–19 | `u32` | The number of pages, including this one |
 | 20–23 | `u32` | The root page of the [catalog](#catalog) |
@@ -132,15 +132,15 @@ The number of the row is next, as a `u64` with the highest byte first. In a uniq
 
 ## Catalog
 
-The catalog is a tree like that of a table. Its rows define the tables, indexes and views. Each definition is several rows with keys that follow each other. Below, they are written as lists of values. What a row is can be told from the types of its values, and from the rows before it. For example, the first row of a table has an `INTEGER` or nothing as its third value, and that of a column a `BOOLEAN`. A view comes after the views that it uses. Otherwise, definitions can refer to ones that come later.
+The catalog is a tree like that of a table. Its rows define the tables, indexes and views. Each definition is several rows with keys that follow each other. Below, they are written as lists of values. What a row is can be told from the types of its values, and from the rows before it. For example, the first row of a table has an `INTEGER` as its third value, and that of a column a `BOOLEAN`. A view comes after the views that it uses. Otherwise, definitions can refer to ones that come later.
 
-Tables, indexes, foreign keys and views have numbers, which are never used again. The row with the key 0 has the last one that was given: `number`. It is missing in a file from an early version in which nothing has been created since.
+Tables, indexes, foreign keys and views have numbers, which are never used again. The row with the key 0 has the last one that was given: `number`. It is missing if nothing has ever been created.
 
 Columns are counted from 0 everywhere. Dropped ones count too.
 
 ### Tables
 
-1. `name, roots, number`. `roots` has the root page of the table in its lower 32 bits, and that of its large values in the upper ones, or 0. `number` is left out if it is the same as the root page.
+1. `name, roots, number`. `roots` has the root page of the table in its lower 32 bits, and that of its large values in the upper ones, or 0.
 2. For each column: `name, type, not null, default, added`.
    - The name is empty if the column has been dropped.
    - The type is 1 for `INTEGER`, 2 for `TEXT`, 3 for `BOOLEAN`, 4 for `REAL`, 6 for `BLOB`, 7 for `DATE` and 8 for `TIMESTAMP`. For `DECIMAL`, it is 5 + 256 × precision + 65536 × scale.
@@ -158,8 +158,6 @@ Columns are counted from 0 everywhere. Dropped ones count too.
    - `table` is the number of its table, and `root` the root page of the index.
    - `built` is `NULL` if the index is complete, `FALSE` if building it has failed, and a number while it is being built. Only a complete one can be relied on.
    - `primary` is whether it belongs to the primary key.
-   - `number` is left out if it is the same as the root page.
-   - Both are missing in what an early version has created, and then it isn't known whether it is the primary key.
 2. For each of its columns, in their order: `column`.
 
 ### Views
@@ -170,12 +168,12 @@ Columns are counted from 0 everywhere. Dropped ones count too.
 
 ## Logs
 
-A commit first goes to one of two files beside the database, whose names end with `-log` and `-log2`. Their pages are copied to the database later, at the latest when the last program closes it. The logs are then deleted. They have a version of their own, which is 2. They start with a header:
+A commit first goes to one of two files beside the database, whose names end with `-log` and `-log2`. Their pages are copied to the database later, at the latest when the last program closes it. The logs are then deleted. They have a version of their own, which is 1. They start with a header:
 
 | Bytes | | |
 | --- | --- | --- |
 | 0–7 | | The letters `TRADEWAL` |
-| 8–11 | `u32` | The version of the log: 2 |
+| 8–11 | `u32` | The version of the log: 1 |
 | 12–15 | `u32` | The size of a page: 4096 |
 | 16–23 | `u64` | What the log builds on: the random number in the header of the database, or that of the other log |
 | 24–31 | `u64` | The random number of this log. The database gets it when the log is copied |

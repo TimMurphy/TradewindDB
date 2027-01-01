@@ -27,10 +27,6 @@
 //! log's generation and the last commit that was known to be synced, then a
 //! `u32` checksum of the frame. Commits are numbered from one log to the next.
 //!
-//! Version 1 of the format has no number in the log's header, and no synced
-//! commit in a frame's, because it was always the one before. Such a log is
-//! still read, but not added to.
-//!
 //! The header is synced before any frame is written. A file without a valid
 //! header therefore either has no commits, and nothing else in it, or it is
 //! damaged or not a log. A log is only started once all commits in the one
@@ -53,19 +49,11 @@ use super::state::{LogState, LogStatus, State};
 use crate::error::{Error, Result};
 
 const MAGIC: &[u8; 8] = b"TRADEWAL";
-const VERSION: u32 = 2;
+const VERSION: u32 = 1;
+/// The sizes of the log's header and of a frame's. Both end with a checksum.
 const HEADER: usize = 44;
 const FRAME_HEADER: usize = 36;
 const FRAME: usize = FRAME_HEADER + PAGE_SIZE;
-
-/// The sizes of the log's header and of a frame's in a version of the format.
-/// Both end with a checksum.
-fn header_sizes(version: u32) -> (usize, usize) {
-    match version {
-        1 => (36, 28),
-        _ => (HEADER, FRAME_HEADER),
-    }
-}
 
 /// The least and the most to make the log longer by at a time.
 const MIN_GROWTH: u64 = 8 * FRAME as u64;
@@ -130,7 +118,6 @@ pub enum Outcome {
 }
 
 struct Header {
-    version: u32,
     base: u64,
     generation: u64,
     /// The last commit before this log.
@@ -209,7 +196,6 @@ impl Wal {
             };
             wal.state.logs[index] = LogState {
                 status: LogStatus::InUse,
-                version: contents.header.version,
                 generation: contents.header.generation,
                 start: contents.header.start,
                 last_commit: contents.last_commit,
@@ -300,15 +286,14 @@ impl Wal {
     /// Reads the commits that have been added to a log. Returns whether they
     /// were there.
     fn read_new(&mut self, disk: &mut dyn Disk, index: usize, log: &LogState) -> Result<bool> {
-        let (header_size, frame_header) = header_sizes(log.version);
-        let mut offset = self.read[index].1.max(header_size as u64);
-        let mut bytes = vec![0; frame_header + PAGE_SIZE];
+        let mut offset = self.read[index].1.max(HEADER as u64);
+        let mut bytes = vec![0; FRAME];
         while offset < log.length {
             match disk.read(LOGS[index], offset, &mut bytes) {
                 Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(false),
                 result => result?,
             }
-            let frame = decode_frame(log.version, &bytes)
+            let frame = decode_frame(&bytes)
                 .filter(|frame| frame.generation == log.generation)
                 .filter(|frame| frame.commit > log.start && frame.commit <= log.last_commit);
             let Some(frame) = frame else {
@@ -318,7 +303,7 @@ impl Wal {
                 frame.page_no,
                 frame.commit,
                 index,
-                offset + frame_header as u64,
+                offset + FRAME_HEADER as u64,
             );
             offset += bytes.len() as u64;
             self.read[index].1 = offset;
@@ -387,19 +372,18 @@ impl Wal {
             return Ok(Place::Main);
         };
         let log = &self.state.logs[version.log];
-        let (_, frame_header) = header_sizes(log.version);
-        let mut bytes = vec![0; frame_header + PAGE_SIZE];
+        let mut bytes = vec![0; FRAME];
         let file = LOGS[version.log];
-        match disk.read(file, version.offset - frame_header as u64, &mut bytes) {
+        match disk.read(file, version.offset - FRAME_HEADER as u64, &mut bytes) {
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {}
             result => {
                 result?;
-                let intact = decode_frame(log.version, &bytes).is_some_and(|frame| {
+                let intact = decode_frame(&bytes).is_some_and(|frame| {
                     (frame.generation, frame.commit, frame.page_no)
                         == (log.generation, version.commit, no)
                 });
                 if intact {
-                    page.copy_from_slice(&bytes[frame_header..]);
+                    page.copy_from_slice(&bytes[FRAME_HEADER..]);
                     return Ok(Place::Log);
                 }
             }
@@ -484,16 +468,14 @@ impl Wal {
             LOGS[self.state.current],
             &self.state.logs[self.state.current],
         );
-        let (header_size, frame_header) = header_sizes(log.version);
-        let mut offset = self.state.synced_length.max(header_size as u64);
-        let mut bytes = vec![0; frame_header + PAGE_SIZE];
+        let mut offset = self.state.synced_length.max(HEADER as u64);
+        let mut bytes = vec![0; FRAME];
         while log.status == LogStatus::InUse && offset < log.length {
             let intact = match disk.read(file, offset, &mut bytes) {
                 Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => false,
                 result => {
                     result.map_err(unchanged)?;
-                    decode_frame(log.version, &bytes)
-                        .is_some_and(|frame| frame.generation == log.generation)
+                    decode_frame(&bytes).is_some_and(|frame| frame.generation == log.generation)
                 }
             };
             if !intact {
@@ -558,17 +540,7 @@ impl Wal {
         header: MainHeader,
     ) -> std::result::Result<(), AppendError> {
         let mut state = self.state;
-        let current = &state.logs[state.current];
-        if current.status == LogStatus::InUse && current.version != VERSION {
-            // Opening a database switches away from a log in an old format, so
-            // this is only for when that failed. Older programs have one log,
-            // so the other is free. What this one has was synced back then.
-            state.current = 1 - state.current;
-            state.synced_length = 0;
-        }
         let busy = self.publish(disk, |published| {
-            published.current = state.current;
-            published.synced_length = state.synced_length;
             published.busy = true;
         });
         busy.map_err(unchanged)?;
@@ -666,7 +638,6 @@ fn write_commit(
 
     if !started {
         let header = Header {
-            version: VERSION,
             // What the main file is going to be by the time that this log is
             // copied to it.
             base: if other.has_commits() {
@@ -682,7 +653,6 @@ fn write_commit(
         disk.sync(file).map_err(sync_failed)?;
         *log = LogState {
             status: LogStatus::InUse,
-            version: VERSION,
             generation: header.generation,
             start: header.start,
             last_commit: header.start,
@@ -753,10 +723,9 @@ fn read_log(disk: &mut dyn Disk, file: FileId) -> Result<Option<Contents>> {
         check_is_blank(disk, file, file_length)?;
         return Ok(None);
     };
-    let (header_size, frame_header) = header_sizes(header.version);
     let mut contents = Contents {
         last_commit: header.start,
-        length: header_size as u64,
+        length: HEADER as u64,
         pages: Vec::new(),
         header,
     };
@@ -765,18 +734,18 @@ fn read_log(disk: &mut dyn Disk, file: FileId) -> Result<Option<Contents>> {
     // Whether every frame so far has been valid and in its place.
     let mut intact = true;
     let mut synced = 0;
-    let mut offset = header_size as u64;
-    let mut bytes = vec![0; frame_header + PAGE_SIZE];
+    let mut offset = HEADER as u64;
+    let mut bytes = vec![0; FRAME];
     while offset + bytes.len() as u64 <= file_length {
         disk.read(file, offset, &mut bytes)?;
-        let frame = decode_frame(contents.header.version, &bytes)
-            .filter(|frame| frame.generation == contents.header.generation);
+        let frame =
+            decode_frame(&bytes).filter(|frame| frame.generation == contents.header.generation);
         let next_commit = contents.last_commit.wrapping_add(1);
         intact &= frame.as_ref().is_some_and(|f| f.commit == next_commit);
         if let Some(frame) = frame {
             synced = synced.max(frame.synced);
             if intact {
-                pages.push((frame.page_no, next_commit, offset + frame_header as u64));
+                pages.push((frame.page_no, next_commit, offset + FRAME_HEADER as u64));
                 if frame.last {
                     contents.pages.append(&mut pages);
                     contents.last_commit = next_commit;
@@ -907,12 +876,10 @@ fn read_header(disk: &mut dyn Disk, file: FileId, file_length: u64) -> Result<Op
     if length > 0 {
         disk.read(file, 0, &mut bytes[..length])?;
     }
-    let version = read_u32(&bytes, 8);
-    let (size, _) = header_sizes(version);
-    let end = size - 4;
-    if length < size
+    let end = HEADER - 4;
+    if length < HEADER
         || bytes[..8] != *MAGIC
-        || !(1..=VERSION).contains(&version)
+        || read_u32(&bytes, 8) != VERSION
         || read_u32(&bytes, end) != crc32c(&[&bytes[..end]])
     {
         return Ok(None);
@@ -924,21 +891,16 @@ fn read_header(disk: &mut dyn Disk, file: FileId, file_length: u64) -> Result<Op
         )));
     }
     Ok(Some(Header {
-        version,
         base: read_u64(&bytes, 16),
         generation: read_u64(&bytes, 24),
-        start: if version == 1 {
-            0
-        } else {
-            read_u64(&bytes, 32)
-        },
+        start: read_u64(&bytes, 32),
     }))
 }
 
 fn encode_header(header: &Header) -> [u8; HEADER] {
     let mut bytes = [0; HEADER];
     bytes[..8].copy_from_slice(MAGIC);
-    bytes[8..12].copy_from_slice(&header.version.to_le_bytes());
+    bytes[8..12].copy_from_slice(&VERSION.to_le_bytes());
     bytes[12..16].copy_from_slice(&(PAGE_SIZE as u32).to_le_bytes());
     bytes[16..24].copy_from_slice(&header.base.to_le_bytes());
     bytes[24..32].copy_from_slice(&header.generation.to_le_bytes());
@@ -956,36 +918,29 @@ fn encode_frame(frame: &Frame, page: &Page) -> [u8; FRAME] {
     bytes[16..24].copy_from_slice(&frame.generation.to_le_bytes());
     bytes[24..32].copy_from_slice(&frame.synced.to_le_bytes());
     bytes[FRAME_HEADER..].copy_from_slice(page);
-    let checksum = frame_checksum(FRAME_HEADER, &bytes);
+    let checksum = frame_checksum(&bytes);
     bytes[FRAME_HEADER - 4..FRAME_HEADER].copy_from_slice(&checksum.to_le_bytes());
     bytes
 }
 
 /// Reads a frame's header, or `None` if the frame isn't valid. `bytes` is a
-/// whole frame in this version of the format.
-fn decode_frame(version: u32, bytes: &[u8]) -> Option<Frame> {
-    let (_, size) = header_sizes(version);
-    if read_u32(bytes, size - 4) != frame_checksum(size, bytes) {
+/// whole frame.
+fn decode_frame(bytes: &[u8]) -> Option<Frame> {
+    if read_u32(bytes, FRAME_HEADER - 4) != frame_checksum(bytes) {
         return None;
     }
-    let commit = read_u64(bytes, 8);
     Some(Frame {
         page_no: read_u32(bytes, 0),
         last: read_u32(bytes, 4) == 1,
-        commit,
+        commit: read_u64(bytes, 8),
         generation: read_u64(bytes, 16),
-        synced: if version == 1 {
-            commit.saturating_sub(1)
-        } else {
-            read_u64(bytes, 24)
-        },
+        synced: read_u64(bytes, 24),
     })
 }
 
-/// The checksum of a frame with a header of this size. It covers the header
-/// before it and the page.
-fn frame_checksum(header: usize, bytes: &[u8]) -> u32 {
-    crc32c(&[&bytes[..header - 4], &bytes[header..]])
+/// The checksum of a frame. It covers the header before it and the page.
+fn frame_checksum(bytes: &[u8]) -> u32 {
+    crc32c(&[&bytes[..FRAME_HEADER - 4], &bytes[FRAME_HEADER..]])
 }
 
 fn read_u32(bytes: &[u8], at: usize) -> u32 {

@@ -42,8 +42,8 @@ pub const LOGS: [FileId; 2] = [FileId::Log, FileId::Log2];
 /// folder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Lock {
-    /// The main file itself. Older versions hold it for as long as they have
-    /// the database open.
+    /// The main file itself. Somebody who can't write to the database holds it for
+    /// as long as they have it open.
     Main,
     /// Held while opening or closing the database.
     Gate,
@@ -104,11 +104,6 @@ pub enum LockKind {
 /// Nothing is certain to survive a crash until it has been synced: a file's
 /// content by [`Disk::sync`], and its existence by [`Disk::sync_directory`].
 pub trait Disk: Send + Sync {
-    /// Whether the main file can be changed, and there can be logs.
-    fn can_write(&self) -> bool {
-        true
-    }
-
     /// The length of a file, or 0 for a log that doesn't exist.
     fn length(&mut self, file: FileId) -> io::Result<u64>;
     fn read(&mut self, file: FileId, offset: u64, buffer: &mut [u8]) -> io::Result<()>;
