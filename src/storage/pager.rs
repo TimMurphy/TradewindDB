@@ -591,11 +591,24 @@ impl Pager {
         }
     }
 
+    /// Reads the newest state, with or without the lock for commits.
     fn read_state(&mut self) -> Result<State> {
-        if let Some(state) = State::read(self.disk.as_mut())? {
-            return Ok(state);
+        if self.writing {
+            let state = State::read(self.disk.as_mut())?;
+            return state.ok_or_else(|| self.state_missing());
         }
-        // It may just have been changing. That can't happen with the lock.
+        // It may just be changing, which takes no time, unless the system lets that session
+        // wait in the middle of it. Waiting for the lock could take as long as a commit.
+        for attempt in 0..20 {
+            if let Some(state) = State::read_unlocked(self.disk.as_mut())? {
+                return Ok(state);
+            }
+            if attempt > 2 {
+                self.disk.sleep(Duration::from_millis(1));
+            }
+        }
+        // Whoever was changing it may have been killed. With the lock, the slot that is
+        // complete is certain to have the newest state.
         self.disk.lock(Lock::Commit, LockKind::Exclusive)?;
         let state = State::read(self.disk.as_mut());
         self.disk.unlock(Lock::Commit);
@@ -1070,12 +1083,7 @@ impl Pager {
         let mut page = Box::new([0; PAGE_SIZE]);
         let place = self.wal.read(self.disk.as_mut(), no, commit, &mut page)?;
         if let Place::Gone(log) = place {
-            // Whoever has the lock for commits can't wait for it, but the
-            // state isn't changing then either.
-            let now = match self.writing {
-                true => State::read(self.disk.as_mut())?.ok_or_else(|| self.state_missing())?,
-                false => self.read_state()?,
-            };
+            let now = self.read_state()?;
             if self.wal.is_same_log(log, &now) {
                 return Err(damaged(self.disk.as_ref(), LOGS[log]));
             }
@@ -1697,6 +1705,31 @@ mod tests {
             file.write(FileId::State, 0, &good).unwrap();
         });
         assert_eq!(reader.page(1).unwrap()[7], 1);
+    }
+
+    /// Somebody can be halfway through a change of the state, and keep the lock for commits
+    /// for long after that.
+    #[test]
+    fn reading_does_not_wait_for_a_commit() {
+        let disk = SimDisk::new();
+        let mut writer = open(&disk);
+        writer.allocate().unwrap();
+        writer.set_catalog_root(1);
+        writer.commit().unwrap();
+        let mut reader = open(&disk);
+
+        let mut file: Box<dyn Disk> = Box::new(disk.clone());
+        file.open_folder().unwrap();
+        let mut good = vec![0; file.length(FileId::State).unwrap() as usize];
+        file.read(FileId::State, 0, &mut good).unwrap();
+        let mut torn = good.clone();
+        *torn.last_mut().unwrap() ^= 1;
+        file.write(FileId::State, 0, &torn).unwrap();
+        disk.during_sleep(move || file.write(FileId::State, 0, &good).unwrap());
+        disk.interrupt(Lock::Commit, || panic!("this takes the lock"));
+        reader.begin().unwrap();
+        // Closing the database needs the lock.
+        disk.interrupt(Lock::Main, || {});
     }
 
     /// A session that does nothing for a while may miss that both logs were
