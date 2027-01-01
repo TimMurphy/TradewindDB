@@ -183,6 +183,9 @@ fn program() {
             scope.spawn(move || match job.as_str() {
                 "transfer" => make_transfers(database, session, end),
                 "open" => open_and_close(database, session, end),
+                // One session of each program.
+                "index" if session % SESSIONS == 0 => create_and_drop(database, session, end),
+                "index" => change_ships(database, session, end),
                 _ => panic!("{job}"),
             });
         }
@@ -364,11 +367,12 @@ fn killed_programs_lose_no_transfers() {
     let folder = TempFolder::new("transfers");
     let path = folder.0.join("bank.tradewind");
     let mut db = open(&path);
-    db.execute("CREATE TABLE accounts (id INTEGER, balance INTEGER, note TEXT)")
+    db.execute("CREATE TABLE accounts (id INTEGER PRIMARY KEY, balance INTEGER, note TEXT)")
         .unwrap();
     db.execute(
         "CREATE TABLE journal \
-         (session INTEGER, number INTEGER, source INTEGER, target INTEGER, amount INTEGER)",
+         (session INTEGER, number INTEGER, source INTEGER, target INTEGER, amount INTEGER, \
+         PRIMARY KEY (session, number))",
     )
     .unwrap();
     let mut insert = String::from("INSERT INTO accounts VALUES ");
@@ -472,4 +476,214 @@ fn programs_open_and_close_at_the_same_time() {
         databases += 1;
     }
     assert!(databases > 1, "{databases}");
+}
+
+/// More than are added to an index in one commit, so that programs get killed
+/// between the commits of a build.
+const SHIPS: i64 = 15_000;
+const PORTS: i64 = 500;
+
+/// Names of indexes, and what they are made with. No two ships have the same
+/// name, unless one was given the name of another.
+const INDEXES: [(&str, &str); 3] = [
+    ("ports", "INDEX ports ON ships (port, id)"),
+    ("places", "UNIQUE INDEX places ON ships (port, name, id)"),
+    ("names", "UNIQUE INDEX names ON ships (name)"),
+];
+
+/// Creates and drops indexes.
+fn create_and_drop(path: &Path, session: i64, end: Instant) {
+    let mut random = Random::new(session);
+    let mut db = open(path);
+    while Instant::now() < end {
+        let (name, definition) = INDEXES[random.below(3) as usize];
+        let sql = match random.below(3) {
+            0 => format!("DROP INDEX {name}"),
+            _ => format!("CREATE {definition}"),
+        };
+        match db.execute(&sql) {
+            // It is there already, or isn't there.
+            Ok(_) | Err(Error::Semantic(_)) => {}
+            Err(Error::Constraint(_)) if name == "names" => {}
+            Err(e) => panic!("{sql}: {e}"),
+        }
+        if random.below(10) == 0 {
+            db.close().unwrap();
+            db = open(path);
+        }
+    }
+    db.close().unwrap();
+}
+
+/// Changes ships, and checks that it finds them again.
+fn change_ships(path: &Path, session: i64, end: Instant) {
+    let mut random = Random::new(session);
+    let mut db = open(path);
+    while Instant::now() < end {
+        let (id, port) = (random.below(SHIPS), random.below(PORTS));
+        // Sometimes the name of another ship, which only fits without the index
+        // on names.
+        let name = match random.below(40) {
+            0 => random.below(SHIPS),
+            _ => id,
+        };
+        let transaction = [
+            "BEGIN".to_string(),
+            format!("DELETE FROM ships WHERE id = {id}"),
+            format!("INSERT INTO ships VALUES ({id}, {port}, 'ship {name}')"),
+            format!("UPDATE ships SET name = 'ship {id}' WHERE id = {id} AND port = {port}"),
+            "COMMIT".to_string(),
+        ];
+        let single =
+            format!("UPDATE ships SET port = {port}, name = 'ship {name}' WHERE id = {id}");
+        let statements = match random.below(2) {
+            0 => &transaction[..],
+            _ => std::slice::from_ref(&single),
+        };
+        let result = statements
+            .iter()
+            .try_for_each(|sql| db.execute(sql).map(|_| ()));
+        match result {
+            Ok(()) => {}
+            Err(Error::Constraint(_)) => assert_ne!(name, id),
+            Err(Error::Conflict(_)) => assert!(db.in_transaction()),
+            Err(e) => panic!("{e}"),
+        }
+        if db.in_transaction() {
+            db.execute("ROLLBACK").unwrap();
+        }
+        // In one snapshot, which the index on ports may be in or not.
+        db.execute("BEGIN").unwrap();
+        let mut find = |condition: &str| {
+            let sql = format!("SELECT id FROM ships WHERE port = {port}{condition}");
+            let mut found = numbers(&mut db, &sql).unwrap();
+            found.sort_unstable();
+            found
+        };
+        let by_port = find("");
+        if random.below(5) == 0 {
+            // No index fits this.
+            assert_eq!(by_port, find(" OR 1 = 2"), "port {port}");
+        }
+        db.execute("COMMIT").unwrap();
+    }
+    db.close().unwrap();
+}
+
+/// Checks that lookups through the indexes find what is there, and that no
+/// index is left unfinished.
+fn check_ships(path: &Path) {
+    let mut db = open(path);
+    let QueryResult::Rows { rows, .. } = db.execute("SELECT id, port, name FROM ships").unwrap()
+    else {
+        panic!();
+    };
+    assert_eq!(rows.len() as i64, SHIPS);
+    let mut ports: HashMap<i64, HashSet<i64>> = HashMap::new();
+    let mut ids = HashSet::new();
+    let mut names = HashSet::new();
+    for row in rows {
+        let [Value::Integer(id), Value::Integer(port), Value::Text(name)] = &row[..] else {
+            panic!("{row:?}");
+        };
+        assert!(ids.insert(*id), "ship {id} is there twice");
+        ports.entry(*port).or_default().insert(*id);
+        names.insert(name.clone());
+    }
+    let unique = names.len() as i64 == SHIPS;
+
+    // Nobody builds an index any more, so nobody has its name.
+    db.set_wait_limit(Some(Duration::ZERO));
+    let drop_all = |db: &mut Database| {
+        for (name, _) in INDEXES {
+            let result = db.execute(&format!("DROP INDEX {name}"));
+            assert!(
+                matches!(result, Ok(_) | Err(Error::Semantic(_))),
+                "{result:?}"
+            );
+        }
+    };
+    let check = |db: &mut Database| {
+        for port in 0..PORTS {
+            let sql = format!("SELECT id FROM ships WHERE port = {port}");
+            let found = numbers(db, &sql).unwrap();
+            let expected = ports.get(&port).cloned().unwrap_or_default();
+            assert_eq!(found.len(), expected.len(), "port {port}");
+            assert!(
+                found.iter().all(|row| expected.contains(&row[0])),
+                "port {port}"
+            );
+        }
+    };
+    // Whichever are there already are checked as the programs left them.
+    let ports_indexed = db.execute("CREATE INDEX ports ON ships (port, id)");
+    assert!(
+        matches!(ports_indexed, Ok(_) | Err(Error::Semantic(_))),
+        "{ports_indexed:?}"
+    );
+    check(&mut db);
+    match db.execute("CREATE UNIQUE INDEX names ON ships (name)") {
+        // It is there now, or was already.
+        Ok(_) | Err(Error::Semantic(_)) => assert!(unique, "two ships have the same name"),
+        Err(Error::Constraint(_)) => assert!(!unique, "no two ships have the same name"),
+        Err(e) => panic!("{e}"),
+    }
+    for name in names.iter().step_by(50) {
+        let sql = format!("SELECT id FROM ships WHERE name = '{name}'");
+        let found = numbers(&mut db, &sql).unwrap();
+        assert!(!found.is_empty() && (!unique || found.len() == 1), "{name}");
+    }
+    let places = db.execute("CREATE UNIQUE INDEX places ON ships (port, name, id)");
+    assert!(
+        matches!(places, Ok(_) | Err(Error::Semantic(_))),
+        "{places:?}"
+    );
+    db.execute("DROP INDEX ports").unwrap();
+    check(&mut db);
+    drop_all(&mut db);
+    db.close().unwrap();
+}
+
+#[test]
+fn killed_programs_leave_indexes_right() {
+    let folder = TempFolder::new("indexes");
+    let path = folder.0.join("ships.tradewind");
+    let mut db = open(&path);
+    db.execute("CREATE TABLE ships (id INTEGER PRIMARY KEY, port INTEGER, name TEXT)")
+        .unwrap();
+    let ships: Vec<_> = (0..SHIPS)
+        .map(|id| format!("({id}, {}, 'ship {id}')", id * 7 % PORTS))
+        .collect();
+    db.execute(&format!("INSERT INTO ships VALUES {}", ships.join(", ")))
+        .unwrap();
+    db.close().unwrap();
+
+    let mut random = Random::new(-2);
+    let mut programs = Programs::new();
+    const ROUNDS: u32 = 2;
+    for round in 1..=ROUNDS {
+        let end = Instant::now() + duration() / ROUNDS;
+        let left = || end.saturating_duration_since(Instant::now());
+        for _ in 0..3 {
+            programs.start("index", &path, left());
+        }
+        while !left().is_zero() {
+            let pause = Duration::from_millis(random.below(400) as u64);
+            std::thread::sleep(pause.min(left()));
+            programs.check();
+            if !left().is_zero() {
+                programs.kill(random.below(3) as usize);
+                programs.start("index", &path, left());
+            }
+        }
+        if round % 2 == 1 {
+            while !programs.running.is_empty() {
+                programs.kill(0);
+            }
+        } else {
+            programs.finish(end);
+        }
+        check_ships(&path);
+        assert_eq!(leftovers(&path), [] as [PathBuf; 0]);
+    }
 }

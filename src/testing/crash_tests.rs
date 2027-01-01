@@ -5,10 +5,12 @@
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use crate::changes::tests::try_check_indexes;
 use crate::storage::checksum::crc32c;
 use crate::storage::disk::{Disk, FileId, LOGS};
 use crate::storage::pager::{PAGE_SIZE, seal};
 use crate::testing::Random;
+use crate::testing::program_tests::begin_build;
 use crate::testing::sim_disk::{Fault, SimDisk, Survival};
 use crate::{Database, Error, QueryResult, Result, Value};
 
@@ -89,8 +91,43 @@ fn workload() -> Vec<Step> {
     ]
 }
 
+/// The same with indexes, which are created before and after there are rows, and
+/// built in several commits.
+fn index_workload() -> Vec<Step> {
+    let sql = |sql: &str| Step::Commit(vec![sql.to_string()]);
+    let transaction = |statements: &[&str]| {
+        let all = [&["BEGIN"], statements, &["COMMIT"]].concat();
+        Step::Commit(all.into_iter().map(String::from).collect())
+    };
+    vec![
+        sql("CREATE TABLE a (id INTEGER PRIMARY KEY, name TEXT)"),
+        insert("a", 0..14, 700),
+        sql("CREATE INDEX names ON a (name, id)"),
+        transaction(&[
+            "CREATE TABLE b (id INTEGER, name TEXT UNIQUE)",
+            "INSERT INTO b VALUES (1, 'one'), (2, 'two'), (3, NULL), (4, NULL)",
+            "UPDATE a SET id = -id WHERE id > 9",
+        ]),
+        Step::Reopen,
+        sql("CREATE UNIQUE INDEX ids ON b (id)"),
+        Step::Hold,
+        transaction(&[
+            "DROP INDEX names",
+            "DELETE FROM a WHERE id > 2 AND id < 8",
+            "UPDATE b SET id = 9 WHERE name = 'two'",
+        ]),
+        insert("a", 20..26, 900),
+        sql("CREATE UNIQUE INDEX names ON a (id, name)"),
+        Step::Release,
+        sql("DROP INDEX ids"),
+        sql("UPDATE a SET name = 'short'"),
+        sql("CREATE INDEX ids ON a (name)"),
+    ]
+}
+
 fn open(disk: &SimDisk) -> Result<Database> {
     let mut db = Database::open_on(Box::new(disk.clone()))?;
+    db.build_rows = 5;
     db.pager.set_checkpoint_size(CHECKPOINT_SIZE);
     Ok(db)
 }
@@ -123,10 +160,16 @@ fn commit(db: &mut Database, statements: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// The ids in each table, or `None` for a table that doesn't exist. Reading
-/// every row checks the structure and checksums of the pages too.
-type Contents = Vec<Option<Vec<i64>>>;
+#[derive(Debug, Clone, PartialEq)]
+struct Contents {
+    /// The ids in `a` and `b`, or `None` for a table that doesn't exist.
+    tables: [Option<Vec<i64>>; 2],
+    /// The names of the indexes that statements can use.
+    indexes: Vec<String>,
+}
 
+/// Reading all of it checks the structure and checksums of the pages, and that
+/// the indexes agree with their tables.
 fn contents(db: &mut Database) -> Contents {
     // Taking a lock can fail too. Tests that cause an error cause only one.
     let mut select = |table| {
@@ -148,7 +191,18 @@ fn contents(db: &mut Database) -> Contents {
         Err(Error::Semantic(_)) => None,
         other => panic!("table {table}: {other:?}"),
     };
-    vec![read("a"), read("b")]
+    let tables = ["a", "b"].map(&mut read);
+    match try_check_indexes(db) {
+        Err(Error::Io(_)) => try_check_indexes(db),
+        result => result,
+    }
+    .unwrap();
+    let unfinished = db.catalog.unfinished_indexes();
+    let indexes = db.catalog.tables().flat_map(|table| &table.indexes);
+    let names = indexes.filter_map(|index| index.name.clone());
+    let mut indexes: Vec<_> = names.filter(|name| !unfinished.contains(name)).collect();
+    indexes.sort();
+    Contents { tables, indexes }
 }
 
 /// The contents before the first commit of the workload and after each, and
@@ -235,6 +289,8 @@ fn run(disk: &SimDisk, workload: &[Step]) -> usize {
 fn check_recovery(disk: &SimDisk, states: &[Contents], commits: usize, case: &str) -> Database {
     let mut db = open(disk).unwrap_or_else(|e| panic!("{case}: {e}"));
     let found = contents(&mut db);
+    let unfinished = db.catalog.unfinished_indexes();
+    assert!(unfinished.is_empty(), "{case}: {unfinished:?}");
     let last = (commits + 1).min(states.len() - 1);
     assert!(
         states[commits..=last].contains(&found),
@@ -261,14 +317,22 @@ fn check_usable(mut db: Database, disk: &SimDisk, case: &str) {
 
 #[test]
 fn committed_data_survives_a_crash_at_any_moment() {
-    let workload = workload();
-    let (states, operations) = expected(&workload);
+    check_crashes(&workload());
+}
+
+#[test]
+fn indexes_survive_a_crash_at_any_moment() {
+    check_crashes(&index_workload());
+}
+
+fn check_crashes(workload: &[Step]) {
+    let (states, operations) = expected(workload);
     let with_both_logs = AtomicU32::new(0);
     for_each_operation(operations, |operation| {
         let mut random = Random::new(operation);
         let disk = SimDisk::new();
         disk.set_fault(operation, Fault::Crash);
-        let commits = run(&disk, &workload);
+        let commits = run(&disk, workload);
         assert!(disk.crashed(), "operation {operation}");
         let both = LOGS.iter().all(|&log| in_use(&disk, log));
         with_both_logs.fetch_add(both.into(), Ordering::Relaxed);
@@ -424,7 +488,7 @@ fn an_unfinished_commit_does_not_mix_with_the_next() {
                 let mut db = open(&disk).unwrap();
                 db.execute("INSERT INTO a VALUES (50, 'x')").unwrap();
                 let before = contents(&mut db);
-                assert_eq!(before[0].as_ref().unwrap().len(), states.len());
+                assert_eq!(before.tables[0].as_ref().unwrap().len(), states.len());
                 let fault = if killed { Fault::Crash } else { Fault::Error };
                 disk.set_fault(disk.operations() + failure, fault);
                 assert!(commit(&mut db, &unfinished).is_err());
@@ -447,7 +511,7 @@ fn an_unfinished_commit_does_not_mix_with_the_next() {
                 let committed = commit(&mut db, &next).is_ok();
                 let after = committed.then(|| {
                     let mut after = before.clone();
-                    after[0].as_mut().unwrap().extend(200..212);
+                    after.tables[0].as_mut().unwrap().extend(200..212);
                     after
                 });
                 drop(db);
@@ -460,7 +524,7 @@ fn an_unfinished_commit_does_not_mix_with_the_next() {
                     match &after {
                         Some(after) => assert_eq!(found, *after, "{case}"),
                         None => {
-                            let ids = found[0].as_ref().unwrap();
+                            let ids = found.tables[0].as_ref().unwrap();
                             let new = ids.iter().filter(|&&id| id >= 200).count();
                             assert!(new == 0 || new == 12, "{case}: {ids:?}");
                             assert!(!ids.contains(&100), "{case}: {ids:?}");
@@ -477,8 +541,16 @@ fn an_unfinished_commit_does_not_mix_with_the_next() {
 
 #[test]
 fn a_disk_error_at_any_moment_loses_nothing() {
-    let workload = workload();
-    let (states, operations) = expected(&workload);
+    check_disk_errors(&workload());
+}
+
+#[test]
+fn a_disk_error_at_any_moment_keeps_indexes_right() {
+    check_disk_errors(&index_workload());
+}
+
+fn check_disk_errors(workload: &[Step]) {
+    let (states, operations) = expected(workload);
     let still_usable = AtomicU32::new(0);
     for_each_operation(operations, |operation| {
         let mut random = Random::new(operation);
@@ -487,7 +559,7 @@ fn a_disk_error_at_any_moment_loses_nothing() {
         let mut db = open(&disk).or_else(|_| open(&disk)).unwrap();
         let mut commits = 0;
         let mut holder = None;
-        for step in &workload {
+        for step in workload {
             let case = format!("operation {operation}, commit {commits}");
             let Step::Commit(statements) = step else {
                 if !matches!(step, Step::Reopen) {
@@ -652,9 +724,12 @@ fn a_log_does_not_apply_to_a_restored_backup() {
     assert_eq!(restored.content(FileId::Main), backup);
     // Without the log, the backup is fine. With it, so is the original.
     let restored = SimDisk::with_content(backup, Vec::new(), Vec::new());
-    assert_eq!(contents(&mut open(&restored).unwrap())[0], Some(vec![]));
+    assert_eq!(
+        contents(&mut open(&restored).unwrap()).tables[0],
+        Some(vec![])
+    );
     disk.revive();
-    let rows = contents(&mut open(&disk).unwrap()).swap_remove(0);
+    let [rows, _] = contents(&mut open(&disk).unwrap()).tables;
     assert_eq!(rows.unwrap().len(), 42);
 }
 
@@ -807,8 +882,8 @@ fn check_interrupted_upgrades(old: impl Fn() -> SimDisk, expected: &Contents) {
                 let disk = disk.restart(Survival::Writes(seed));
                 let mut db = open(&disk).unwrap_or_else(|e| panic!("{case}: {e}"));
                 let found = contents(&mut db);
-                assert_eq!(found[0], expected[0], "{case}");
-                assert!(found[1].is_some() || !committed, "{case}");
+                assert_eq!(found.tables[0], expected.tables[0], "{case}");
+                assert!(found.tables[1].is_some() || !committed, "{case}");
             }
         }
     }
@@ -880,29 +955,26 @@ fn version_2_files_are_upgraded() {
 
     let disk = SimDisk::with_content(main, Vec::new(), Vec::new());
     let mut db = open(&disk).unwrap();
-    assert_eq!(contents(&mut db), [Some(vec![1]), None]);
+    assert_eq!(contents(&mut db).tables, [Some(vec![1]), None]);
     db.execute("CREATE TABLE b (id INTEGER NOT NULL, name TEXT)")
         .unwrap();
     db.close().unwrap();
     assert_eq!(disk.content(FileId::Main)[8], 5);
     assert_eq!(
-        contents(&mut open(&disk).unwrap()),
+        contents(&mut open(&disk).unwrap()).tables,
         [Some(vec![1]), Some(vec![])]
     );
 }
 
-/// Checksums catch accidental damage, so this makes them right again to get
-/// at the checks behind them.
-#[test]
-fn damage_with_valid_checksums_never_panics() {
-    let disk = SimDisk::new();
-    assert_eq!(run(&disk, &workload()), 12);
-    let good = disk.content(FileId::Main);
+/// Changes random bytes of a database file, and calls `use_it` with it. Checksums
+/// catch accidental damage, so this makes them right again to get at the checks
+/// behind them. Returns how many of the files were refused.
+fn damage(good: &[u8], use_it: impl Fn(&mut Database) -> Result<QueryResult>) -> u32 {
     let pages = good.len() / PAGE_SIZE;
     let mut random = Random::new(5);
     let mut refused = 0;
     for _ in 0..2000 {
-        let mut bad = good.clone();
+        let mut bad = good.to_vec();
         for _ in 0..=random.below(4) {
             let no = random.below(pages as u64) as usize;
             // Half of the damage is where a page's structure is.
@@ -913,15 +985,60 @@ fn damage_with_valid_checksums_never_panics() {
             seal(no as u32, page);
         }
         let disk = SimDisk::with_content(bad, Vec::new(), Vec::new());
-        let outcome = open(&disk).and_then(|mut db| {
-            db.execute("SELECT * FROM a WHERE id = 5")?;
-            db.execute("SELECT * FROM b")?;
-            db.execute("INSERT INTO a VALUES (1, 'x')")?;
-            db.execute("UPDATE a SET name = 'a longer name' WHERE id < 35")?;
-            db.execute("DELETE FROM b")?;
-            db.execute("CREATE TABLE d (a INTEGER)")
-        });
+        let outcome = open(&disk).and_then(|mut db| use_it(&mut db));
         refused += u32::from(outcome.is_err());
     }
+    refused
+}
+
+#[test]
+fn damage_with_valid_checksums_never_panics() {
+    let disk = SimDisk::new();
+    assert_eq!(run(&disk, &workload()), 12);
+    let refused = damage(&disk.content(FileId::Main), |db| {
+        db.execute("SELECT * FROM a WHERE id = 5")?;
+        db.execute("SELECT * FROM b")?;
+        db.execute("INSERT INTO a VALUES (1, 'x')")?;
+        db.execute("UPDATE a SET name = 'a longer name' WHERE id < 35")?;
+        db.execute("DELETE FROM b")?;
+        db.execute("CREATE TABLE d (a INTEGER)")
+    });
     assert!(refused > 500, "{refused}");
+}
+
+/// One of the indexes is unfinished, so opening the file removes it.
+#[test]
+fn damaged_indexes_with_valid_checksums_never_panic() {
+    let disk = SimDisk::new();
+    let mut db = open(&disk).unwrap();
+    db.execute("CREATE TABLE a (id INTEGER PRIMARY KEY, name TEXT)")
+        .unwrap();
+    let Step::Commit(rows) = insert("a", 0..30, 400) else {
+        unreachable!()
+    };
+    commit(&mut db, &rows).unwrap();
+    db.execute("CREATE INDEX names ON a (name, id)").unwrap();
+    begin_build(&mut db, "CREATE INDEX left ON a (name, id)");
+    db.build_rows = 20;
+    assert!(!db.build_step("left").unwrap());
+    db.close().unwrap();
+    let good = disk.content(FileId::Main);
+
+    let name = "x".repeat(400);
+    let refused = damage(&good, |db| {
+        // Each of these may fail without keeping the others from being tried.
+        let results = [
+            "SELECT * FROM a WHERE id = 5",
+            &format!("SELECT * FROM a WHERE name = '{name}' AND id > 20"),
+            "INSERT INTO a VALUES (50, 'new')",
+            "UPDATE a SET id = -id WHERE id > 3 AND id < 9",
+            "DELETE FROM a WHERE id > 10 AND id < 25",
+            "CREATE UNIQUE INDEX ids ON a (id, name)",
+            "DROP INDEX names",
+            "DROP INDEX ids",
+        ]
+        .map(|sql| db.execute(sql));
+        results.into_iter().next_back().unwrap()
+    });
+    assert!(refused > 100, "{refused}");
 }

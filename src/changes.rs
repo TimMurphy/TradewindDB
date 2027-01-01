@@ -534,6 +534,8 @@ fn find_ids(pager: &mut Pager, lookup: &Lookup) -> Result<Vec<u64>> {
 pub mod tests {
     use std::collections::BTreeMap;
 
+    use std::collections::BTreeSet;
+
     use super::*;
     use crate::testing::Random;
     use crate::testing::sim_disk::SimDisk;
@@ -553,7 +555,8 @@ pub mod tests {
     }
 
     /// Makes sure that the indexes of all tables have an entry for each row,
-    /// and no others. Returns how many entries there are.
+    /// and no others, and that no page is lost or used twice. Returns how many
+    /// entries there are.
     pub fn check_indexes(db: &mut Database) -> usize {
         try_check_indexes(db).unwrap()
     }
@@ -563,7 +566,14 @@ pub mod tests {
         db.pager.begin()?;
         let catalog = Catalog::load(&mut db.pager)?;
         let mut count = 0;
+        let mut pages = BTreeSet::new();
+        let root = db.pager.catalog_root();
+        btree::tests::add_pages::<u64>(&mut db.pager, root, &mut pages)?;
         for table in catalog.tables() {
+            let TableId::Stored(root) = table.id else {
+                unreachable!()
+            };
+            btree::tests::add_pages::<u64>(&mut db.pager, root, &mut pages)?;
             let mut rows = Vec::new();
             let none = Changes::default();
             scan(&mut db.pager, &none, table.id, None, |id, row| {
@@ -574,6 +584,7 @@ pub mod tests {
                 Ok(())
             })?;
             for index in &table.indexes {
+                btree::tests::add_pages::<Vec<u8>>(&mut db.pager, index.root, &mut pages)?;
                 if index.build == Build::Failed {
                     continue;
                 }
@@ -591,6 +602,7 @@ pub mod tests {
                 count += found.len();
             }
         }
+        btree::tests::check_free_pages(&mut db.pager, &pages)?;
         db.pager.end();
         Ok(count)
     }
@@ -851,8 +863,7 @@ pub mod tests {
             let is_allowed = |(rows, indexes): &Model| {
                 indexes.values().flatten().all(|columns| {
                     let keys = rows.iter().map(|row| columns.iter().map(|&c| row[c]));
-                    let keys: std::collections::BTreeSet<Vec<_>> =
-                        keys.map(Iterator::collect).collect();
+                    let keys: BTreeSet<Vec<_>> = keys.map(Iterator::collect).collect();
                     keys.len() == rows.len()
                 })
             };
