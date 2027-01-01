@@ -4,15 +4,14 @@
 //! it needs one, so no more rows are read than necessary, and only those steps
 //! that need many rows at once keep them in memory.
 
-use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
-
 use crate::catalog::{Catalog, Table};
 use crate::changes::{Changes, RowId, Scan};
 use crate::error::{Error, Result};
 use crate::expr;
+use crate::group::{Distinct, Groups};
 use crate::lookup;
-use crate::sql::ast::{Aggregate, Column, Expr, Item, OrderBy, Select, Summary};
+use crate::runs::{SortKey, Sorted, Sorter};
+use crate::sql::ast::{Aggregate, Column, Expr, Item, OrderBy, Select};
 use crate::storage::pager::Pager;
 use crate::value::{DataType, Value};
 
@@ -112,9 +111,7 @@ pub fn plan(catalog: &Catalog, select: Select) -> Result<Query> {
             .transpose()?;
         step = Box::new(Group {
             input: Some(step),
-            keys,
-            aggregates,
-            groups: Vec::new().into_iter(),
+            groups: Groups::new(keys, aggregates),
         });
         if let Some(filter) = filter {
             step = Box::new(Filter {
@@ -138,19 +135,15 @@ pub fn plan(catalog: &Catalog, select: Select) -> Result<Query> {
         false => Box::new(Calculate { input: step, exprs }),
     };
     if select.distinct {
-        step = Box::new(Distinct {
-            input: step,
-            seen: HashSet::new(),
+        step = Box::new(Unique {
+            input: Some(step),
+            rows: Distinct::default(),
         });
     }
     if !order.is_empty() {
-        step = Box::new(Sort {
-            input: Some(step),
-            order,
-            // No row after these can be in the result.
-            keep: limit.map(|limit| limit.saturating_add(offset)),
-            rows: Vec::new().into_iter(),
-        });
+        // No row after these can be in the result.
+        let keep = limit.map(|limit| limit.saturating_add(offset));
+        step = Box::new(Sort::Unsorted(step, Sorter::new(order, keep)));
     }
     if limit.is_some() || offset > 0 {
         step = Box::new(Limit {
@@ -303,9 +296,6 @@ fn regroup_rest(
         _ => unreachable!("only chains start with a key"),
     }
 }
-
-/// A column to sort by, and whether the order is turned around.
-type SortKey = (usize, bool);
 
 /// Finds out which columns to sort by. What isn't in the result is added to
 /// `exprs`, which starts with the result's expressions.
@@ -480,195 +470,65 @@ impl Step for Filter {
     }
 }
 
-/// Makes one row of all that have the same keys, where `NULL`s are the same. Its
-/// columns are the keys and then the aggregates. Without keys, there is always
-/// one row.
 struct Group {
     /// Is dropped once all of it has been read.
     input: Option<Box<dyn Step>>,
-    keys: Vec<Expr<usize>>,
-    aggregates: Vec<Aggregate<usize>>,
-    groups: std::vec::IntoIter<Row>,
-}
-
-impl Group {
-    fn read(&self, mut input: Box<dyn Step>, source: &mut Source) -> Result<Vec<Row>> {
-        let start = || self.aggregates.iter().map(Total::new).collect();
-        // The groups are in the order of their first rows.
-        let mut numbers: HashMap<Row, usize> = HashMap::new();
-        let mut totals: Vec<Vec<Total>> = Vec::new();
-        if self.keys.is_empty() {
-            numbers.insert(Vec::new(), 0);
-            totals.push(start());
-        }
-        while let Some(row) = input.next(source)? {
-            let keys = self.keys.iter().map(|key| expr::evaluate(key, &row));
-            let keys: Row = keys.collect::<Result<_>>()?;
-            let number = *numbers.entry(keys).or_insert(totals.len());
-            if number == totals.len() {
-                totals.push(start());
-            }
-            for (aggregate, total) in self.aggregates.iter().zip(&mut totals[number]) {
-                match &aggregate.operand {
-                    Some(operand) => total.add(expr::evaluate(operand, &row)?),
-                    None => total.count += 1,
-                }
-            }
-        }
-        let mut groups = vec![Row::new(); totals.len()];
-        for (keys, number) in numbers {
-            groups[number] = keys;
-        }
-        for (group, totals) in groups.iter_mut().zip(totals) {
-            for (aggregate, total) in self.aggregates.iter().zip(totals) {
-                group.push(total.finish(aggregate.function)?);
-            }
-        }
-        Ok(groups)
-    }
+    groups: Groups,
 }
 
 impl Step for Group {
     fn next(&mut self, source: &mut Source) -> Result<Option<Row>> {
-        if let Some(input) = self.input.take() {
-            self.groups = self.read(input, source)?.into_iter();
-        }
-        Ok(self.groups.next())
-    }
-}
-
-/// What an aggregate has found in a group so far.
-struct Total {
-    /// How many values there were, without `NULL`s.
-    count: i64,
-    /// Is wider than the result, so that the order of the values doesn't decide
-    /// whether they fit.
-    sum: i128,
-    /// The smallest or largest value, if that is wanted.
-    extreme: Option<(Ordering, Value)>,
-    /// The values so far, if equal ones count only once.
-    seen: Option<HashSet<Value>>,
-}
-
-impl Total {
-    fn new(aggregate: &Aggregate<usize>) -> Total {
-        let extreme = match aggregate.function {
-            Summary::Min => Some((Ordering::Less, Value::Null)),
-            Summary::Max => Some((Ordering::Greater, Value::Null)),
-            Summary::Count | Summary::Sum => None,
-        };
-        Total {
-            count: 0,
-            sum: 0,
-            // This makes no difference for the smallest and largest value.
-            seen: (aggregate.distinct && extreme.is_none()).then(HashSet::new),
-            extreme,
-        }
-    }
-
-    fn add(&mut self, value: Value) {
-        if value == Value::Null {
-            return;
-        }
-        if let Some(seen) = &mut self.seen
-            && !seen.insert(value.clone())
-        {
-            return;
-        }
-        self.count += 1;
-        if let Value::Integer(number) = value {
-            self.sum += i128::from(number);
-        }
-        if let Some((wanted, extreme)) = &mut self.extreme
-            && (*extreme == Value::Null || value.sort_cmp(extreme) == *wanted)
-        {
-            *extreme = value;
-        }
-    }
-
-    fn finish(self, function: Summary) -> Result<Value> {
-        Ok(match (function, self.extreme) {
-            (Summary::Count, _) => Value::Integer(self.count),
-            (_, Some((_, extreme))) => extreme,
-            _ if self.count == 0 => Value::Null,
-            _ => Value::Integer(i64::try_from(self.sum).map_err(|_| {
-                Error::Arithmetic(format!("a SUM of {} is out of range", self.sum))
-            })?),
-        })
-    }
-}
-
-/// Leaves out rows that were there before. `NULL`s count as the same.
-struct Distinct {
-    input: Box<dyn Step>,
-    seen: HashSet<Row>,
-}
-
-impl Step for Distinct {
-    fn next(&mut self, source: &mut Source) -> Result<Option<Row>> {
-        while let Some(row) = self.input.next(source)? {
-            if !self.seen.contains(&row) {
-                self.seen.insert(row.clone());
-                return Ok(Some(row));
+        if let Some(mut input) = self.input.take() {
+            while let Some(row) = input.next(source)? {
+                self.groups.push(source.pager, &row)?;
             }
+            self.groups.finish(source.pager)?;
         }
-        Ok(None)
+        self.groups.next(source.pager)
     }
 }
 
-struct Sort {
+/// Leaves out rows that were there before.
+struct Unique {
     /// Is dropped once all of it has been read.
     input: Option<Box<dyn Step>>,
-    order: Vec<SortKey>,
-    /// How many rows are needed at most.
-    keep: Option<u64>,
-    rows: std::vec::IntoIter<Row>,
+    rows: Distinct,
 }
 
-impl Sort {
-    fn read(&self, mut input: Box<dyn Step>, source: &mut Source) -> Result<Vec<Row>> {
-        let keep = self.keep.and_then(|keep| usize::try_from(keep).ok());
-        let compare = |a: &Row, b: &Row| compare(&self.order, a, b);
-        let mut rows = Vec::new();
-        if keep == Some(0) {
-            return Ok(rows);
-        }
-        while let Some(row) = input.next(source)? {
-            rows.push(row);
-            // Doing this only once in a while makes it cheap for each row.
-            if let Some(keep) = keep
-                && rows.len() >= keep.saturating_mul(2).max(1000)
-            {
-                rows.sort_by(compare);
-                rows.truncate(keep);
+impl Step for Unique {
+    fn next(&mut self, source: &mut Source) -> Result<Option<Row>> {
+        while let Some(input) = &mut self.input {
+            match input.next(source)? {
+                Some(row) => {
+                    if let Some(row) = self.rows.push(source.pager, row)? {
+                        return Ok(Some(row));
+                    }
+                }
+                None => self.input = None,
             }
         }
-        rows.sort_by(compare);
-        rows.truncate(keep.unwrap_or(usize::MAX));
-        Ok(rows)
+        self.rows.next(source.pager)
     }
 }
 
-fn compare(order: &[SortKey], a: &Row, b: &Row) -> Ordering {
-    for &(column, descending) in order {
-        let ordering = a[column].sort_cmp(&b[column]);
-        if ordering.is_ne() {
-            return if descending {
-                ordering.reverse()
-            } else {
-                ordering
-            };
-        }
-    }
-    Ordering::Equal
+enum Sort {
+    Unsorted(Box<dyn Step>, Sorter),
+    Sorted(Sorted),
 }
 
 impl Step for Sort {
     fn next(&mut self, source: &mut Source) -> Result<Option<Row>> {
-        if let Some(input) = self.input.take() {
-            self.rows = self.read(input, source)?.into_iter();
+        if let Sort::Unsorted(input, sorter) = self {
+            while let Some(row) = input.next(source)? {
+                sorter.push(source.pager, row)?;
+            }
+            let sorter = std::mem::take(sorter);
+            *self = Sort::Sorted(sorter.finish(source.pager)?);
         }
-        Ok(self.rows.next())
+        match self {
+            Sort::Sorted(rows) => rows.next(source.pager),
+            Sort::Unsorted(..) => unreachable!("this has just been sorted"),
+        }
     }
 }
 
@@ -716,6 +576,8 @@ impl Step for Shorten {
 
 #[cfg(test)]
 mod tests {
+    use std::cmp::Ordering;
+
     use super::*;
     use crate::testing::Random;
     use crate::testing::sim_disk::SimDisk;
@@ -728,13 +590,24 @@ mod tests {
         }
     }
 
+    /// Runs a query with little memory or much, and returns how many blocks it
+    /// put into a temporary file, which has to be gone at the end.
+    fn run_with(db: &mut Database, disk: &SimDisk, memory: usize, sql: &str) -> (Vec<Row>, u64) {
+        db.pager.set_memory(memory);
+        let before = disk.temporary_blocks();
+        let rows = run(db, sql);
+        assert!(disk.sessions_with_temporary_files().is_empty(), "{sql}");
+        (rows, disk.temporary_blocks() - before)
+    }
+
     /// Runs random queries, and does the same in a simple way.
     #[test]
     fn sorting_and_limiting_give_the_right_rows() {
-        let mut compared = 0;
+        let (mut compared, mut with_files) = (0, 0);
         for seed in 0..30 {
             let mut random = Random::new(seed);
-            let mut db = Database::open_on(Box::new(SimDisk::new())).unwrap();
+            let disk = SimDisk::new();
+            let mut db = Database::open_on(Box::new(disk.clone())).unwrap();
             db.execute("CREATE TABLE t (a INTEGER, b TEXT, c BOOLEAN)")
                 .unwrap();
             let mut table = Vec::new();
@@ -778,8 +651,11 @@ mod tests {
                 let names = ["a", "b", "c"];
                 let mut order: Vec<(usize, bool)> =
                     (0..pick() + 1).map(|_| (pick(), pick() == 0)).collect();
+                let memory = [1, 2000, 50_000, usize::MAX][random.below(4) as usize];
                 if distinct {
                     order.retain(|(column, _)| list.contains(column));
+                    // With little memory, new rows can come later than others.
+                    order.extend(list.iter().map(|&column| (column, false)));
                 }
                 let count = |random: &mut Random| match random.below(3) {
                     0 => None,
@@ -838,21 +714,25 @@ mod tests {
                     .skip(offset.unwrap_or(0))
                     .take(limit.unwrap_or(usize::MAX))
                     .collect();
-                let found = run(&mut db, &sql);
-                assert_eq!(found, result, "seed {seed}: {sql}");
+                let (found, blocks) = run_with(&mut db, &disk, memory, &sql);
+                assert_eq!(found, result, "seed {seed}, memory {memory}: {sql}");
+                assert!(memory < usize::MAX || blocks == 0, "{sql}");
                 compared += result.len();
+                with_files += u32::from(blocks > 0);
             }
         }
         assert!(compared > 50_000, "{compared}");
+        assert!(with_files > 200, "{with_files}");
     }
 
     /// Groups random rows, and does the same in a simple way.
     #[test]
     fn groups_have_the_right_totals() {
-        let mut compared = 0;
+        let (mut compared, mut with_files) = (0, 0);
         for seed in 0..40 {
             let mut random = Random::new(seed);
-            let mut db = Database::open_on(Box::new(SimDisk::new())).unwrap();
+            let disk = SimDisk::new();
+            let mut db = Database::open_on(Box::new(disk.clone())).unwrap();
             db.execute("CREATE TABLE t (a INTEGER, b INTEGER, c TEXT)")
                 .unwrap();
             let mut table: Vec<Row> = Vec::new();
@@ -962,11 +842,15 @@ mod tests {
                         row
                     })
                     .collect();
-                assert_eq!(run(&mut db, &sql), expected, "seed {seed}: {sql}");
+                let memory = [1, 2000, 20_000, usize::MAX][random.below(4) as usize];
+                let (found, blocks) = run_with(&mut db, &disk, memory, &sql);
+                assert_eq!(found, expected, "seed {seed}, memory {memory}: {sql}");
                 compared += expected.len();
+                with_files += u32::from(blocks > 0);
             }
         }
         assert!(compared > 5_000, "{compared}");
+        assert!(with_files > 200, "{with_files}");
     }
 
     /// A limit without sorting doesn't read more than it needs.
@@ -981,5 +865,60 @@ mod tests {
         let rows = run(&mut db, &format!("{sql} LIMIT 1 OFFSET 1"));
         assert_eq!(rows, [[Value::Integer(5)]]);
         assert!(run(&mut db, &format!("{sql} LIMIT 0")).is_empty());
+    }
+
+    /// Without an order, all rows are there once, if only in another order.
+    #[test]
+    fn many_distinct_rows_need_little_memory() {
+        let disk = SimDisk::new();
+        let mut db = Database::open_on(Box::new(disk.clone())).unwrap();
+        db.execute("CREATE TABLE t (a INTEGER, b TEXT)").unwrap();
+        // Some rows are larger than a block, or than most of the memory.
+        let values: Vec<_> = (0..3000)
+            .map(|i| {
+                format!(
+                    "({}, '{}')",
+                    i % 1000,
+                    "x".repeat(if i % 1000 == 7 { 900 } else { i % 10 })
+                )
+            })
+            .collect();
+        db.execute(&format!("INSERT INTO t VALUES {}", values.join(", ")))
+            .unwrap();
+        for memory in [1, 3000, 30_000] {
+            let (mut found, blocks) =
+                run_with(&mut db, &disk, memory, "SELECT DISTINCT a, b FROM t");
+            assert!(blocks > 0);
+            found.sort_by(|a, b| a[0].sort_cmp(&b[0]));
+            let numbers: Vec<_> = found.iter().map(|row| row[0].clone()).collect();
+            assert_eq!(numbers, (0..1000).map(Value::Integer).collect::<Vec<_>>());
+
+            let sql =
+                "SELECT COUNT(DISTINCT a), COUNT(DISTINCT b), SUM(DISTINCT a), COUNT(*) FROM t";
+            let (found, blocks) = run_with(&mut db, &disk, memory, sql);
+            assert!(blocks > 0);
+            assert_eq!(found, [[1000, 11, 499_500, 3000].map(Value::Integer)]);
+        }
+        // The texts that aggregates hold take up memory too.
+        for (aggregate, needs_file) in [("COUNT(b)", false), ("MAX('a long text, and' || b)", true)]
+        {
+            let sql = format!("SELECT a % 100, {aggregate} FROM t GROUP BY a % 100");
+            let (found, blocks) = run_with(&mut db, &disk, 15_000, &sql);
+            assert_eq!((found.len(), blocks > 0), (100, needs_file), "{sql}");
+        }
+        // A query that fails or stops early leaves nothing behind either.
+        db.pager.set_memory(1000);
+        assert!(
+            db.execute("SELECT DISTINCT a, 1 / (a - 999) FROM t ORDER BY b")
+                .is_err()
+        );
+        assert!(disk.sessions_with_temporary_files().is_empty());
+        let (found, _) = run_with(
+            &mut db,
+            &disk,
+            1000,
+            "SELECT DISTINCT b FROM t ORDER BY b LIMIT 1",
+        );
+        assert_eq!(found, [[Value::Text(String::new())]]);
     }
 }

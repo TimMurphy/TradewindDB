@@ -80,6 +80,8 @@ struct State {
     operations: u64,
     /// How many syncs of a log have been tried.
     log_syncs: u64,
+    /// How many blocks have been written to temporary files.
+    temporary_blocks: u64,
     faults: Vec<(u64, Fault)>,
     crashed: bool,
     killed: HashSet<u64>,
@@ -104,7 +106,9 @@ impl State {
             FileId::Main => &mut self.main,
             FileId::Log => &mut self.log,
             FileId::Log2 => &mut self.log2,
-            FileId::State | FileId::Claims(_) => unreachable!("this file is in a folder"),
+            FileId::State | FileId::Claims(_) | FileId::Temporary(_) => {
+                unreachable!("this file is in a folder")
+            }
         }
     }
 
@@ -377,6 +381,41 @@ impl SimDisk {
         self.state().log_syncs
     }
 
+    pub fn temporary_blocks(&self) -> u64 {
+        self.state().temporary_blocks
+    }
+
+    /// The numbers of the sessions whose temporary files are in the lock folder
+    /// that is there now.
+    pub fn sessions_with_temporary_files(&self) -> Vec<usize> {
+        let state = self.state();
+        let Some(folder) = state.folder else {
+            return Vec::new();
+        };
+        let files = state.folders[&folder].keys();
+        let mut sessions: Vec<_> = files
+            .filter_map(|file| match file {
+                FileId::Temporary(session) => Some(*session),
+                _ => None,
+            })
+            .collect();
+        sessions.sort();
+        sessions
+    }
+
+    /// A session's temporary file must not be touched by others. Programs that
+    /// have been killed don't hold their locks any more, but do nothing either.
+    fn check_session(&self, session: usize) {
+        let name = self.lock_name(Lock::Session(session));
+        let state = self.state();
+        let holders = state.locks.get(&name);
+        let mut holders = holders.into_iter().flatten();
+        assert!(
+            holders.any(|holder| holder.handle == self.handle),
+            "session {session} isn't this one"
+        );
+    }
+
     pub fn crashed(&self) -> bool {
         self.state().crashed
     }
@@ -494,7 +533,10 @@ impl SimDisk {
 }
 
 fn in_folder(file: FileId) -> bool {
-    matches!(file, FileId::State | FileId::Claims(_))
+    matches!(
+        file,
+        FileId::State | FileId::Claims(_) | FileId::Temporary(_)
+    )
 }
 
 /// Splits a write where it crosses from one sector to the next.
@@ -555,6 +597,12 @@ impl Disk for SimDisk {
             in_folder(file) || state.file(file).exists,
             "write to a missing file"
         );
+        if let FileId::Temporary(session) = file {
+            drop(state);
+            self.check_session(session);
+            state = self.state();
+            state.temporary_blocks += 1;
+        }
         let result = state.operation(self.program);
         // A write that fails may still have done part of its work.
         let done = match &result {
@@ -661,9 +709,23 @@ impl Disk for SimDisk {
             FileId::Main => "simulated",
             FileId::Log => "simulated-log",
             FileId::Log2 => "simulated-log2",
-            FileId::State | FileId::Claims(_) => "simulated-lock",
+            FileId::State | FileId::Claims(_) | FileId::Temporary(_) => "simulated-lock",
         }
         .into()
+    }
+
+    fn temporary_files(&mut self) -> Vec<usize> {
+        self.step();
+        self.sessions_with_temporary_files()
+    }
+
+    fn remove_temporary(&mut self, session: usize) {
+        if self.operation().is_ok() {
+            self.check_session(session);
+            let mut state = self.state();
+            let files = state.folders.get_mut(&self.folder.unwrap());
+            files.unwrap().remove(&FileId::Temporary(session));
+        }
     }
 
     fn open_folder(&mut self) -> io::Result<()> {

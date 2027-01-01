@@ -1,0 +1,324 @@
+//! Rows that are kept in a temporary file, because they don't fit in memory.
+
+use std::cmp::Ordering;
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{BinaryHeap, VecDeque};
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+
+use crate::error::{Error, Result};
+use crate::query::Row;
+use crate::storage::pager::Pager;
+use crate::storage::row;
+use crate::storage::temporary::Block;
+use crate::value::Value;
+
+/// How much memory a row takes up, about.
+pub fn size(row: &[Value]) -> usize {
+    let texts = row.iter().map(|value| match value {
+        Value::Text(text) => text.len(),
+        _ => 0,
+    });
+    size_of::<Row>() + size_of_val(row) + texts.sum::<usize>()
+}
+
+/// Rows in a file, in the order in which they were added.
+#[derive(Default)]
+pub struct Run {
+    blocks: VecDeque<Block>,
+    /// What wasn't enough for a block yet while writing, and what has been
+    /// read but not used yet while reading.
+    buffer: Vec<u8>,
+    /// How much of the buffer has been used while reading.
+    used: usize,
+}
+
+impl Run {
+    /// Adds a row. Must not be called any more once reading has begun.
+    pub fn push(&mut self, pager: &mut Pager, row: &[Value]) -> Result<()> {
+        let bytes = row::encode(row)?;
+        self.buffer.extend((bytes.len() as u64).to_le_bytes());
+        self.buffer.extend(bytes);
+        let size = pager.block_size();
+        if self.buffer.len() >= size {
+            let (blocks, rest) = self.buffer.split_at(self.buffer.len() / size * size);
+            for block in blocks.chunks(size) {
+                self.blocks.push_back(pager.write_block(block)?);
+            }
+            self.buffer = rest.to_vec();
+        }
+        Ok(())
+    }
+
+    /// Writes what is still in memory. To be called after the last row.
+    pub fn finish(&mut self, pager: &mut Pager) -> Result<()> {
+        if !self.buffer.is_empty() {
+            self.blocks.push_back(pager.write_block(&self.buffer)?);
+            self.buffer = Vec::new();
+        }
+        Ok(())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.blocks.is_empty() && self.buffer.len() == self.used
+    }
+
+    /// Takes out the first row. The run has to be finished.
+    pub fn next(&mut self, pager: &mut Pager) -> Result<Option<Row>> {
+        if self.is_empty() {
+            return Ok(None);
+        }
+        let mut length = [0; 8];
+        length.copy_from_slice(self.take(pager, 8)?);
+        let length = u64::from_le_bytes(length) as usize;
+        row::decode(self.take(pager, length)?).map(Some)
+    }
+
+    fn take(&mut self, pager: &mut Pager, length: usize) -> Result<&[u8]> {
+        if self.buffer.len() - self.used < length {
+            self.buffer.drain(..self.used);
+            self.used = 0;
+        }
+        while self.buffer.len() < self.used + length {
+            let block = self.blocks.pop_front();
+            let block = block.ok_or_else(|| Error::corrupt("a temporary file is too short"))?;
+            pager.read_block(block, &mut self.buffer)?;
+        }
+        self.used += length;
+        Ok(&self.buffer[self.used - length..self.used])
+    }
+}
+
+/// A column to sort by, and whether the order is turned around.
+pub type SortKey = (usize, bool);
+
+fn compare(order: &[SortKey], a: &Row, b: &Row) -> Ordering {
+    for &(column, descending) in order {
+        let ordering = a[column].sort_cmp(&b[column]);
+        if ordering.is_ne() {
+            return match descending {
+                true => ordering.reverse(),
+                false => ordering,
+            };
+        }
+    }
+    Ordering::Equal
+}
+
+/// Sorts any number of rows. Those that are the same in the order stay in the
+/// order in which they were added.
+#[derive(Default)]
+pub struct Sorter {
+    order: Arc<[SortKey]>,
+    /// How many rows are needed at most.
+    keep: usize,
+    rows: Vec<Row>,
+    /// How much memory these take up.
+    used: usize,
+    /// Sorted parts, from the first rows to the last.
+    runs: Vec<Run>,
+}
+
+impl Sorter {
+    pub fn new(order: Vec<SortKey>, keep: Option<u64>) -> Sorter {
+        Sorter {
+            order: order.into(),
+            keep: keep.map_or(usize::MAX, |keep| {
+                usize::try_from(keep).unwrap_or(usize::MAX)
+            }),
+            rows: Vec::new(),
+            used: 0,
+            runs: Vec::new(),
+        }
+    }
+
+    pub fn push(&mut self, pager: &mut Pager, row: Row) -> Result<()> {
+        self.used += size(&row);
+        self.rows.push(row);
+        let mut most = pager.memory();
+        // Doing this only once in a while makes it cheap for each row.
+        let many = self.keep.saturating_mul(2).max(1000);
+        if self.rows.len() > self.keep && (self.used > most || self.rows.len() >= many) {
+            self.sort();
+            self.used = self.rows.iter().map(|row| size(row)).sum();
+            // If the rest took up nearly all of the memory, this would be done
+            // again right away.
+            most /= 2;
+        }
+        if self.used > most {
+            self.write(pager)?;
+        }
+        Ok(())
+    }
+
+    /// Sorts the rows in memory, and drops those that can't be needed.
+    fn sort(&mut self) {
+        self.rows.sort_by(|a, b| compare(&self.order, a, b));
+        self.rows.truncate(self.keep);
+    }
+
+    /// Writes the rows in memory to a file.
+    fn write(&mut self, pager: &mut Pager) -> Result<()> {
+        self.sort();
+        let mut run = Run::default();
+        for row in std::mem::take(&mut self.rows) {
+            run.push(pager, &row)?;
+        }
+        run.finish(pager)?;
+        self.runs.push(run);
+        self.used = 0;
+        Ok(())
+    }
+
+    /// To be called after the last row.
+    pub fn finish(mut self, pager: &mut Pager) -> Result<Sorted> {
+        if self.runs.is_empty() {
+            self.sort();
+            return Ok(Sorted::InMemory(self.rows.into_iter()));
+        }
+        if !self.rows.is_empty() {
+            self.write(pager)?;
+        }
+        // Each of the runs needs a block in memory while they are merged.
+        let most = (pager.memory() / 2 / pager.block_size()).max(2);
+        let mut runs = self.runs;
+        while runs.len() > most {
+            let mut merged = Vec::with_capacity(runs.len().div_ceil(most));
+            let mut left = runs.into_iter();
+            while left.len() > 0 {
+                let part = left.by_ref().take(most).collect();
+                let mut part = Merge::new(pager, part, &self.order)?;
+                let mut run = Run::default();
+                let mut count = 0;
+                while count < self.keep
+                    && let Some(row) = part.next(pager)?
+                {
+                    run.push(pager, &row)?;
+                    count += 1;
+                }
+                run.finish(pager)?;
+                merged.push(run);
+            }
+            runs = merged;
+        }
+        Merge::new(pager, runs, &self.order).map(Sorted::Merge)
+    }
+}
+
+pub enum Sorted {
+    InMemory(std::vec::IntoIter<Row>),
+    Merge(Merge),
+}
+
+impl Sorted {
+    pub fn next(&mut self, pager: &mut Pager) -> Result<Option<Row>> {
+        match self {
+            Sorted::InMemory(rows) => Ok(rows.next()),
+            Sorted::Merge(merge) => merge.next(pager),
+        }
+    }
+}
+
+/// Makes one sorted sequence of several.
+pub struct Merge {
+    runs: Vec<Run>,
+    /// The next row of each run that has one.
+    heads: BinaryHeap<Head>,
+}
+
+impl Merge {
+    fn new(pager: &mut Pager, mut runs: Vec<Run>, order: &Arc<[SortKey]>) -> Result<Merge> {
+        let mut heads = BinaryHeap::with_capacity(runs.len());
+        for (number, run) in runs.iter_mut().enumerate() {
+            if let Some(row) = run.next(pager)? {
+                let order = order.clone();
+                heads.push(Head {
+                    row,
+                    run: number,
+                    order,
+                });
+            }
+        }
+        Ok(Merge { runs, heads })
+    }
+
+    fn next(&mut self, pager: &mut Pager) -> Result<Option<Row>> {
+        let Some(mut head) = self.heads.peek_mut() else {
+            return Ok(None);
+        };
+        Ok(Some(match self.runs[head.run].next(pager)? {
+            // The heap puts it in its place when `head` is dropped.
+            Some(next) => std::mem::replace(&mut head.row, next),
+            None => std::collections::binary_heap::PeekMut::pop(head).row,
+        }))
+    }
+}
+
+struct Head {
+    row: Row,
+    run: usize,
+    order: Arc<[SortKey]>,
+}
+
+/// The largest is the one that comes first, because that is what the heap finds.
+impl Ord for Head {
+    fn cmp(&self, other: &Head) -> Ordering {
+        compare(&self.order, &other.row, &self.row).then(other.run.cmp(&self.run))
+    }
+}
+
+impl PartialOrd for Head {
+    fn partial_cmp(&self, other: &Head) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for Head {
+    fn eq(&self, other: &Head) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for Head {}
+
+/// Into how many parts rows are divided that don't fit in memory.
+const PARTS: u64 = 16;
+
+/// Puts rows aside for which there is no space in a hash table, divided so that
+/// those with the same key are together. Parts that still are too large are
+/// divided again, in another way.
+#[derive(Default)]
+pub struct Parts {
+    /// How often the rows that are now being added have been divided.
+    level: u64,
+    /// Where rows are added. Empty if there are none.
+    open: Vec<Run>,
+    /// Parts that haven't been used, and how often they have been divided.
+    waiting: Vec<(u64, Run)>,
+}
+
+impl Parts {
+    pub fn push(&mut self, pager: &mut Pager, key: &[Value], row: &[Value]) -> Result<()> {
+        if self.open.is_empty() {
+            self.open.resize_with(PARTS as usize, Run::default);
+        }
+        let mut hasher = DefaultHasher::new();
+        (self.level, key).hash(&mut hasher);
+        self.open[(hasher.finish() % PARTS) as usize].push(pager, row)
+    }
+
+    /// The next part. What doesn't fit of it has to be added before this is
+    /// called again.
+    pub fn next(&mut self, pager: &mut Pager) -> Result<Option<Run>> {
+        for mut run in std::mem::take(&mut self.open) {
+            if !run.is_empty() {
+                run.finish(pager)?;
+                self.waiting.push((self.level + 1, run));
+            }
+        }
+        Ok(self.waiting.pop().map(|(level, run)| {
+            self.level = level;
+            run
+        }))
+    }
+}

@@ -165,10 +165,15 @@ fn select(
     let Query { columns, mut step } = query::plan(catalog, select)?;
     let mut source = Source { pager, changes };
     let mut rows = Vec::new();
-    while let Some(row) = step.next(&mut source)? {
-        rows.push(row);
-    }
-    Ok(QueryResult::Rows { columns, rows })
+    let result = loop {
+        match step.next(&mut source) {
+            Ok(Some(row)) => rows.push(row),
+            Ok(None) => break Ok(QueryResult::Rows { columns, rows }),
+            Err(e) => break Err(e),
+        }
+    };
+    pager.remove_temporary();
+    result
 }
 
 fn update(

@@ -9,7 +9,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use super::{claims, state};
+use super::{claims, state, temporary};
 use crate::error::Result;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -27,6 +27,9 @@ pub enum FileId {
     /// The rows that the transaction of the session with this number has
     /// claimed, also in the lock folder.
     Claims(usize),
+    /// What the session with this number doesn't have space for in memory, also
+    /// in the lock folder.
+    Temporary(usize),
 }
 
 /// The logs, which are used in turn.
@@ -114,6 +117,13 @@ pub trait Disk: Send + Sync {
     fn remove_log(&mut self, log: FileId) -> io::Result<()>;
     /// Where a file is, for error messages.
     fn name(&self, file: FileId) -> String;
+
+    /// The numbers of the sessions that have a temporary file. Any that can't be
+    /// found out are left out.
+    fn temporary_files(&mut self) -> Vec<usize>;
+    /// Removes the temporary file of a session, if there is one. Its lock has to
+    /// be held. A file that can't be removed only takes up space.
+    fn remove_temporary(&mut self, session: usize);
 
     /// Opens the lock folder, and creates it if necessary. This and
     /// [`Lock::Gate`] come before anything else.
@@ -231,7 +241,7 @@ impl RealDisk {
             FileId::Main => return Ok(&mut self.main),
             FileId::Log => &mut self.log,
             FileId::Log2 => &mut self.log2,
-            FileId::State | FileId::Claims(_) => {
+            FileId::State | FileId::Claims(_) | FileId::Temporary(_) => {
                 let index = match self.files.iter().position(|(id, _)| *id == file) {
                     Some(index) => index,
                     None => {
@@ -331,6 +341,19 @@ impl RealDisk {
         is_ours.unwrap_or(false) && fs::remove_file(path).is_ok()
     }
 
+    /// The numbers of the sessions that have a file whose name starts with this.
+    fn sessions_with(&self, start: &str) -> Vec<usize> {
+        let Ok(files) = fs::read_dir(&self.folder) else {
+            return Vec::new();
+        };
+        let names = files.filter_map(|file| file.ok()?.file_name().into_string().ok());
+        let numbers = names.filter_map(|name| {
+            let number: usize = name.strip_prefix(start)?.parse().ok()?;
+            number.checked_sub(1)
+        });
+        numbers.collect()
+    }
+
     /// The file of a lock, opened if it hasn't been yet.
     fn lock_handle(&mut self, lock: Lock) -> io::Result<&File> {
         if lock == Lock::Main {
@@ -382,6 +405,7 @@ fn folder_file(id: FileId) -> (String, &'static [u8; 8]) {
     match id {
         FileId::State => ("state".into(), state::MAGIC),
         FileId::Claims(session) => (format!("claims-{}", session + 1), claims::MAGIC),
+        FileId::Temporary(session) => (format!("temporary-{}", session + 1), temporary::MAGIC),
         _ => unreachable!("this file isn't in the folder"),
     }
 }
@@ -553,9 +577,19 @@ impl Disk for RealDisk {
             FileId::Main => &self.path,
             FileId::Log => &self.log.path,
             FileId::Log2 => &self.log2.path,
-            FileId::State | FileId::Claims(_) => &self.folder,
+            FileId::State | FileId::Claims(_) | FileId::Temporary(_) => &self.folder,
         };
         path.display().to_string()
+    }
+
+    fn temporary_files(&mut self) -> Vec<usize> {
+        self.sessions_with("temporary-")
+    }
+
+    fn remove_temporary(&mut self, session: usize) {
+        // Closed first, because Windows can't always remove an open file.
+        self.close(FileId::Temporary(session));
+        self.remove_data(FileId::Temporary(session));
     }
 
     fn open_folder(&mut self) -> io::Result<()> {
@@ -639,16 +673,14 @@ impl Disk for RealDisk {
         let gate = gate.map(|index| self.locks.swap_remove(index));
         self.locks.clear();
         self.remove_data(FileId::State);
-        // Sessions get the lowest free numbers, so there are no gaps.
-        let mut sessions = Vec::new();
-        while self
-            .folder
-            .join(Lock::Session(sessions.len()).name())
-            .exists()
-        {
-            self.remove_data(FileId::Claims(sessions.len()));
-            sessions.push(Lock::Session(sessions.len()));
+        for session in self.sessions_with("temporary-") {
+            self.remove_data(FileId::Temporary(session));
         }
+        for session in self.sessions_with("claims-") {
+            self.remove_data(FileId::Claims(session));
+        }
+        let sessions = self.sessions_with("session-").into_iter();
+        let sessions: Vec<_> = sessions.map(Lock::Session).collect();
         for lock in LOCKS.iter().chain(&sessions) {
             // These never have anything in them.
             let path = self.folder.join(lock.name());

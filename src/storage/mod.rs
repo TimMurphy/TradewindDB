@@ -9,4 +9,5 @@ mod node;
 pub mod pager;
 pub mod row;
 mod state;
+pub mod temporary;
 mod wal;
