@@ -559,6 +559,19 @@ impl Disk for RealDisk {
     }
 
     fn open_folder(&mut self) -> io::Result<()> {
+        let mut attempts = 0;
+        // Whether an error may only mean that another session is removing the
+        // folder right now. macOS then calls the arguments invalid. In case it
+        // has another reason for that, this doesn't go on for ever.
+        let mut is_being_removed = |e: &io::Error| {
+            let possible = cfg!(target_os = "macos") && e.kind() == io::ErrorKind::InvalidInput;
+            attempts += u32::from(possible);
+            if possible && attempts < 200 {
+                std::thread::sleep(Duration::from_millis(1));
+                return true;
+            }
+            false
+        };
         loop {
             self.files.clear();
             self.locks.clear();
@@ -580,6 +593,7 @@ impl Disk for RealDisk {
                         _ => {}
                     }
                 }
+                Err(e) if is_being_removed(&e) => continue,
                 Err(e) => {
                     let message = format!(
                         "can't create the folder {}, which is needed while the database is open: {e}",
@@ -591,8 +605,11 @@ impl Disk for RealDisk {
             match self.lock_handle(Lock::Gate) {
                 Ok(_) => return Ok(()),
                 // The last session to close has just removed it.
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
+                Err(e) if e.kind() == io::ErrorKind::NotFound || is_being_removed(&e) => {}
+                Err(e) => {
+                    let message = format!("can't use the folder {}: {e}", self.folder.display());
+                    return Err(io::Error::new(e.kind(), message));
+                }
             }
         }
     }

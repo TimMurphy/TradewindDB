@@ -7,3 +7,8 @@ license = "MIT"
 publish = false
 
 [dependencies]
+
+# The tests simulate a lot, which takes several times as long otherwise. Checks
+# such as `debug_assert!` stay on.
+[profile.test]
+opt-level = 2
