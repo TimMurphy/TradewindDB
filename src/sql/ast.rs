@@ -53,6 +53,9 @@ pub struct Select {
     /// Without a table, the result is calculated once.
     pub table: Option<String>,
     pub filter: Option<Expr>,
+    pub group: Vec<Expr>,
+    /// The `HAVING` clause.
+    pub group_filter: Option<Expr>,
     pub order: Vec<OrderBy>,
     pub limit: Option<Expr>,
     pub offset: Option<Expr>,
@@ -112,6 +115,7 @@ pub enum Expr<C = String> {
     /// A first operand, and what is done with it, from left to right.
     Calculate(Box<Expr<C>>, Vec<(Operator, Expr<C>)>),
     Call(Function, Vec<Expr<C>>),
+    Aggregate(Box<Aggregate<C>>),
     In {
         operand: Box<Expr<C>>,
         list: Vec<Expr<C>>,
@@ -138,6 +142,16 @@ pub enum Expr<C = String> {
     },
 }
 
+/// A value that summarizes the rows of a group.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Aggregate<C = String> {
+    pub function: Summary,
+    /// Whether equal values count only once.
+    pub distinct: bool,
+    /// `None` is for `COUNT(*)`.
+    pub operand: Option<Expr<C>>,
+}
+
 impl<C> Expr<C> {
     /// Calls `visit` with each direct operand, in the order of the statement.
     pub fn for_each_child<'e>(&'e self, visit: &mut dyn FnMut(&'e Expr<C>)) {
@@ -153,6 +167,7 @@ impl<C> Expr<C> {
             Expr::And(terms) | Expr::Or(terms) | Expr::Call(_, terms) => {
                 terms.iter().for_each(visit);
             }
+            Expr::Aggregate(aggregate) => aggregate.operand.iter().for_each(visit),
             Expr::Calculate(first, rest) => {
                 visit(first);
                 rest.iter().for_each(|(_, operand)| visit(operand));
@@ -276,6 +291,7 @@ fn map_call<C, D>(function: Function, arguments: Vec<Expr<C>>, map: Map<C, D>) -
 
 fn map_others<C, D>(expr: Expr<C>, map: Map<C, D>) -> Result<Expr<D>> {
     Ok(match expr {
+        Expr::Aggregate(aggregate) => map_aggregate(*aggregate, map)?,
         Expr::In {
             operand,
             list,
@@ -318,6 +334,14 @@ fn map_others<C, D>(expr: Expr<C>, map: Map<C, D>) -> Result<Expr<D>> {
         },
         _ => unreachable!("the caller takes care of the rest"),
     })
+}
+
+fn map_aggregate<C, D>(aggregate: Aggregate<C>, map: Map<C, D>) -> Result<Expr<D>> {
+    Ok(Expr::Aggregate(Box::new(Aggregate {
+        function: aggregate.function,
+        distinct: aggregate.distinct,
+        operand: aggregate.operand.map(map).transpose()?,
+    })))
 }
 
 type Branches<C> = Vec<(Expr<C>, Expr<C>)>;
@@ -374,6 +398,33 @@ impl Function {
 
     pub fn find(name: &str) -> Option<Function> {
         let mut all = Function::ALL.into_iter();
+        all.find(|function| function.name().eq_ignore_ascii_case(name))
+    }
+}
+
+/// The function of an aggregate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Summary {
+    Count,
+    Max,
+    Min,
+    Sum,
+}
+
+impl Summary {
+    const ALL: [Summary; 4] = [Summary::Count, Summary::Max, Summary::Min, Summary::Sum];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Summary::Count => "COUNT",
+            Summary::Max => "MAX",
+            Summary::Min => "MIN",
+            Summary::Sum => "SUM",
+        }
+    }
+
+    pub fn find(name: &str) -> Option<Summary> {
+        let mut all = Summary::ALL.into_iter();
         all.find(|function| function.name().eq_ignore_ascii_case(name))
     }
 }

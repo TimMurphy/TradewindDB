@@ -323,7 +323,7 @@ fn order_by_finds_its_columns() {
         3
     );
     for (query, expected) in [
-        ("SELECT id FROM t ORDER BY 2", "no column 2"),
+        ("SELECT id FROM t ORDER BY 2", "no column 2 for ORDER BY"),
         ("SELECT id FROM t ORDER BY 0", "no column 0"),
         (
             "SELECT id AS x, name AS x FROM t ORDER BY x",
@@ -346,6 +346,164 @@ fn order_by_finds_its_columns() {
             other => panic!("{query}: {other:?}"),
         }
     }
+}
+
+#[test]
+fn queries_can_summarize() {
+    let file = TempFile::new("groups");
+    let mut db = Database::open(&file.0).unwrap();
+    db.execute("CREATE TABLE ships (port TEXT, crew INTEGER, count INTEGER)")
+        .unwrap();
+    db.execute("INSERT INTO ships VALUES ('Lisbon', 10, 1), ('Porto', 7, 2), (NULL, 3, 3), ('Lisbon', 5, 4), (NULL, NULL, 5)")
+        .unwrap();
+    for (query, expected) in [
+        (
+            "SELECT COUNT(*), COUNT(crew), SUM(crew), MIN(port), MAX(crew) FROM ships",
+            vec!["5 4 25 Lisbon 10"],
+        ),
+        (
+            "SELECT port, COUNT(*) AS n FROM ships GROUP BY port ORDER BY n DESC, port",
+            vec!["NULL 2", "Lisbon 2", "Porto 1"],
+        ),
+        (
+            "SELECT COUNT(*), SUM(crew), MIN(crew) FROM ships WHERE crew > 100",
+            vec!["0 NULL NULL"],
+        ),
+        (
+            "SELECT COUNT(*) FROM ships WHERE crew > 100 GROUP BY port",
+            vec![],
+        ),
+        ("SELECT COUNT(*) FROM ships HAVING COUNT(*) > 5", vec![]),
+        ("SELECT 1 FROM ships HAVING true", vec!["1"]),
+        // Aggregates and keys can be parts of expressions.
+        (
+            "SELECT LOWER(port) || '!', SUM(crew) * 2 + 1 FROM ships GROUP BY port HAVING port IS NOT NULL ORDER BY -SUM(crew)",
+            vec!["lisbon! 31", "porto! 15"],
+        ),
+        (
+            "SELECT crew / 5 + 1 FROM ships WHERE crew > 0 GROUP BY crew / 5 ORDER BY 1",
+            vec!["1", "2", "3"],
+        ),
+        // A chain can go on after a key, and the longest key counts.
+        (
+            "SELECT crew + count + 1, COUNT(*) FROM ships WHERE crew > 5 GROUP BY crew + count ORDER BY 1",
+            vec!["10 1", "12 1"],
+        ),
+        (
+            "SELECT crew - count - COUNT(*) * 2, crew - count - 1 - 3 FROM ships WHERE crew > 5 GROUP BY crew - count, crew - count - 1 ORDER BY 1",
+            vec!["3 1", "7 5"],
+        ),
+        (
+            "SELECT crew > 5 AND count > 1 AND COUNT(*) = 1 FROM ships WHERE crew > 5 GROUP BY crew > 5 AND count > 1 ORDER BY 1",
+            vec!["FALSE", "TRUE"],
+        ),
+        // Keys can be results, by number or by name, but columns come first.
+        (
+            "SELECT LENGTH(port) AS l, COUNT(*) FROM ships GROUP BY l ORDER BY l",
+            vec!["NULL 2", "5 1", "6 2"],
+        ),
+        (
+            "SELECT LENGTH(port), COUNT(*) FROM ships GROUP BY 1 ORDER BY 1",
+            vec!["NULL 2", "5 1", "6 2"],
+        ),
+        (
+            "SELECT COUNT(DISTINCT port), SUM(DISTINCT crew % 5) FROM ships",
+            vec!["2 5"],
+        ),
+        (
+            "SELECT DISTINCT COUNT(*) FROM ships GROUP BY port ORDER BY COUNT(*)",
+            vec!["1", "2"],
+        ),
+        // The names of aggregates aren't reserved.
+        (
+            "SELECT count, MAX(count) FROM ships GROUP BY count ORDER BY count LIMIT 1",
+            vec!["1 1"],
+        ),
+        ("SELECT COUNT(*)", vec!["1"]),
+        // Only the whole sum has to fit.
+        (
+            "SELECT SUM(CASE WHEN crew = 10 THEN 9223372036854775807 ELSE 7 - crew - count END) FROM ships WHERE port IS NOT NULL",
+            vec!["9223372036854775803"],
+        ),
+    ] {
+        let found = rows(&mut db, query).into_iter().map(|row| {
+            row.iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(" ")
+        });
+        assert_eq!(found.collect::<Vec<_>>(), expected, "{query}");
+    }
+    for (query, expected) in [
+        (
+            "SELECT port, COUNT(*) FROM ships",
+            "'port' has to be in GROUP BY",
+        ),
+        (
+            "SELECT * FROM ships GROUP BY port",
+            "'crew' has to be in GROUP BY",
+        ),
+        (
+            "SELECT port FROM ships GROUP BY port ORDER BY crew",
+            "'crew' has to be in GROUP BY",
+        ),
+        (
+            "SELECT port FROM ships GROUP BY port HAVING crew > 1",
+            "'crew' has to be in GROUP BY",
+        ),
+        (
+            "SELECT port FROM ships WHERE COUNT(*) > 1",
+            "COUNT can only be used",
+        ),
+        (
+            "SELECT COUNT(*) FROM ships GROUP BY SUM(crew)",
+            "SUM can only be used",
+        ),
+        (
+            "SELECT COUNT(*) AS n FROM ships GROUP BY n",
+            "GROUP BY can't use 'n'",
+        ),
+        (
+            "SELECT MAX(crew) FROM ships GROUP BY 1",
+            "GROUP BY can't use 'MAX(crew)'",
+        ),
+        (
+            "SELECT SUM(MAX(crew)) FROM ships",
+            "SUM can't contain another aggregate",
+        ),
+        (
+            "SELECT port FROM ships GROUP BY 2",
+            "no column 2 for GROUP BY",
+        ),
+        ("UPDATE ships SET crew = MAX(crew)", "MAX can only be used"),
+        (
+            "INSERT INTO ships (crew) VALUES (COUNT(*))",
+            "COUNT can only be used",
+        ),
+        (
+            "SELECT crew FROM ships LIMIT COUNT(*)",
+            "COUNT can only be used",
+        ),
+    ] {
+        match db.execute(query) {
+            Err(Error::Semantic(reason)) => assert!(reason.contains(expected), "{query}: {reason}"),
+            other => panic!("{query}: {other:?}"),
+        }
+    }
+    assert!(matches!(
+        db.execute("SELECT SUM(port) FROM ships"),
+        Err(Error::Type(_))
+    ));
+    assert!(matches!(
+        db.execute("SELECT 1 FROM ships HAVING COUNT(*)"),
+        Err(Error::Type(_))
+    ));
+    let sum = db.execute("SELECT SUM(9223372036854775807) FROM ships");
+    assert!(matches!(sum, Err(Error::Arithmetic(_))), "{sum:?}");
+    assert!(matches!(
+        db.execute("SELECT SUM(*) FROM ships"),
+        Err(Error::Syntax { .. })
+    ));
 }
 
 #[test]

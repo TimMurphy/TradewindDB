@@ -1,6 +1,6 @@
 use super::ast::{
-    Column, Command, CompareOp, Expr, Function, Item, Operator, OrderBy, Select, Statement,
-    UniqueKey,
+    Aggregate, Column, Command, CompareOp, Expr, Function, Item, Operator, OrderBy, Select,
+    Statement, Summary, UniqueKey,
 };
 use super::lexer::{Token, syntax_error, tokenize};
 use crate::error::Result;
@@ -18,7 +18,7 @@ const RESERVED: &[&str] = &[
 
 /// Words that go on after an expression in a `SELECT`, and so can only be the name
 /// of a column of the result after `AS`.
-const CLAUSES: &[&str] = &["limit", "offset", "order", "where"];
+const CLAUSES: &[&str] = &["group", "having", "limit", "offset", "order", "where"];
 
 /// Parses exactly one command, which may end with a semicolon.
 pub fn parse(sql: &str) -> Result<Command> {
@@ -283,6 +283,15 @@ impl Parser<'_> {
             }
         };
         let filter = self.filter()?;
+        let mut group = Vec::new();
+        if self.accept_word("group") {
+            self.expect_word("by")?;
+            group = self.list(Self::expr)?;
+        }
+        let group_filter = match self.accept_word("having") {
+            true => Some(self.expr()?),
+            false => None,
+        };
         let mut order = Vec::new();
         if self.accept_word("order") {
             self.expect_word("by")?;
@@ -311,6 +320,8 @@ impl Parser<'_> {
             items,
             table,
             filter,
+            group,
+            group_filter,
             order,
             limit,
             offset,
@@ -600,12 +611,32 @@ impl Parser<'_> {
     fn call(&mut self) -> Result<Expr> {
         let position = self.pos;
         let name = self.identifier("an expression")?;
+        if let Some(function) = Summary::find(&name) {
+            return self.aggregate(function);
+        }
         let Some(function) = Function::find(&name) else {
             self.pos = position;
             return Err(self.error(format!("there is no function '{name}'")));
         };
         let arguments = self.parenthesized_list(|p| p.nested(Self::expr))?;
         Ok(Expr::Call(function, arguments))
+    }
+
+    /// Parses what follows the name of an aggregate.
+    fn aggregate(&mut self, function: Summary) -> Result<Expr> {
+        self.expect(&Token::LeftParen)?;
+        let all = function == Summary::Count && self.accept(&Token::Star);
+        let distinct = !all && self.accept_word("distinct");
+        let operand = match all {
+            true => None,
+            false => Some(self.nested(Self::expr)?),
+        };
+        self.expect(&Token::RightParen)?;
+        Ok(Expr::Aggregate(Box::new(Aggregate {
+            function,
+            distinct,
+            operand,
+        })))
     }
 
     /// Parses what follows `CASE`.
@@ -852,6 +883,8 @@ mod tests {
                 ],
                 table: Some("t".into()),
                 filter: None,
+                group: vec![],
+                group_filter: None,
                 order: vec![],
                 limit: None,
                 offset: None,
@@ -871,6 +904,8 @@ mod tests {
                 items: vec![Item::Expr(col("order"), "order".into())],
                 table: Some("t".into()),
                 filter: None,
+                group: vec![],
+                group_filter: None,
                 order: vec![
                     order("order", true),
                     order("by", false),

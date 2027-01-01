@@ -62,7 +62,7 @@ Each open `Database` uses about a dozen files, which counts towards the system's
 - `CREATE [UNIQUE] INDEX name ON t (column, ...)`, also for a table that has rows. Others can read and change the table meanwhile. This can't be part of a transaction. With `UNIQUE`, it fails if two rows have the same values, unless one of these is `NULL`.
 - `DROP INDEX name`. The indexes of keys have no name, and stay.
 - `INSERT INTO t [(columns)] VALUES (...), (...)`
-- `SELECT [DISTINCT] expression [[AS] name], ... [FROM t] [WHERE condition] [ORDER BY expression [DESC], ...] [LIMIT number] [OFFSET number]`, where `*` stands for all columns
+- `SELECT [DISTINCT] expression [[AS] name], ... [FROM t] [WHERE condition] [GROUP BY expression, ...] [HAVING condition] [ORDER BY expression [DESC], ...] [LIMIT number] [OFFSET number]`, where `*` stands for all columns
 - `UPDATE t SET column = value, ... [WHERE condition]`
 - `DELETE FROM t [WHERE condition]`
 - `BEGIN`, `COMMIT` and `ROLLBACK`. Any error during a transaction undoes it, and only `ROLLBACK` is accepted after that.
@@ -76,6 +76,7 @@ Expressions can use:
 - `AND`, `OR`, `NOT` and parentheses
 - `CASE WHEN ... THEN ... ELSE ... END`
 - `ABS`, `COALESCE`, `LENGTH`, `LOWER`, `SUBSTR(text, start, length)` and `UPPER`
+- `COUNT(*)`, and `COUNT`, `SUM`, `MIN` and `MAX` of an expression or of `DISTINCT` and one, in the result, `HAVING` and `ORDER BY` of a `SELECT`. They leave out `NULL`.
 
 ### Finding rows
 

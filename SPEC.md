@@ -186,6 +186,8 @@ Queries on one table can calculate, sort, limit and summarize.
 - `||` joins texts. `LENGTH`, `LOWER`, `UPPER`, `SUBSTR`, `ABS` and `COALESCE` are the first functions. `LOWER` and `UPPER` only change ASCII letters. Lengths and places in a text count characters, and the first has the number 1.
 - `[NOT] IN (expr, ...)`, `[NOT] BETWEEN`, `[NOT] LIKE` with `%` and `_`, and `CASE`. `LIKE` is case-sensitive. `ESCAPE` names a character that makes the next one in the pattern stand for itself. There is none by default.
 - Aggregates: `COUNT(*)`, and `COUNT`, `SUM`, `MIN` and `MAX` of an expression, each optionally with `DISTINCT`. They leave out `NULL`. Without `GROUP BY`, they give one row, even for no rows at all. Then `COUNT` is 0 and the others are `NULL`. `AVG` comes with the types of milestone 9.
+- The sum of a `SUM` fails with `Arithmetic` only if the whole of it doesn't fit, whatever the order of the rows.
+- `GROUP BY` can use names and numbers of result columns too. Unlike in `ORDER BY`, a name means the column of the table first, as in PostgreSQL.
 - A column outside an aggregate has to be in the `GROUP BY`. `NULL`s make one group, and count as the same for `DISTINCT`.
 - `ORDER BY` can use names and numbers of result columns, and columns that aren't in the result. A name by itself means the column of the result, if there is one. With `GROUP BY`, the same rule applies to these as to the result, and with `DISTINCT`, only expressions of the result can be used. `NULL` comes first, or last with `DESC`, which is the order of the indexes.
 - These expressions also work in `UPDATE`, `DELETE` and the values of an `INSERT`, except for aggregates.
@@ -204,7 +206,7 @@ Queries on one table can calculate, sort, limit and summarize.
 
 1. The chain of steps, arithmetic, functions and names for result columns. Done.
 2. `ORDER BY`, `LIMIT`, `OFFSET` and `DISTINCT`. Done.
-3. Aggregates, `GROUP BY` and `HAVING`.
+3. Aggregates, `GROUP BY` and `HAVING`. Done.
 4. Temporary files.
 5. Indexes for sorting, `IN`, `IS NULL` and `OR`.
 6. Tests that compare random queries with a simple model, disk errors and killed programs with temporary files, and measurements.
@@ -467,3 +469,4 @@ None at the moment.
 | 2027-01-01 | Confirmed milestones 6 to 12. |
 | 2027-01-01 | Added arithmetic, functions, `CASE`, `IN`, `BETWEEN`, `LIKE`, names for result columns, and `SELECT` without a table. |
 | 2027-01-01 | Added `ORDER BY`, `LIMIT`, `OFFSET` and `DISTINCT`. |
+| 2027-01-01 | Added aggregates, `GROUP BY` and `HAVING`. `GROUP BY` can use names and numbers of result columns. |

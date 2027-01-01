@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 
 use crate::error::{Error, Result};
-use crate::sql::ast::{CompareOp, Expr, Function, Operator};
+use crate::sql::ast::{Aggregate, CompareOp, Expr, Function, Operator, Summary};
 use crate::value::{DataType, Value};
 
 /// An expression's type, or `None` if it is always `NULL`.
@@ -12,7 +12,33 @@ pub type ExprType = Option<DataType>;
 
 /// Resolves the column names in an expression with `resolve`, which returns a
 /// column's index and type, and checks that every operand's type is right.
+/// Aggregates aren't allowed.
 pub fn bind(
+    expr: Expr,
+    resolve: &dyn Fn(&str) -> Result<(usize, DataType)>,
+) -> Result<(Expr<usize>, ExprType)> {
+    let (expr, data_type) = bind_with_aggregates(expr, resolve)?;
+    match find_aggregate(&expr) {
+        None => Ok((expr, data_type)),
+        Some(aggregate) => Err(Error::Semantic(format!(
+            "{} can only be used in the result, HAVING and ORDER BY of a query",
+            aggregate.function.name()
+        ))),
+    }
+}
+
+/// The first aggregate in an expression.
+pub fn find_aggregate(expr: &Expr<usize>) -> Option<&Aggregate<usize>> {
+    if let Expr::Aggregate(aggregate) = expr {
+        return Some(aggregate);
+    }
+    let mut found = None;
+    expr.for_each_child(&mut |operand| found = found.or_else(|| find_aggregate(operand)));
+    found
+}
+
+/// Like [`bind`], but allows aggregates.
+pub fn bind_with_aggregates(
     expr: Expr,
     resolve: &dyn Fn(&str) -> Result<(usize, DataType)>,
 ) -> Result<(Expr<usize>, ExprType)> {
@@ -26,7 +52,7 @@ pub fn bind(
             Ok(index)
         },
         &mut |operand| {
-            let (operand, data_type) = bind(operand, resolve)?;
+            let (operand, data_type) = bind_with_aggregates(operand, resolve)?;
             types.push(data_type);
             Ok(operand)
         },
@@ -89,6 +115,7 @@ fn type_of(expr: &Expr<usize>, types: &[ExprType]) -> Result<ExprType> {
             Some(data_type)
         }
         Expr::Call(function, _) => type_of_call(*function, types)?,
+        Expr::Aggregate(aggregate) => type_of_aggregate(aggregate, types)?,
         Expr::Like { escape, .. } => {
             all(&types[..2], DataType::Text, "LIKE")?;
             if escape.is_some() {
@@ -113,6 +140,24 @@ fn type_of(expr: &Expr<usize>, types: &[ExprType]) -> Result<ExprType> {
             }
             common
         }
+    })
+}
+
+fn type_of_aggregate(aggregate: &Aggregate<usize>, types: &[ExprType]) -> Result<ExprType> {
+    let name = aggregate.function.name();
+    if let Some(inner) = aggregate.operand.as_ref().and_then(find_aggregate) {
+        return Err(Error::Semantic(format!(
+            "{name} can't contain another aggregate, but found {}",
+            inner.function.name()
+        )));
+    }
+    Ok(match aggregate.function {
+        Summary::Count => Some(DataType::Integer),
+        Summary::Sum => {
+            check_type(types[0], DataType::Integer, name)?;
+            Some(DataType::Integer)
+        }
+        Summary::Min | Summary::Max => types[0],
     })
 }
 
@@ -168,7 +213,7 @@ pub fn bind_as(
     Ok(expr)
 }
 
-fn check_type(actual: ExprType, expected: DataType, user: &str) -> Result<()> {
+pub fn check_type(actual: ExprType, expected: DataType, user: &str) -> Result<()> {
     match actual {
         Some(actual) if actual != expected => Err(Error::Type(format!(
             "{user} needs {expected}, but was given {actual}"
@@ -201,7 +246,7 @@ fn unify(common: &mut ExprType, other: ExprType, what: &str) -> Result<()> {
 
 /// Whether an expression has the same value for every row.
 pub fn is_constant(expr: &Expr<usize>) -> bool {
-    let mut constant = !matches!(expr, Expr::Column(_));
+    let mut constant = !matches!(expr, Expr::Column(_) | Expr::Aggregate(_));
     expr.for_each_child(&mut |operand| constant = constant && is_constant(operand));
     constant
 }
