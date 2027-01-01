@@ -102,6 +102,8 @@ struct State {
     folders: HashMap<u64, HashMap<FileId, Vec<u8>>>,
     /// What to do just before a lock is taken.
     interruption: Option<(Lock, Box<dyn FnOnce() + Send>)>,
+    /// What to do the next time that a session sleeps.
+    during_sleep: Option<Box<dyn FnOnce() + Send>>,
     /// The time, if there is no schedule that has one.
     clock: Duration,
     /// The last number given to a program or a handle.
@@ -335,6 +337,11 @@ impl SimDisk {
     /// waits for this lock, just before it gets it.
     pub fn interrupt(&self, lock: Lock, action: impl FnOnce() + Send + 'static) {
         self.state().interruption = Some((lock, Box::new(action)));
+    }
+
+    /// Runs something the next time that any session sleeps.
+    pub fn during_sleep(&self, action: impl FnOnce() + Send + 'static) {
+        self.state().during_sleep = Some(Box::new(action));
     }
 
     /// The name of a lock in the folder that is open.
@@ -869,6 +876,10 @@ impl Disk for SimDisk {
     }
 
     fn sleep(&mut self, time: Duration) {
+        let action = self.state().during_sleep.take();
+        if let Some(action) = action {
+            action();
+        }
         match &self.task {
             Some(task) => task.sleep(time),
             None => self.state().clock += time,
