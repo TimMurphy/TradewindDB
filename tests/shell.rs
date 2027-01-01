@@ -240,6 +240,27 @@ fn databases_are_copied_and_compacted() {
 }
 
 #[test]
+fn a_dump_is_a_script() {
+    let (file, copy) = (TempFile::new("dump"), TempFile::new("from a dump"));
+    let (output, errors, success) = shell(
+        &file.0,
+        "CREATE TABLE t (id INTEGER GENERATED ALWAYS AS IDENTITY, text TEXT);
+         INSERT INTO t (text) VALUES ('a;
+.quit
+''b\u{1b}');",
+    );
+    assert!(success, "{output}{errors}");
+    let (sql, errors, success) = shell(&file.0, ".dump\n");
+    assert!(success, "{errors}");
+    assert!(sql.contains("\n.quit\n''b\u{1b}');"), "{sql}");
+    let (_, errors, success) = shell(&copy.0, &sql);
+    assert!(success, "{errors}");
+    assert_eq!(shell(&copy.0, ".dump\n").0, sql);
+    let (_, errors, success) = shell(&file.0, "BEGIN;\n.dump\n");
+    assert!(errors.contains("transaction") && !success, "{errors}");
+}
+
+#[test]
 fn damage_is_shown() {
     let file = TempFile::new("check");
     let script = format!("{CREATE}{}.check\n", insert(100));

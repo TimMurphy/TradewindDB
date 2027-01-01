@@ -426,6 +426,9 @@ pub struct Rules {
     pub keys: Vec<UniqueKey>,
     pub checks: Vec<NewCheck>,
     pub foreign_keys: Vec<NewForeignKey>,
+    /// The one before the first number that is assigned automatically, if the statement says
+    /// which that is.
+    pub last_number: Option<i64>,
 }
 
 /// A foreign key in a statement.
@@ -619,6 +622,13 @@ impl Expr {
 }
 
 impl<C> Expr<C> {
+    /// Whether it depends on the current time, outside of queries in it.
+    pub fn uses_time(&self) -> bool {
+        let mut found = matches!(self, Expr::Now(_));
+        self.for_each_child(&mut |child| found = found || child.uses_time());
+        found
+    }
+
     /// Calls `visit` with each direct operand, in the order of the statement.
     pub fn for_each_child<'e>(&'e self, visit: &mut dyn FnMut(&'e Expr<C>)) {
         match self {

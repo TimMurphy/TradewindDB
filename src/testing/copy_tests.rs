@@ -10,11 +10,11 @@ use crate::changes::tests::check_indexes;
 use crate::storage::disk::FileId;
 use crate::{Database, Error, QueryResult, Value};
 
-fn open(disk: &SimDisk) -> Database {
+pub fn open(disk: &SimDisk) -> Database {
     Database::open_on(Box::new(disk.clone())).unwrap()
 }
 
-fn rows(db: &mut Database, sql: &str) -> Vec<Vec<Value>> {
+pub fn rows(db: &mut Database, sql: &str) -> Vec<Vec<Value>> {
     match db.execute(sql).unwrap() {
         QueryResult::Rows { rows, .. } => rows,
         other => panic!("{other:?}"),
@@ -22,7 +22,7 @@ fn rows(db: &mut Database, sql: &str) -> Vec<Vec<Value>> {
 }
 
 /// A database of which most has been deleted.
-fn sample() -> SimDisk {
+pub fn sample() -> SimDisk {
     let disk = SimDisk::new();
     let mut db = open(&disk);
     let names: Vec<_> = (0..400)
@@ -50,7 +50,7 @@ fn sample() -> SimDisk {
     disk
 }
 
-const ALL: [&str; 4] = [
+pub const ALL: [&str; 4] = [
     "SELECT * FROM a ORDER BY id",
     "SELECT * FROM b ORDER BY a",
     "SELECT * FROM v ORDER BY name",

@@ -30,6 +30,7 @@ mod changes;
 mod check;
 mod combine;
 mod decimal;
+mod dump;
 mod error;
 mod exec;
 mod expr;
@@ -789,6 +790,21 @@ impl Database {
         if result.is_err() {
             let _ = std::fs::remove_file(path);
         }
+        result
+    }
+
+    /// Writes the database as it is at the moment as SQL statements, which make the same
+    /// one in an empty database. Others can go on using it.
+    ///
+    /// If it is damaged, this writes as much as can be read, and returns what is wrong with
+    /// the rest. That is added to the end of the statements as comments, too.
+    pub fn dump(&mut self, mut output: impl Write) -> Result<Vec<Problem>> {
+        self.prepare_outside("a database can't be dumped in a transaction")?;
+        let result = self.begin();
+        let result = result
+            .and_then(|()| dump::dump(&mut self.pager, &self.catalog, &mut output))
+            .and_then(|problems| Ok(output.flush().map(|()| problems)?));
+        self.pager.end();
         result
     }
 

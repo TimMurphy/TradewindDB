@@ -45,7 +45,7 @@ impl fmt::Display for Problem {
 /// for the same entries, in any order. That they are by chance is as good as
 /// impossible.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-struct Sum {
+pub struct Sum {
     count: u64,
     hashes: u64,
 }
@@ -59,10 +59,10 @@ impl Sum {
 
 /// What has been found so far.
 #[derive(Default)]
-struct Problems(RefCell<Vec<Problem>>);
+pub struct Problems(RefCell<Vec<Problem>>);
 
 impl Problems {
-    fn add(&self, table: Option<&Table>, index: Option<&Index>, message: String) {
+    pub fn add(&self, table: Option<&Table>, index: Option<&Index>, message: String) {
         let mut problems = self.0.borrow_mut();
         if problems.len() > MOST {
             return;
@@ -80,6 +80,10 @@ impl Problems {
             is_harmless: false,
         });
     }
+
+    pub fn into_inner(self) -> Vec<Problem> {
+        self.0.into_inner()
+    }
 }
 
 /// What a message calls an index.
@@ -96,7 +100,7 @@ fn describe(table: &Table, index: &Index) -> String {
 }
 
 /// Returns what was read, or reports that it couldn't be and returns `None`.
-fn or_report<T>(result: Result<T>, report: &dyn Fn(String)) -> Result<Option<T>> {
+pub fn or_report<T>(result: Result<T>, report: &dyn Fn(String)) -> Result<Option<T>> {
     match result {
         Ok(value) => Ok(Some(value)),
         Err(Error::Corrupt(message)) => {
@@ -145,7 +149,7 @@ pub fn check(pager: &mut Pager, catalog: &Catalog) -> Result<Vec<Problem>> {
         }
     }
     let lost = pages.finish(pager, &|message| problems.add(None, None, message))?;
-    let mut problems = problems.0.into_inner();
+    let mut problems = problems.into_inner();
     if let Some((count, first)) = lost {
         problems.push(Problem {
             table: None,
@@ -161,7 +165,7 @@ pub fn check(pager: &mut Pager, catalog: &Catalog) -> Result<Vec<Problem>> {
 }
 
 /// Reads a whole row, with its large values.
-fn read_row(
+pub fn read_row(
     pager: &mut Pager,
     table: &Table,
     cell: &[u8],
