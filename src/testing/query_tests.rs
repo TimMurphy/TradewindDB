@@ -494,6 +494,58 @@ fn random_query(rows: &[Row], random: &mut Random) -> (String, Vec<Row>, bool) {
     (sql, result, true)
 }
 
+/// Replaces numbers and texts in a query by parameters. In `ORDER BY`, numbers
+/// stand for columns, so they stay.
+fn with_parameters(sql: &str, numbered: bool) -> (String, Vec<Value>) {
+    let (mut result, mut values) = (String::new(), Vec::new());
+    let (body, order) = sql.split_once(" ORDER BY ").unwrap_or((sql, ""));
+    let (order, limit) = order.split_once(" LIMIT ").unwrap_or((order, ""));
+    let mut replace = |part: &str| {
+        let mut rest = part;
+        while let Some(c) = rest.chars().next() {
+            let is_text = c == '\'';
+            let length = match c {
+                '\'' => 2 + rest[1..].find('\'').unwrap(),
+                '0'..='9' => rest.bytes().take_while(u8::is_ascii_digit).count(),
+                _ => {
+                    result.push(c);
+                    rest = &rest[c.len_utf8()..];
+                    continue;
+                }
+            };
+            let (token, after) = rest.split_at(length);
+            rest = after;
+            let value = match is_text {
+                true => Value::Text(token.trim_matches('\'').into()),
+                false => Value::Integer(token.parse().unwrap()),
+            };
+            let place = values.iter().position(|other| numbered && *other == value);
+            let place = place.unwrap_or_else(|| {
+                values.push(value);
+                values.len() - 1
+            });
+            result.push('?');
+            if numbered {
+                result += &(place + 1).to_string();
+            }
+        }
+    };
+    replace(body);
+    if !order.is_empty() {
+        replace(" ORDER BY ");
+        let marked = order.replace(|c: char| c.is_ascii_digit(), "#");
+        replace(&marked);
+    }
+    if !limit.is_empty() {
+        replace(" LIMIT ");
+        replace(limit);
+    }
+    for digit in order.chars().filter(char::is_ascii_digit) {
+        result = result.replacen('#', &digit.to_string(), 1);
+    }
+    (result, values)
+}
+
 fn compare_rows(a: &Row, b: &Row) -> Ordering {
     let orders = a.iter().zip(b).map(|(a, b)| order(a, b));
     orders.fold(Ordering::Equal, Ordering::then)
@@ -501,7 +553,7 @@ fn compare_rows(a: &Row, b: &Row) -> Ordering {
 
 #[test]
 fn queries_agree_with_a_simple_model() {
-    let (mut found, mut with_files, mut empty) = (0, 0, 0);
+    let (mut found, mut with_files, mut empty, mut parameters) = (0, 0, 0, 0);
     for seed in 0..150 {
         let mut random = Random::new(seed);
         let disk = SimDisk::new();
@@ -546,8 +598,17 @@ fn queries_agree_with_a_simple_model() {
                     .set_memory([1, 1000, 1 << 24][random.below(3) as usize]);
                 let (sql, expected, is_sorted) = random_query(&rows, &mut random);
                 let before = disk.temporary_blocks();
-                let mut result = match db.execute(&sql) {
-                    Ok(QueryResult::Rows { rows, .. }) => rows,
+                let (with_parameters, values) = with_parameters(&sql, random.below(2) == 0);
+                parameters += values.len();
+                let other = db.execute_with(&with_parameters, &values);
+                let mut result = match (db.execute(&sql), other) {
+                    (
+                        Ok(QueryResult::Rows { rows, .. }),
+                        Ok(QueryResult::Rows { rows: other, .. }),
+                    ) => {
+                        assert!(rows == other, "seed {seed}: {with_parameters} {values:?}");
+                        rows
+                    }
                     other => panic!("seed {seed}: {sql}: {other:?}"),
                 };
                 if !is_sorted {
@@ -565,7 +626,7 @@ fn queries_agree_with_a_simple_model() {
         }
     }
     assert!(
-        found > 120_000 && with_files > 5000 && empty < 6000,
-        "{found}, {with_files}, {empty}"
+        found > 120_000 && with_files > 5000 && empty < 6000 && parameters > 50_000,
+        "{found}, {with_files}, {empty}, {parameters}"
     );
 }

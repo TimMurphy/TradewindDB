@@ -79,6 +79,7 @@ fn type_of(expr: &Expr<usize>, types: &[ExprType]) -> Result<ExprType> {
     let boolean = Some(DataType::Boolean);
     Ok(match expr {
         Expr::Literal(value) => value.data_type(),
+        Expr::Parameter(_) => unreachable!("values have taken their place"),
         Expr::Column(_) => unreachable!("only the table knows its type"),
         Expr::Negate(_) => {
             all(types, DataType::Integer, "'-'")?;

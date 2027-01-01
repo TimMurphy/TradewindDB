@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use tradewinddb::{Database, Error, QueryResult, Value};
+use tradewinddb::{Database, Error, Prepared, QueryResult, Value};
 
 /// A path for a test's database, deleted when dropped.
 struct TempFile(PathBuf);
@@ -1450,4 +1450,164 @@ fn a_pipe_in_the_lock_folder_is_refused() {
     assert_eq!(receiver.recv_timeout(Duration::from_secs(20)), Ok(true));
     assert!(pipe.exists());
     std::fs::remove_dir_all(file.lock_folder()).unwrap();
+}
+
+#[test]
+fn values_can_be_given_as_parameters() {
+    let file = TempFile::new("parameters");
+    let mut db = file.open();
+    db.execute("CREATE TABLE t (a INTEGER PRIMARY KEY, b TEXT, c BOOLEAN)")
+        .unwrap();
+    let nasty = "'); DROP TABLE t; -- ?1 \0 \u{202e}";
+    let insert = "INSERT INTO t VALUES (?, ?, ?), (?, ?, ?)";
+    let values = [
+        int(1),
+        text(nasty),
+        Value::Boolean(true),
+        int(i64::MIN),
+        Value::Null,
+        Value::Null,
+    ];
+    let result = db.execute_with(insert, &values).unwrap();
+    assert_eq!(result, QueryResult::Inserted(2));
+
+    let mut select = |sql: &str, values: &[Value]| match db.execute_with(sql, values) {
+        Ok(QueryResult::Rows { columns, rows }) => (columns, rows),
+        other => panic!("{sql}: {other:?}"),
+    };
+    let (columns, rows) = select(
+        "SELECT a, b, ?1 || b, ?02 FROM t WHERE b = ?1",
+        &[text(nasty), Value::Null],
+    );
+    assert_eq!(columns, ["a", "b", "?1 || b", "?02"]);
+    let twice = text(&nasty.repeat(2));
+    assert_eq!(rows, [[int(1), text(nasty), twice, Value::Null]]);
+
+    // Every clause can have them, and NULL is equal to nothing.
+    let sql = "SELECT b IS NULL, COUNT(*) + ? FROM t WHERE a IN (?, ?) OR b LIKE ? \
+               GROUP BY b IS NULL HAVING COUNT(*) > ? ORDER BY COUNT(*) * ?, 1 LIMIT ? OFFSET ?";
+    let values = [10, 1, i64::MIN].map(int).into_iter();
+    let values = values.chain([text("%"), int(0), int(1), int(1), int(1)]);
+    let (_, rows) = select(sql, &values.collect::<Vec<_>>());
+    assert_eq!(rows, [[Value::Boolean(true), int(11)]]);
+    assert!(
+        select("SELECT a FROM t WHERE a = ?", &[Value::Null])
+            .1
+            .is_empty()
+    );
+
+    let result = db.execute_with("UPDATE t SET b = ? WHERE a = ?", &[text("x"), int(1)]);
+    assert_eq!(result.unwrap(), QueryResult::Updated(1));
+    let result = db.execute_with("DELETE FROM t WHERE b = ?", &[text("x")]);
+    assert_eq!(result.unwrap(), QueryResult::Deleted(1));
+
+    for (sql, values, message) in [
+        (
+            "SELECT ?",
+            &[][..],
+            "the statement has 1 parameter, but the number of values given is 0",
+        ),
+        (
+            "SELECT ?2",
+            &[int(1)],
+            "the statement has 2 parameters, but the number of values given is 1",
+        ),
+        (
+            "BEGIN",
+            &[int(1)],
+            "the statement has 0 parameters, but the number of values given is 1",
+        ),
+        (
+            "SELECT a FROM t WHERE a = ?",
+            &[text("1")],
+            "type error: INTEGER can't be compared with TEXT",
+        ),
+        (
+            "INSERT INTO t (a) VALUES (?)",
+            &[text("1")],
+            "type error: column 'a' needs INTEGER, but was given TEXT",
+        ),
+        (
+            "SELECT a FROM t LIMIT ?",
+            &[int(-1)],
+            "LIMIT can't be negative",
+        ),
+    ] {
+        let error = db.execute_with(sql, values).unwrap_err();
+        assert_eq!(error.to_string(), message, "{sql}");
+        assert!(!db.in_transaction());
+    }
+}
+
+#[test]
+fn prepared_statements_can_run_many_times() {
+    let (file, other) = (TempFile::new("prepared"), TempFile::new("prepared-2"));
+    let (mut db, mut other) = (file.open(), other.open());
+    let insert = Prepared::new("INSERT INTO t VALUES (?, ?);").unwrap();
+    let select = Prepared::new("SELECT * FROM t WHERE a >= ?").unwrap();
+    assert_eq!((insert.parameters(), select.parameters()), (2, 1));
+    assert!(matches!(
+        Prepared::new("SELEC 1"),
+        Err(Error::Syntax { .. })
+    ));
+    assert!(matches!(
+        db.execute_with(&select, &[int(1)]),
+        Err(Error::Semantic(_))
+    ));
+
+    for db in [&mut db, &mut other] {
+        db.execute("CREATE TABLE t (a INTEGER, b TEXT)").unwrap();
+        for i in 0..5 {
+            db.execute_with(&insert, &[int(i), text("x")]).unwrap();
+        }
+        let result = db.execute_with(&select, &[int(4)]).unwrap();
+        let QueryResult::Rows { rows, .. } = result else {
+            panic!("{result:?}");
+        };
+        assert_eq!(rows, [[int(4), text("x")]]);
+    }
+
+    // Also if another session has changed the definitions, or in a transaction.
+    file.open()
+        .execute("CREATE UNIQUE INDEX i ON t (a)")
+        .unwrap();
+    assert!(matches!(
+        db.execute_with(&insert, &[int(4), Value::Null]),
+        Err(Error::Constraint(_))
+    ));
+    let run = |db: &mut Database, sql: &str| {
+        let prepared = Prepared::new(sql).unwrap();
+        db.execute_with(&prepared, &[])
+    };
+    run(&mut db, "BEGIN").unwrap();
+    db.execute_with(&insert, &[int(5), Value::Null]).unwrap();
+    assert!(db.execute_with(&insert, &[int(6)]).is_err());
+    assert!(matches!(
+        db.execute_with(&select, &[int(0)]),
+        Err(Error::Aborted)
+    ));
+    assert_eq!(run(&mut db, "ROLLBACK").unwrap(), QueryResult::RolledBack);
+    assert_eq!(rows(&mut db, "SELECT COUNT(*) FROM t"), [[int(5)]]);
+}
+
+#[test]
+fn threads_can_share_a_prepared_statement() {
+    let file = TempFile::new("shared-prepared");
+    let mut db = file.open();
+    db.execute("CREATE TABLE t (a INTEGER)").unwrap();
+    db.execute("INSERT INTO t VALUES (0)").unwrap();
+    // These conflict, and are run again with the same values.
+    let update = Prepared::new("UPDATE t SET a = a + ?").unwrap();
+    std::thread::scope(|scope| {
+        for step in 1..=4 {
+            let (file, update) = (&file, &update);
+            scope.spawn(move || {
+                let mut db = file.open();
+                for _ in 0..25 {
+                    db.execute_with(update, &[int(step)]).unwrap();
+                }
+            });
+        }
+    });
+    assert_eq!(rows(&mut db, "SELECT a FROM t"), [[int(250)]]);
 }

@@ -220,7 +220,10 @@ Measured on one Linux computer with an NVMe disk. With a million rows of about 8
 The library is safe and quick to use from a program.
 
 - **Parameters:** `?` and `?1` stand for values that the program passes along with the SQL, so that it never has to put them into the text itself. This is the protection against SQL injection.
-- **Prepared statements:** a statement is parsed once and run many times. It is prepared again by itself if the definitions of tables have changed.
+  - Each `?` is the next value, and `?1` is the first, which can be used several times. A statement uses one kind or the other, and up to 65,535 parameters. The number of values has to fit exactly.
+  - They can be wherever a value can, but not by themselves in `ORDER BY` and `GROUP BY`. There, a number in the SQL stands for a column of the result, which a parameter can't.
+  - Their types are checked when the statement runs, as strictly as those of literals.
+- **Prepared statements:** a statement is parsed once and run many times. `Prepared` doesn't belong to a database, so threads can share one. Names are looked up, and the indexes chosen, each time it runs. So it always fits the definitions of the tables, and the choice goes by the actual values.
 - **Reading rows one at a time:** a query doesn't have to hold its whole result in memory. Its snapshot lasts until the last row has been read or the query is dropped. `execute` stays for results that fit.
 - **Getting values out:** conversions between `Value` and Rust's own types, and access to a row's values by column name.
 - **Several statements at once:** a function runs a script, and stops at the first error.
@@ -232,7 +235,7 @@ The library is safe and quick to use from a program.
 
 ### Steps
 
-1. Parameters and prepared statements.
+1. Parameters and prepared statements. Done.
 2. Rows one at a time, conversions, and interrupting.
 3. `RETURNING`, scripts, and transactions as a closure.
 4. `EXPLAIN` and the shell.
@@ -477,3 +480,4 @@ None at the moment.
 | 2027-01-01 | Sorting, grouping and `DISTINCT` use temporary files for what doesn't fit in 16 MiB. What doesn't fit in a hash table is divided by its hash, rather than sorted. The lock folder has a new version number. |
 | 2027-01-01 | Indexes help with `IN`, `IS NULL`, `OR`, `MIN`, `MAX`, and with `ORDER BY` if there is a `LIMIT`. Without one, rows are always sorted, which is faster. |
 | 2027-01-01 | Milestone 6 is done. |
+| 2027-01-01 | Added parameters and prepared statements. Names and indexes are looked up at each run, so nothing has to be prepared again when tables change. |

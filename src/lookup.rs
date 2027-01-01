@@ -500,7 +500,7 @@ mod tests {
     use crate::catalog::Build;
     use crate::changes::TableId;
     use crate::sql::ast::{Column, Command, Statement};
-    use crate::sql::parse;
+    use crate::sql::parse_command;
     use crate::value::DataType;
 
     /// A table with the integers `a` to `d`, and an index for each list of
@@ -524,7 +524,7 @@ mod tests {
 
     fn condition(table: &Table, sql: &str) -> Expr<usize> {
         let sql = format!("SELECT * FROM t WHERE {sql}");
-        let Ok(Command::Statement(Statement::Select(select))) = parse(&sql) else {
+        let Ok(Command::Statement(Statement::Select(select))) = parse_command(&sql) else {
             unreachable!()
         };
         expr::bind(select.filter.unwrap(), &|name| table.resolve(name))

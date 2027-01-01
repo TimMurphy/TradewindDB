@@ -2,6 +2,9 @@ use std::fmt;
 
 use crate::error::{Error, Result};
 
+/// How many parameters a statement can have.
+pub const MAX_PARAMETERS: usize = 65_535;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Token {
     /// A keyword or identifier, in lower case.
@@ -10,6 +13,8 @@ pub enum Token {
     /// range.
     Integer(u64),
     Text(String),
+    /// `?`, or `?` and a number.
+    Parameter(Option<usize>),
     LeftParen,
     RightParen,
     Comma,
@@ -35,6 +40,8 @@ impl fmt::Display for Token {
             Token::Word(w) => return write!(f, "'{w}'"),
             Token::Integer(i) => return write!(f, "'{i}'"),
             Token::Text(_) => "a string",
+            Token::Parameter(None) => "'?'",
+            Token::Parameter(Some(number)) => return write!(f, "'?{number}'"),
             Token::LeftParen => "'('",
             Token::RightParen => "')'",
             Token::Comma => "','",
@@ -103,6 +110,7 @@ pub fn tokenize(sql: &str) -> Result<Vec<(Token, usize)>> {
             (b'>', Some(b'=')) => (Token::GreaterEq, 2),
             (b'>', _) => (Token::Greater, 1),
             (b'\'', _) => string(sql, start)?,
+            (b'?', _) => parameter(sql, start)?,
             _ if is_word_byte(byte) => {
                 let length = bytes[start..]
                     .iter()
@@ -142,6 +150,28 @@ fn word_or_integer(sql: &str, start: usize, word: &str) -> Result<Token> {
     word.parse()
         .map(Token::Integer)
         .map_err(|_| syntax_error(sql, start, format!("integer {word} is out of range")))
+}
+
+/// Reads the parameter whose question mark is at `start`. Returns the token and
+/// its length in the source.
+fn parameter(sql: &str, start: usize) -> Result<(Token, usize)> {
+    let rest = &sql.as_bytes()[start + 1..];
+    let length = rest.iter().take_while(|b| is_word_byte(**b)).count();
+    if length == 0 {
+        return Ok((Token::Parameter(None), 1));
+    }
+    let number = &sql[start + 1..start + 1 + length];
+    let is_number = number.bytes().all(|b| b.is_ascii_digit());
+    match number.parse() {
+        Ok(number @ 1..=MAX_PARAMETERS) if is_number => {
+            Ok((Token::Parameter(Some(number)), 1 + length))
+        }
+        _ => Err(syntax_error(
+            sql,
+            start,
+            format!("a parameter is '?', or '?1' to '?{MAX_PARAMETERS}', but found '?{number}'"),
+        )),
+    }
 }
 
 /// Reads the string literal whose opening quote is at `start`. Returns the

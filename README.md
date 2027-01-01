@@ -42,6 +42,18 @@ let mut db = Database::open("ports.tradewind")?;
 let result = db.execute("SELECT name FROM ports WHERE depth > 10")?;
 ```
 
+Never put values that come from outside your program into the SQL text. Use parameters for them, which are never taken for SQL. To run a statement many times, parse it only once with `Prepared`:
+
+```rust
+use tradewinddb::{Prepared, Value};
+
+let insert = Prepared::new("INSERT INTO ports VALUES (?, ?)")?;
+db.execute_with(&insert, &[Value::Text(name), Value::Integer(depth)])?;
+db.execute_with("DELETE FROM ports WHERE name = ?", &[Value::Text(old_name)])?;
+```
+
+With `?1`, `?2` and so on instead of `?`, a value can be used more than once.
+
 ## Several programs and threads
 
 Any number of programs can have a database open at once. So can threads of one program, if each calls `Database::open` for itself.
@@ -70,6 +82,7 @@ Each open `Database` uses about a dozen files, which counts towards the system's
 Expressions can use:
 
 - column names, numbers, texts in single quotes, `TRUE`, `FALSE` and `NULL`
+- `?` or `?1` for values that a program gives along with the SQL
 - `+`, `-`, `*`, `/` and `%` on integers. Division drops the remainder. A division by zero, or a result that is too large, is an error.
 - `||` to join texts
 - `=`, `<>`, `<`, `<=`, `>`, `>=`, `IS [NOT] NULL`, `[NOT] IN (...)`, `[NOT] BETWEEN ... AND ...`, and `[NOT] LIKE`, in which `%` stands for any characters and `_` for one
@@ -107,6 +120,7 @@ To back up a database, copy it while no program has it open and there are no log
 
 - `src/lib.rs`: the library's API, and running statements and transactions
 - `src/sql/`: turns SQL text into a syntax tree
+- `src/prepared.rs`: prepared statements and parameters
 - `src/exec.rs`, `query.rs`, `expr.rs`, `lookup.rs`, `build.rs`, `catalog.rs` and `changes.rs`: run statements, evaluate conditions, choose and build indexes, and keep track of tables and of what a transaction has changed
 - `src/storage/`: pages, B+trees, the write-ahead logs, and the locks that sessions share
 - `src/bin/tradewind.rs`: the shell

@@ -31,6 +31,7 @@ mod exec;
 mod expr;
 mod group;
 mod lookup;
+mod prepared;
 mod query;
 mod runs;
 mod sql;
@@ -44,6 +45,7 @@ use std::time::Duration;
 
 pub use error::{Error, Result};
 pub use exec::QueryResult;
+pub use prepared::{Prepared, Sql};
 pub use value::{DataType, Value};
 
 use build::Step;
@@ -164,16 +166,47 @@ impl Database {
     /// A transaction that fails with [`Error::Conflict`] has to be run again.
     /// This does that by itself for a statement outside a transaction.
     pub fn execute(&mut self, sql: &str) -> Result<QueryResult> {
+        self.execute_with(sql, &[])
+    }
+
+    /// Like [`execute`](Database::execute), with values for the parameters of
+    /// the statement, which is either SQL text or a [`Prepared`] statement.
+    ///
+    /// A parameter can be used wherever a value can. Use it for anything that
+    /// comes from outside the program: whatever is in such a value, it is never
+    /// taken for SQL. Each `?` stands for the next value. With `?1`, `?2` and so
+    /// on, which can't be mixed with `?`, a value can be used more than once.
+    ///
+    /// ```
+    /// use tradewinddb::{Database, QueryResult, Value};
+    ///
+    /// # let path = std::env::temp_dir().join(format!("tradewind-doc-with-{}.tradewind", std::process::id()));
+    /// # let _ = std::fs::remove_file(&path);
+    /// # let mut db = Database::open(&path)?;
+    /// # db.execute("CREATE TABLE ports (name TEXT NOT NULL, depth INTEGER)")?;
+    /// let name = Value::Text("Saint John's".into());
+    /// let result = db.execute_with("INSERT INTO ports VALUES (?, ?)", &[name, Value::Null])?;
+    /// assert_eq!(result, QueryResult::Inserted(1));
+    /// # drop(db);
+    /// # std::fs::remove_file(&path)?;
+    /// # Ok::<(), tradewinddb::Error>(())
+    /// ```
+    pub fn execute_with(&mut self, sql: impl Sql, values: &[Value]) -> Result<QueryResult> {
+        self.execute_command(&|| sql.command(values))
+    }
+
+    /// Runs what `command` returns, which is called again if it has to run again.
+    fn execute_command(&mut self, command: &dyn Fn() -> Result<Command>) -> Result<QueryResult> {
         self.pager.check_usable()?;
         if self.transaction == Transaction::Aborted {
-            let Ok(Command::Rollback) = sql::parse(sql) else {
+            let Ok(Command::Rollback) = command() else {
                 return Err(Error::Aborted);
             };
             self.transaction = Transaction::None;
             return Ok(QueryResult::RolledBack);
         }
 
-        let result = self.run(sql);
+        let result = self.run(command);
         if result.is_err() {
             self.rollback();
             if self.transaction == Transaction::Open {
@@ -190,11 +223,11 @@ impl Database {
     }
 
     /// Runs a statement. If it fails, the caller rolls back.
-    fn run(&mut self, sql: &str) -> Result<QueryResult> {
+    fn run(&mut self, command: &dyn Fn() -> Result<Command>) -> Result<QueryResult> {
         let open = self.transaction == Transaction::Open;
-        let command = sql::parse(sql)?;
+        let first = command()?;
         self.pager.set_wait(self.wait_limit);
-        match command {
+        match first {
             Command::Begin if open => Err(Error::Semantic("a transaction is already open".into())),
             Command::Begin => {
                 self.begin()?;
@@ -219,7 +252,7 @@ impl Database {
                 "CREATE INDEX can't be part of a transaction".into(),
             )),
             Command::Statement(statement) if open => self.run_statement(statement),
-            Command::Statement(statement) => self.run_alone(statement, sql),
+            Command::Statement(statement) => self.run_alone(statement, command),
         }
     }
 
@@ -234,7 +267,11 @@ impl Database {
 
     /// Runs a statement as a transaction of its own. If that conflicts with
     /// another, runs it again, because nobody has seen anything of it yet.
-    fn run_alone(&mut self, mut statement: Statement, sql: &str) -> Result<QueryResult> {
+    fn run_alone(
+        &mut self,
+        mut statement: Statement,
+        command: &dyn Fn() -> Result<Command>,
+    ) -> Result<QueryResult> {
         loop {
             self.begin()?;
             match self.run_statement(statement) {
@@ -270,7 +307,7 @@ impl Database {
             }
             // Conflicts are rare, so this is better than keeping a copy of
             // every statement, which can be large.
-            let Command::Statement(again) = sql::parse(sql)? else {
+            let Command::Statement(again) = command()? else {
                 unreachable!("this was a statement before");
             };
             statement = again;
