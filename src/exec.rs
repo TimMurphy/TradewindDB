@@ -1,10 +1,11 @@
 //! Checks statements against the catalog and runs them.
 
-use crate::catalog::{self, Catalog, Table};
+use crate::catalog::{Catalog, Table};
+use crate::changes::{self, Changes, RowId};
 use crate::error::{Error, Result};
 use crate::expr;
 use crate::sql::ast::{Expr, Statement};
-use crate::storage::btree::{self, Cursor};
+use crate::storage::btree;
 use crate::storage::pager::Pager;
 use crate::storage::row;
 use crate::value::{DataType, Value};
@@ -33,39 +34,42 @@ pub enum QueryResult {
     },
 }
 
-/// Runs a statement. The caller commits its changes, or rolls them back if it
-/// failed.
+/// Runs a statement, and adds what it changes to `changes` and `catalog`. The
+/// caller commits that, or rolls it back if the statement failed.
 pub fn execute(
     pager: &mut Pager,
     catalog: &mut Catalog,
+    changes: &mut Changes,
     statement: Statement,
 ) -> Result<QueryResult> {
     match statement {
         Statement::CreateTable { name, columns } => {
-            catalog.create_table(pager, name, columns)?;
+            catalog.create_table(name, columns)?;
             Ok(QueryResult::Created)
         }
         Statement::Insert {
             table,
             columns,
             rows,
-        } => insert(pager, catalog.table(&table)?, columns, rows),
+        } => insert(changes, catalog.table(&table)?, columns, rows),
         Statement::Select {
             columns,
             table,
             filter,
-        } => select(pager, catalog.table(&table)?, columns, filter),
+        } => select(pager, changes, catalog.table(&table)?, columns, filter),
         Statement::Update {
             table,
-            changes,
+            changes: assignments,
             filter,
-        } => update(pager, catalog.table(&table)?, changes, filter),
-        Statement::Delete { table, filter } => delete(pager, catalog.table(&table)?, filter),
+        } => update(pager, changes, catalog.table(&table)?, assignments, filter),
+        Statement::Delete { table, filter } => {
+            delete(pager, changes, catalog.table(&table)?, filter)
+        }
     }
 }
 
 fn insert(
-    pager: &mut Pager,
+    changes: &mut Changes,
     table: &Table,
     columns: Option<Vec<String>>,
     rows: Vec<Vec<Expr>>,
@@ -85,8 +89,12 @@ fn insert(
             targets
         }
     };
-    let rows = rows.into_iter().map(|row| build_row(table, &targets, row));
-    catalog::append(pager, table.root, rows).map(QueryResult::Inserted)
+    let count = rows.len() as u64;
+    for row in rows {
+        let row = build_row(table, &targets, row)?;
+        changes.insert(table.id, row::encode(&row)?)?;
+    }
+    Ok(QueryResult::Inserted(count))
 }
 
 /// Evaluates one row of VALUES and checks it against the table.
@@ -128,6 +136,7 @@ fn check_not_null(table: &Table, row: &[Value]) -> Result<()> {
 
 fn select(
     pager: &mut Pager,
+    changes: &Changes,
     table: &Table,
     columns: Option<Vec<String>>,
     filter: Option<Expr>,
@@ -138,7 +147,7 @@ fn select(
         .map(|name| table.column_index(name))
         .collect::<Result<Vec<_>>>()?;
     let mut rows = Vec::new();
-    scan(pager, table, filter, |_, row| {
+    scan(pager, changes, table, filter, |_, row| {
         rows.push(indexes.iter().map(|&i| row[i].clone()).collect());
         Ok(())
     })?;
@@ -147,12 +156,13 @@ fn select(
 
 fn update(
     pager: &mut Pager,
+    changes: &mut Changes,
     table: &Table,
-    changes: Vec<(String, Expr)>,
+    assignments: Vec<(String, Expr)>,
     filter: Option<Expr>,
 ) -> Result<QueryResult> {
-    let mut bound: Vec<(usize, Expr<usize>)> = Vec::with_capacity(changes.len());
-    for (name, value) in changes {
+    let mut bound: Vec<(usize, Expr<usize>)> = Vec::with_capacity(assignments.len());
+    for (name, value) in assignments {
         let index = table.column_index(&name)?;
         if bound.iter().any(|&(i, _)| i == index) {
             return Err(Error::Semantic(format!("column '{name}' is set twice")));
@@ -163,9 +173,9 @@ fn update(
         bound.push((index, value));
     }
 
-    // Changed only after the scan, which needs the tree to stay as it is.
+    // Changed only after the scan, which reads `changes`.
     let mut rows = Vec::new();
-    scan(pager, table, filter, |key, row| {
+    scan(pager, changes, table, filter, |id, row| {
         let mut new = row.to_vec();
         for (index, value) in &bound {
             new[*index] = expr::evaluate(value, row)?;
@@ -174,49 +184,54 @@ fn update(
         let new = row::encode(&new)?;
         // Checked here so that rows that can't be stored don't pile up.
         btree::check_size(&new)?;
-        rows.push((key, new));
+        rows.push((id, new));
         Ok(())
     })?;
-    for (key, row) in &rows {
-        btree::replace(pager, table.root, *key, row)?;
+    let count = rows.len() as u64;
+    for (id, row) in rows {
+        changes.replace(table.id, id, row);
     }
-    Ok(QueryResult::Updated(rows.len() as u64))
+    Ok(QueryResult::Updated(count))
 }
 
-fn delete(pager: &mut Pager, table: &Table, filter: Option<Expr>) -> Result<QueryResult> {
-    let mut keys = Vec::new();
-    scan(pager, table, filter, |key, _| {
-        keys.push(key);
-        Ok(())
-    })?;
-    for &key in &keys {
-        btree::remove(pager, table.root, key)?;
-    }
-    Ok(QueryResult::Deleted(keys.len() as u64))
-}
-
-/// Calls `found` with the key and values of each row that meets the condition.
-fn scan(
+fn delete(
     pager: &mut Pager,
+    changes: &mut Changes,
     table: &Table,
     filter: Option<Expr>,
-    mut found: impl FnMut(u64, &[Value]) -> Result<()>,
+) -> Result<QueryResult> {
+    let mut ids = Vec::new();
+    scan(pager, changes, table, filter, |id, _| {
+        ids.push(id);
+        Ok(())
+    })?;
+    for &id in &ids {
+        changes.remove(table.id, id);
+    }
+    Ok(QueryResult::Deleted(ids.len() as u64))
+}
+
+/// Calls `found` with the id and values of each row that meets the condition.
+fn scan(
+    pager: &mut Pager,
+    changes: &Changes,
+    table: &Table,
+    filter: Option<Expr>,
+    mut found: impl FnMut(RowId, &[Value]) -> Result<()>,
 ) -> Result<()> {
     let filter = filter
         .map(|f| expr::bind_as(f, DataType::Boolean, "WHERE", &|name| table.resolve(name)))
         .transpose()?;
-    let mut cursor = Cursor::new(pager, table.root)?;
-    while let Some((key, bytes)) = cursor.next(pager)? {
+    changes::scan(pager, changes, table.id, |id, bytes| {
         let row = row::decode(bytes)?;
         check_stored_row(table, &row)?;
         if let Some(filter) = &filter
             && expr::truth(filter, &row)? != Some(true)
         {
-            continue;
+            return Ok(());
         }
-        found(key, &row)?;
-    }
-    Ok(())
+        found(id, &row)
+    })
 }
 
 /// Makes sure that a row from the file fits its table.

@@ -55,11 +55,11 @@ Values and conditions can use column names, but there is no arithmetic yet. Cond
 
 ## Files
 
-A database is one file. Give it a name that ends in `.tradewind`: any name works, but this is the convention. While it is in use, there is a second one beside it with `-log` added to its name, such as `ports.tradewind-log`, which holds recent changes. It goes away when the database is closed.
+A database is one file. Give it a name that ends in `.tradewind`: any name works, but this is the convention. While it is in use, there can be two more beside it with `-log` and `-log2` added to its name, such as `ports.tradewind-log` and `ports.tradewind-log2`, which hold recent changes. They go away when the database is closed. So does the folder `ports.tradewind-lock`, which has no data, and can be deleted if it is left over and no program has the database open. Even to read a database, its directory has to be writable, and the disk needs a little free space.
 
-If it is still there afterwards, the last program didn't close the database properly. Open the database again to recover the changes, and **don't delete the `.tradewind-log` file or move the database without it**, or you will lose them.
+If one is still there afterwards, the last program didn't close the database properly. Open the database again to recover the changes, and **don't delete these log files or move the database without them**, or you will lose the changes.
 
-To back up a database, copy it while no program has it open and there is no `.tradewind-log` file. To restore a backup, first move away any `.tradewind-log` file: it belongs to the version you are replacing.
+To back up a database, copy it while no program has it open and there are no log files. To restore a backup, first move away any log files: they belong to the version you are replacing.
 
 ## Limits
 
@@ -68,7 +68,7 @@ To back up a database, copy it while no program has it open and there is no `.tr
 - The changes of a transaction are held in memory until it ends.
 - A database file never gets smaller. The space of deleted rows is used again once a whole page is empty, or for changes to rows on the same page.
 - Only one program at a time can open a database file.
-- The file format can still change. Databases made by the first version have to be recreated. Those of the second are upgraded when they are first changed, and older versions can't open them after that.
+- The file format can still change. Databases made by the first version have to be recreated. Later ones are upgraded when they are opened, and older versions can't open them after that.
 
 ## License
 

@@ -4,26 +4,80 @@
 //! tests can swap the real files for ones that crash or fail on demand.
 
 use std::ffi::OsString;
-use std::fs::{File, OpenOptions, TryLockError};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+use super::state::is_state_file;
 use crate::error::{Error, Result};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileId {
     /// The database file itself.
     Main,
-    /// The write-ahead log, which only exists while it is needed.
+    /// The first of the two write-ahead logs, which only exist while they are
+    /// needed.
     Log,
+    /// The second write-ahead log.
+    Log2,
+    /// What the sessions tell each other, in the lock folder. It never has to
+    /// survive a crash.
+    State,
 }
 
-/// A database's files, and the directory that they are in.
+/// The logs, which are used in turn.
+pub const LOGS: [FileId; 2] = [FileId::Log, FileId::Log2];
+
+/// The locks that sessions coordinate with. Each is a file in the lock folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lock {
+    /// Held while opening or closing the database.
+    Gate,
+    /// Shared by every session that has the database open.
+    Open,
+    /// Held while copying a log to the main file.
+    Checkpoint,
+    /// Held while committing, and for anything else that changes the state.
+    Commit,
+    /// Shared by the snapshots that were taken while commits went to this log.
+    Snapshots(usize),
+}
+
+const LOCKS: [Lock; 6] = [
+    Lock::Gate,
+    Lock::Open,
+    Lock::Checkpoint,
+    Lock::Commit,
+    Lock::Snapshots(0),
+    Lock::Snapshots(1),
+];
+
+impl Lock {
+    fn name(self) -> &'static str {
+        match self {
+            Lock::Gate => "gate",
+            Lock::Open => "open",
+            Lock::Checkpoint => "checkpoint",
+            Lock::Commit => "commit",
+            Lock::Snapshots(0) => "snapshots-1",
+            Lock::Snapshots(_) => "snapshots-2",
+        }
+    }
+}
+
+/// How a lock can be held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockKind {
+    Shared,
+    Exclusive,
+}
+
+/// One session's access to a database's files, and the directory that they are in.
 ///
 /// Nothing is certain to survive a crash until it has been synced: a file's
 /// content by [`Disk::sync`], and its existence by [`Disk::sync_directory`].
 pub trait Disk: Send + Sync {
-    /// The length of a file, or 0 if the log doesn't exist.
+    /// The length of a file, or 0 for a log that doesn't exist.
     fn length(&mut self, file: FileId) -> io::Result<u64>;
     fn read(&mut self, file: FileId, offset: u64, buffer: &mut [u8]) -> io::Result<()>;
     /// Writes all of `bytes`, making the file longer if necessary.
@@ -32,54 +86,115 @@ pub trait Disk: Send + Sync {
     fn sync(&mut self, file: FileId) -> io::Result<()>;
     fn sync_directory(&mut self) -> io::Result<()>;
 
-    fn log_exists(&self) -> bool;
-    fn create_log(&mut self) -> io::Result<()>;
-    fn remove_log(&mut self) -> io::Result<()>;
-    /// Where the log is, for error messages.
-    fn log_name(&self) -> String;
+    fn exists(&mut self, file: FileId) -> bool;
+    fn create_log(&mut self, log: FileId) -> io::Result<()>;
+    fn remove_log(&mut self, log: FileId) -> io::Result<()>;
+    /// Where a file is, for error messages.
+    fn name(&self, file: FileId) -> String;
+
+    /// Opens the lock folder, and creates it if necessary. This and
+    /// [`Lock::Gate`] come before anything else.
+    fn open_folder(&mut self) -> io::Result<()>;
+    /// Whether the folder that was opened is still the one that others find.
+    /// Only whoever holds [`Lock::Gate`] may remove it.
+    fn folder_is_current(&mut self) -> io::Result<bool>;
+    /// Removes the folder, if nothing else is in it. To be called by the last
+    /// session, which holds [`Lock::Gate`], and which then has no locks left.
+    /// A folder that can't be removed does no harm.
+    fn remove_folder(&mut self);
+
+    /// Takes a lock, and waits for it if necessary. A session must not take a
+    /// lock that it has.
+    fn lock(&mut self, lock: Lock, kind: LockKind) -> io::Result<()>;
+    /// Takes a lock if that is possible at once.
+    fn try_lock(&mut self, lock: Lock, kind: LockKind) -> io::Result<bool>;
+    /// Releases a lock. The system releases those of a session that ends.
+    fn unlock(&mut self, lock: Lock);
 }
 
 /// Files in the file system.
 pub struct RealDisk {
-    /// Locked for as long as it is open. The lock covers the log too, whose
-    /// name no other database has.
+    /// Locked for as long as it is open. The lock covers the logs too, whose
+    /// names no other database has.
     main: File,
     /// The main file's path, with symbolic links resolved, so that they lead
-    /// to the same log. Files with several hard links are refused.
+    /// to the same logs. Files with several hard links are refused.
     path: PathBuf,
-    log: Option<File>,
-    log_path: PathBuf,
+    log: LogFile,
+    log2: LogFile,
+    folder: PathBuf,
+    /// The state file, once it has been used.
+    state: Option<File>,
+    /// The files of the locks in [`LOCKS`] that have been used.
+    locks: [Option<File>; LOCKS.len()],
+}
+
+struct LogFile {
+    /// `None` if the file hasn't been opened, or doesn't exist.
+    file: Option<File>,
+    path: PathBuf,
+}
+
+impl LogFile {
+    /// Opens the file if it exists and hasn't been opened. Another session may
+    /// have created it. It stays the same file until the last session ends.
+    fn open(&mut self) -> io::Result<Option<&mut File>> {
+        if self.file.is_none() {
+            let result = OpenOptions::new().read(true).write(true).open(&self.path);
+            match result {
+                Ok(file) => self.file = Some(file),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(self.file.as_mut())
+    }
+}
+
+/// The path of a file that belongs to the database at `path`.
+fn with_ending(path: &Path, ending: &str) -> PathBuf {
+    let mut path = OsString::from(path);
+    path.push(ending);
+    path.into()
 }
 
 impl RealDisk {
     /// Opens and locks a database's files, creating the main one if needed.
+    ///
+    /// Only one session can do that so far. The rest of the storage layer is
+    /// ready for more, but transactions don't notice yet when they change the
+    /// same row.
     pub fn open(path: &Path) -> Result<RealDisk> {
+        let disk = RealDisk::open_shared(path)?;
+        disk.main.try_lock().map_err(|e| match e {
+            TryLockError::WouldBlock => Error::Locked,
+            TryLockError::Error(e) => Error::Io(e),
+        })?;
+        Ok(disk)
+    }
+
+    /// Opens a database's files without keeping other sessions out.
+    pub fn open_shared(path: &Path) -> Result<RealDisk> {
         let main = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
             .open(path)?;
-        main.try_lock().map_err(|e| match e {
-            TryLockError::WouldBlock => Error::Locked,
-            TryLockError::Error(e) => Error::Io(e),
-        })?;
-
         check_links(&main)?;
         let path = path.canonicalize()?;
-        let mut log_path = OsString::from(&path);
-        log_path.push("-log");
-        let log_path = PathBuf::from(log_path);
-        let log = match OpenOptions::new().read(true).write(true).open(&log_path) {
-            Ok(log) => Some(log),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e.into()),
+        let log = |ending| LogFile {
+            file: None,
+            path: with_ending(&path, ending),
         };
         Ok(RealDisk {
             main,
+            log: log("-log"),
+            log2: log("-log2"),
+            folder: with_ending(&path, "-lock"),
+            state: None,
+            locks: Default::default(),
             path,
-            log,
-            log_path,
         })
     }
 
@@ -96,12 +211,143 @@ impl RealDisk {
     }
 
     fn file(&mut self, file: FileId) -> io::Result<&mut File> {
-        match file {
-            FileId::Main => Ok(&mut self.main),
-            FileId::Log => self
-                .log
-                .as_mut()
-                .ok_or_else(|| io::Error::other("the log is not open")),
+        let log = match file {
+            FileId::Main => return Ok(&mut self.main),
+            FileId::Log => &mut self.log,
+            FileId::Log2 => &mut self.log2,
+            FileId::State => {
+                let file = match self.state.take() {
+                    Some(file) => file,
+                    None => self.open_state()?,
+                };
+                return Ok(self.state.insert(file));
+            }
+        };
+        let name = log.path.display().to_string();
+        log.open()?.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("the log {name} is missing"),
+            )
+        })
+    }
+
+    /// Opens a file in the lock folder, and creates it if necessary.
+    fn open_in_folder(&self, name: &str) -> io::Result<File> {
+        let path = self.folder.join(name);
+        let mut options = OpenOptions::new();
+        options.read(true).write(true);
+        // Keeps others from removing the file while this is open. Unix has no
+        // such option, and looks at which file it is instead.
+        #[cfg(windows)]
+        if name == Lock::Gate.name() {
+            const FILE_SHARE_READ_AND_WRITE: u32 = 1 | 2;
+            std::os::windows::fs::OpenOptionsExt::share_mode(
+                &mut options,
+                FILE_SHARE_READ_AND_WRITE,
+            );
+        }
+        // A link could lead to somebody else's file, and would be followed.
+        let refuse_link = |file| match fs::symlink_metadata(&path) {
+            Ok(found) if !found.is_file() => Err(not_ours(&path)),
+            _ => Ok(file),
+        };
+        match options.open(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            result => return result.and_then(refuse_link),
+        }
+        let mut new = options.clone();
+        new.create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut new, 0o600);
+        match new.open(&path) {
+            Ok(file) => {
+                #[cfg(unix)]
+                share_like(&file, &self.main, false);
+                Ok(file)
+            }
+            // Another session was faster, or this is a link to nowhere.
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => match options.open(&path) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    match fs::symlink_metadata(&path) {
+                        Ok(found) if !found.is_file() => Err(not_ours(&path)),
+                        _ => Err(e),
+                    }
+                }
+                result => result.and_then(refuse_link),
+            },
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Opens the state file, and makes sure that it is one.
+    fn open_state(&self) -> io::Result<File> {
+        let file = self.open_in_folder("state")?;
+        let mut start = Vec::new();
+        (&file).take(8).read_to_end(&mut start)?;
+        if !is_state_file(&start) {
+            return Err(not_ours(&self.folder.join("state")));
+        }
+        Ok(file)
+    }
+
+    /// The file of a lock, opened if it hasn't been yet.
+    fn lock_handle(&mut self, lock: Lock) -> io::Result<&File> {
+        let index = lock_index(lock);
+        let file = match self.locks[index].take() {
+            Some(file) => file,
+            None => self.open_in_folder(lock.name())?,
+        };
+        Ok(self.locks[index].insert(file))
+    }
+
+    /// A log's file. Only for logs.
+    fn log_file(&mut self, log: FileId) -> io::Result<&mut LogFile> {
+        match log {
+            FileId::Main | FileId::State => Err(io::Error::other("this file is not a log")),
+            FileId::Log => Ok(&mut self.log),
+            FileId::Log2 => Ok(&mut self.log2),
+        }
+    }
+}
+
+/// Whether an open file or folder is what is at this path, and not something
+/// that a symbolic link there leads to.
+#[cfg(unix)]
+fn is_at(file: &File, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let (Ok(ours), Ok(found)) = (file.metadata(), fs::symlink_metadata(path)) else {
+        return false;
+    };
+    (ours.dev(), ours.ino()) == (found.dev(), found.ino())
+}
+
+/// For something in the place of the lock folder or of a file in it.
+fn not_ours(path: &Path) -> io::Error {
+    io::Error::other(format!(
+        "{} is not TradewindDB's, but has the name of something that it needs while the \
+         database is open; move it away",
+        path.display()
+    ))
+}
+
+fn lock_index(lock: Lock) -> usize {
+    match lock {
+        Lock::Gate => 0,
+        Lock::Open => 1,
+        Lock::Checkpoint => 2,
+        Lock::Commit => 3,
+        Lock::Snapshots(0) => 4,
+        Lock::Snapshots(_) => 5,
+    }
+}
+
+/// Repeats a call that a signal interrupted.
+fn retry(mut call: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    loop {
+        match call() {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            result => return result,
         }
     }
 }
@@ -112,8 +358,12 @@ impl RealDisk {
 /// Usually only an administrator can change the owner. If the group can't be
 /// changed either, the log stays private, rather than being open to a group
 /// that the main file isn't open to.
+///
+/// The lock folder and the files in it are treated in the same way. Whoever
+/// may read the main file has to be able to enter the folder.
 #[cfg(unix)]
-fn share_like(log: &File, main: &File) {
+fn share_like(log: &File, main: &File, is_folder: bool) {
+    use std::os::unix::fs::PermissionsExt;
     use std::os::unix::fs::{MetadataExt, fchown};
     let (Ok(ours), Ok(theirs)) = (log.metadata(), main.metadata()) else {
         return;
@@ -124,7 +374,11 @@ fn share_like(log: &File, main: &File) {
     }
     if group_matches || fchown(log, None, Some(theirs.gid())).is_ok() {
         // If this fails, the log just stays private.
-        let _ = log.set_permissions(theirs.permissions());
+        let mut mode = theirs.permissions().mode() & 0o777;
+        if is_folder {
+            mode |= (mode & 0o444) >> 2;
+        }
+        let _ = log.set_permissions(PermissionsExt::from_mode(mode));
     }
 }
 
@@ -149,7 +403,7 @@ fn check_links(_: &File) -> io::Result<()> {
 
 impl Disk for RealDisk {
     fn length(&mut self, file: FileId) -> io::Result<u64> {
-        if file == FileId::Log && self.log.is_none() {
+        if !self.exists(file) {
             return Ok(0);
         }
         Ok(self.file(file)?.metadata()?.len())
@@ -177,7 +431,7 @@ impl Disk for RealDisk {
             FileId::Main => file_handle.sync_all(),
             // Leaves out what isn't needed to read the data back, such as
             // when the file was changed. This runs for every commit.
-            FileId::Log => file_handle.sync_data(),
+            _ => file_handle.sync_data(),
         }
     }
 
@@ -203,11 +457,15 @@ impl Disk for RealDisk {
         Ok(())
     }
 
-    fn log_exists(&self) -> bool {
-        self.log.is_some()
+    fn exists(&mut self, file: FileId) -> bool {
+        match self.log_file(file) {
+            // If it can't be opened, something else will report that.
+            Ok(log) => !matches!(log.open(), Ok(None)),
+            Err(_) => true,
+        }
     }
 
-    fn create_log(&mut self) -> io::Result<()> {
+    fn create_log(&mut self, log: FileId) -> io::Result<()> {
         // The directory has to be synced after this. If that isn't going to
         // work, find out before leaving a file behind.
         #[cfg(unix)]
@@ -219,20 +477,164 @@ impl Disk for RealDisk {
         options.read(true).write(true).create_new(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let log = options.open(&self.log_path)?;
+        let file = options.open(&self.log_file(log)?.path)?;
         #[cfg(unix)]
-        share_like(&log, &self.main);
-        self.log = Some(log);
+        share_like(&file, &self.main, false);
+        self.log_file(log)?.file = Some(file);
         Ok(())
     }
 
-    fn remove_log(&mut self) -> io::Result<()> {
+    fn remove_log(&mut self, log: FileId) -> io::Result<()> {
+        let log = self.log_file(log)?;
         // Closed first, because Windows can't always remove an open file.
-        self.log = None;
-        std::fs::remove_file(&self.log_path)
+        log.file = None;
+        std::fs::remove_file(&log.path)
     }
 
-    fn log_name(&self) -> String {
-        self.log_path.display().to_string()
+    fn name(&self, file: FileId) -> String {
+        let path = match file {
+            FileId::Main => &self.path,
+            FileId::Log => &self.log.path,
+            FileId::Log2 => &self.log2.path,
+            FileId::State => &self.folder,
+        };
+        path.display().to_string()
     }
+
+    fn open_folder(&mut self) -> io::Result<()> {
+        loop {
+            self.state = None;
+            self.locks = Default::default();
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+            match builder.create(&self.folder) {
+                Ok(()) => {
+                    #[cfg(unix)]
+                    if let Ok(folder) = File::open(&self.folder)
+                        && is_at(&folder, &self.folder)
+                    {
+                        share_like(&folder, &self.main, true);
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    match fs::symlink_metadata(&self.folder) {
+                        Ok(found) if !found.is_dir() => return Err(not_ours(&self.folder)),
+                        _ => {}
+                    }
+                }
+                Err(e) => {
+                    let message = format!(
+                        "can't create the folder {}, which is needed while the database is open: {e}",
+                        self.folder.display()
+                    );
+                    return Err(io::Error::new(e.kind(), message));
+                }
+            }
+            match self.lock_handle(Lock::Gate) {
+                Ok(_) => return Ok(()),
+                // The last session to close has just removed it.
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn folder_is_current(&mut self) -> io::Result<bool> {
+        use std::os::unix::fs::MetadataExt;
+        let path = self.folder.join(Lock::Gate.name());
+        let ours = self.lock_handle(Lock::Gate)?.metadata()?;
+        match fs::metadata(path) {
+            Ok(found) => Ok((found.dev(), found.ino()) == (ours.dev(), ours.ino())),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The way the gate is opened prevents its removal.
+    #[cfg(not(unix))]
+    fn folder_is_current(&mut self) -> io::Result<bool> {
+        Ok(true)
+    }
+
+    fn remove_folder(&mut self) {
+        // If it was never opened, it may be somebody else's.
+        let state_is_ours = self.state.is_some();
+        // Closed first, because Windows can't always remove an open file.
+        self.state = None;
+        let gate = self.locks[lock_index(Lock::Gate)].take();
+        self.locks = Default::default();
+        if state_is_ours {
+            let _ = fs::remove_file(self.folder.join("state"));
+        }
+        for lock in LOCKS.iter().skip(1) {
+            // These never have anything in them.
+            let path = self.folder.join(lock.name());
+            if fs::symlink_metadata(&path).is_ok_and(|file| file.is_file() && file.len() == 0) {
+                let _ = fs::remove_file(path);
+            }
+        }
+        // The gate goes last. On Unix it stays locked until then. On Windows
+        // this fails if another session has opened it in the meantime.
+        if cfg!(unix) {
+            let _ = fs::remove_file(self.folder.join(Lock::Gate.name()));
+            let _ = fs::remove_dir(&self.folder);
+            drop(gate);
+        } else {
+            drop(gate);
+            if fs::remove_file(self.folder.join(Lock::Gate.name())).is_ok() {
+                let _ = fs::remove_dir(&self.folder);
+            }
+        }
+    }
+
+    fn lock(&mut self, lock: Lock, kind: LockKind) -> io::Result<()> {
+        let file = self.lock_handle(lock)?;
+        retry(|| match kind {
+            LockKind::Shared => file.lock_shared(),
+            LockKind::Exclusive => file.lock(),
+        })
+    }
+
+    fn try_lock(&mut self, lock: Lock, kind: LockKind) -> io::Result<bool> {
+        let file = self.lock_handle(lock)?;
+        let mut free = true;
+        retry(|| {
+            let result = match kind {
+                LockKind::Shared => file.try_lock_shared(),
+                LockKind::Exclusive => file.try_lock(),
+            };
+            match result {
+                Ok(()) => Ok(()),
+                Err(TryLockError::WouldBlock) => {
+                    free = false;
+                    Ok(())
+                }
+                Err(TryLockError::Error(e)) => Err(e),
+            }
+        })?;
+        Ok(free)
+    }
+
+    fn unlock(&mut self, lock: Lock) {
+        let file = &mut self.locks[lock_index(lock)];
+        // Closing the file releases the lock in any case.
+        if file.as_ref().is_some_and(|file| file.unlock().is_err()) {
+            *file = None;
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn a_link_is_not_what_it_leads_to() {
+    let name = format!("tradewind-link-{}", std::process::id());
+    let folder = std::env::temp_dir().join(name);
+    let link = folder.join("link");
+    fs::create_dir(&folder).unwrap();
+    std::os::unix::fs::symlink(&folder, &link).unwrap();
+    assert!(is_at(&File::open(&folder).unwrap(), &folder));
+    assert!(!is_at(&File::open(&link).unwrap(), &link));
+    fs::remove_dir_all(&folder).unwrap();
 }

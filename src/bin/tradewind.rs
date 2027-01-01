@@ -59,8 +59,8 @@ fn main() -> ExitCode {
         let _ = writeln!(
             errors,
             "the database was not closed properly: {e}\n\
-             What was committed is safe, but keep the file {}-log with the database \
-             until it has been opened and closed again.",
+             What was committed is safe, but keep the files {0}-log and {0}-log2, if they exist, \
+             with the database until it has been opened and closed again.",
             path.display()
         );
         success = false;

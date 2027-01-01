@@ -21,6 +21,18 @@ impl TempFile {
         log.into()
     }
 
+    fn log2(&self) -> PathBuf {
+        let mut log = self.log().into_os_string();
+        log.push("2");
+        log.into()
+    }
+
+    fn lock_folder(&self) -> PathBuf {
+        let mut folder = self.0.clone().into_os_string();
+        folder.push("-lock");
+        folder.into()
+    }
+
     fn open(&self) -> Database {
         Database::open(&self.0).unwrap()
     }
@@ -551,22 +563,116 @@ fn ending_a_transaction_needs_one() {
 fn a_file_that_only_has_the_name_of_a_log_is_left_alone() {
     let file = TempFile::new("not-a-log");
     drop(sample(&file));
-    let log = file.log();
-    for content in [
-        "x",
-        "12:00 started\n",
-        &"12:00 started\n".repeat(1000),
-        "\0\0\0\0\0\0\0\0important",
-        "TRADE",
-        &format!("TRADEWAL{}important", "\0".repeat(100_000)),
-    ] {
-        std::fs::write(&log, content).unwrap();
-        let error = Database::open(&file).err().unwrap().to_string();
-        assert!(error.contains("damaged"), "{error}");
-        assert_eq!(std::fs::read_to_string(&log).unwrap(), content);
+    for log in [file.log(), file.log2()] {
+        for content in [
+            "x",
+            "12:00 started\n",
+            &"12:00 started\n".repeat(1000),
+            "\0\0\0\0\0\0\0\0important",
+            "TRADE",
+            &format!("TRADEWAL{}important", "\0".repeat(100_000)),
+        ] {
+            std::fs::write(&log, content).unwrap();
+            let error = Database::open(&file).err().unwrap().to_string();
+            assert!(error.contains("damaged"), "{error}");
+            assert_eq!(std::fs::read_to_string(&log).unwrap(), content);
+        }
+        std::fs::remove_file(&log).unwrap();
     }
-    std::fs::remove_file(&log).unwrap();
     assert_eq!(ids(&mut file.open()), [1, 2, 3, -4]);
+}
+
+#[test]
+fn the_lock_folder_is_only_there_while_it_is_needed() {
+    let file = TempFile::new("folder");
+    let folder = file.lock_folder();
+    let db = sample(&file);
+    assert!(folder.is_dir());
+    drop(db);
+    assert!(!folder.exists());
+
+    // What a killed program left doesn't matter, and nor does damage to it.
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(
+        folder.join("state"),
+        format!("TRADEWST{}", "x".repeat(1000)),
+    )
+    .unwrap();
+    std::fs::write(folder.join("commit"), "").unwrap();
+    assert_eq!(ids(&mut file.open()), [1, 2, 3, -4]);
+    assert!(!folder.exists());
+
+    // Somebody else's file is left alone.
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("notes"), "important").unwrap();
+    assert_eq!(ids(&mut file.open()), [1, 2, 3, -4]);
+    assert_eq!(std::fs::read(folder.join("notes")).unwrap(), b"important");
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+    std::fs::remove_dir_all(&folder).unwrap();
+
+    // Even if it has the name of one of ours.
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("state"), "important").unwrap();
+    std::fs::write(folder.join("commit"), "important").unwrap();
+    let error = Database::open(&file).err().unwrap().to_string();
+    assert!(error.contains("is not TradewindDB's"), "{error}");
+    for name in ["state", "commit"] {
+        assert_eq!(std::fs::read(folder.join(name)).unwrap(), b"important");
+    }
+    std::fs::remove_dir_all(&folder).unwrap();
+
+    // So is a file in place of the folder.
+    std::fs::write(&folder, "important").unwrap();
+    assert!(matches!(Database::open(&file), Err(Error::Io(_))));
+    assert_eq!(std::fs::read(&folder).unwrap(), b"important");
+    std::fs::remove_file(&folder).unwrap();
+}
+
+/// Links could lead to other files, or nowhere.
+#[cfg(unix)]
+#[test]
+fn links_in_place_of_the_lock_folder_are_refused() {
+    use std::os::unix::fs::symlink;
+    let file = TempFile::new("links");
+    drop(sample(&file));
+    let folder = file.lock_folder();
+    let target = TempFile::new("links-target");
+    for exists in [false, true] {
+        if exists {
+            std::fs::write(&target, "").unwrap();
+        }
+        symlink(&target, &folder).unwrap();
+        assert!(matches!(Database::open(&file), Err(Error::Io(_))));
+        std::fs::remove_file(&folder).unwrap();
+        for name in ["gate", "state"] {
+            std::fs::create_dir(&folder).unwrap();
+            symlink(&target, folder.join(name)).unwrap();
+            assert!(matches!(Database::open(&file), Err(Error::Io(_))));
+            assert_eq!(target.0.exists(), exists);
+            assert!(!exists || std::fs::read(&target).unwrap().is_empty());
+            std::fs::remove_dir_all(&folder).unwrap();
+        }
+    }
+    assert_eq!(ids(&mut file.open()), [1, 2, 3, -4]);
+}
+
+/// Enough changes to fill a log several times.
+#[test]
+fn both_logs_are_removed_on_closing() {
+    let file = TempFile::new("both-logs");
+    let mut db = sample(&file);
+    let values = vec![format!("(5, '{}')", "x".repeat(900)); 1000].join(", ");
+    for _ in 0..8 {
+        db.execute(&format!("INSERT INTO t (id, name) VALUES {values}"))
+            .unwrap();
+    }
+    assert!(file.log().exists() && file.log2().exists());
+    for log in [file.log(), file.log2()] {
+        assert!(std::fs::metadata(log).unwrap().len() < 12_000_000);
+    }
+    db.close().unwrap();
+    assert!(!file.log().exists() && !file.log2().exists());
+    assert_eq!(ids(&mut file.open()).len(), 8004);
 }
 
 #[test]
@@ -621,6 +727,11 @@ fn the_log_is_as_private_as_the_database() {
         db.execute("INSERT INTO t (id) VALUES (5)").unwrap();
         let log = std::fs::metadata(file.log()).unwrap();
         assert_eq!(log.permissions().mode() & 0o777, mode);
+        let folder = std::fs::metadata(file.lock_folder()).unwrap();
+        let expected = if mode == 0o600 { 0o700 } else { 0o777 };
+        assert_eq!(folder.permissions().mode() & 0o777, expected);
+        let state = std::fs::metadata(file.lock_folder().join("state")).unwrap();
+        assert_eq!(state.permissions().mode() & 0o777, mode);
     }
 }
 

@@ -4,14 +4,19 @@
 //! log, so [`Pager::rollback`] can undo everything since the last commit. A
 //! checkpoint later copies them from the log to the main file. A page is
 //! therefore looked for in memory, then in the log, then in the main file.
+//!
+//! There are two logs, used in turn. Once one is long enough, commits go to
+//! the other, and the first is copied. That has to wait for snapshots from
+//! before the switch, which may need what the main file has now.
 
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{BuildHasher, Hasher, RandomState};
 
 use super::checksum::crc32c;
-use super::disk::{Disk, FileId};
+use super::disk::{Disk, FileId, LOGS, Lock, LockKind};
 use super::node;
-use super::wal::{Outcome, Wal};
+use super::state::{LogState, LogStatus, State};
+use super::wal::{AppendError, MainFile, Outcome, Place, Wal, damaged};
 use crate::error::{Error, Result};
 
 pub const PAGE_SIZE: usize = 4096;
@@ -21,12 +26,12 @@ pub type Page = [u8; PAGE_SIZE];
 pub type PageNo = u32;
 
 const MAGIC: &[u8; 8] = b"TRADEWND";
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 /// The oldest version that can still be opened. It has zeros in place of the
-/// fields that were added since.
+/// fields that were added in version 3. Version 4 added the second log.
 const OLDEST_VERSION: u32 = 2;
 
-/// How long the log can get before it is copied to the main file.
+/// How long a log can get before commits go to the other one.
 const CHECKPOINT_SIZE: u64 = 4 * 1024 * 1024;
 
 /// How many unchanged pages to keep in memory (4 MiB).
@@ -43,18 +48,18 @@ const HEADER_CHECKSUM: usize = 32;
 /// version, the page size, the page count and the catalog's root page, then
 /// an id as a `u64`, a checksum, and as `u32`s the first free page and the
 /// number of changes to the catalog.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Header {
-    page_count: u32,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Header {
+    pub page_count: u32,
     /// 0 in a new database, until the catalog has been created.
-    catalog_root: PageNo,
+    pub catalog_root: PageNo,
     /// Tells apart databases, and versions of one database's main file. It is
     /// random, and every checkpoint changes it.
-    id: u64,
+    pub id: u64,
     /// The first in the list of unused pages, or 0 if there are none.
-    first_free: PageNo,
+    pub first_free: PageNo,
     /// Changes whenever a table definition does. It wraps around.
-    schema_version: u32,
+    pub schema_version: u32,
 }
 
 impl Header {
@@ -151,27 +156,96 @@ fn offset(page: PageNo) -> u64 {
     u64::from(page) * PAGE_SIZE as u64
 }
 
+/// One session's view of a database.
+///
+/// Sessions coordinate through the locks and the state in the lock folder.
+/// They take locks in this order: [`Lock::Gate`], [`Lock::Checkpoint`],
+/// [`Lock::Commit`]. Nobody waits for any other lock while holding these, so
+/// they can't wait for each other.
 pub struct Pager {
     disk: Box<dyn Disk>,
     wal: Wal,
     checkpoint_size: u64,
     header: Header,
-    /// The header as of the last commit.
-    committed: Header,
-    /// Pages as of the last commit.
-    clean: HashMap<PageNo, Box<Page>>,
+    /// Unchanged pages, by number and version. A version is the commit that
+    /// wrote the page, or 0 if it is from the main file.
+    clean: HashMap<(PageNo, u64), Box<Page>>,
     /// Pages changed since the last commit.
     dirty: BTreeMap<PageNo, Box<Page>>,
     /// Whether the database is new and nothing has been committed yet.
     new: bool,
     /// Set if the state of the files has become unknown.
     failed: bool,
+    /// Whether this holds [`Lock::Gate`].
+    gate: bool,
+    /// Whether this holds [`Lock::Commit`].
+    writing: bool,
+    /// Which of [`Lock::Snapshots`] this holds, if any.
+    snapshot: Option<usize>,
+    /// Whether there is nothing to do any more when this is dropped.
+    closed: bool,
 }
 
 impl Pager {
     /// Opens a database, or creates it if its file is empty. If the last user
     /// didn't close it properly, this recovers what was committed.
+    ///
+    /// Others can't open a new database until the first commit has created it.
     pub fn open(mut disk: Box<dyn Disk>) -> Result<Pager> {
+        loop {
+            disk.open_folder()?;
+            disk.lock(Lock::Gate, LockKind::Exclusive)?;
+            if disk.folder_is_current()? {
+                break;
+            }
+            // The last session to close removed it while this one waited.
+        }
+        let mut pager = Pager {
+            disk,
+            wal: Wal::new(),
+            checkpoint_size: CHECKPOINT_SIZE,
+            header: Header::default(),
+            clean: HashMap::new(),
+            dirty: BTreeMap::new(),
+            new: false,
+            failed: false,
+            gate: true,
+            writing: false,
+            snapshot: None,
+            // Until the database has been recovered, or somebody else turns
+            // out to have it open, the state file can't be trusted. Closing
+            // the database would rely on it, and could lose commits.
+            closed: true,
+        };
+        if pager.disk.try_lock(Lock::Open, LockKind::Exclusive)? {
+            if let Err(e) = pager.recover() {
+                pager.disk.remove_folder();
+                return Err(e);
+            }
+            pager.closed = false;
+            // If this fails, because there is no space for the main file to
+            // grow for example, the data can still be read from the logs.
+            if let Err(e) = pager.checkpoint(0)
+                && (pager.failed || matches!(e, Error::Corrupt(_)))
+            {
+                return Err(e);
+            }
+            pager.disk.unlock(Lock::Open);
+        }
+        // Nobody can take it exclusively now, because that needs the gate.
+        pager.disk.lock(Lock::Open, LockKind::Shared)?;
+        pager.closed = false;
+        if !pager.new {
+            pager.open_gate();
+            pager.begin()?;
+            pager.end();
+        }
+        Ok(pager)
+    }
+
+    /// Finds out what the files have. For the first session to open them.
+    fn recover(&mut self) -> Result<()> {
+        let disk = self.disk.as_mut();
         let length = disk.length(FileId::Main)?;
         let mut page = [0; PAGE_SIZE];
         let start = length.min(PAGE_SIZE as u64) as usize;
@@ -179,49 +253,193 @@ impl Pager {
         // Creating a database writes the header last. Without one, the file
         // is empty or its creation was interrupted. By then it has two pages
         // at most, so anything longer is a damaged database instead.
-        let new = length <= offset(2)
-            && page == [0; PAGE_SIZE]
-            && is_unfinished_catalog(disk.as_mut(), length)?;
-        let (header, wal) = if new {
-            let header = Header {
+        self.new =
+            length <= offset(2) && page == [0; PAGE_SIZE] && is_unfinished_catalog(disk, length)?;
+        if self.new {
+            self.wal = Wal::recover(disk, None)?;
+            self.header = Header {
                 page_count: 1,
-                catalog_root: 0,
                 id: random(),
-                first_free: 0,
-                schema_version: 0,
+                ..Header::default()
             };
-            Wal::open(disk.as_mut(), None)?;
-            (header, Wal::new(header.id))
         } else {
-            let id = Header::decode(&page)?.id;
-            let wal = Wal::open(disk.as_mut(), Some(id))?;
-            wal.read(disk.as_mut(), 0, &mut page)?;
-            let header = Header::decode(&page)?;
+            let main = Header::decode(&page)?;
+            self.wal = Wal::recover(disk, Some(main.id))?;
+            if read_u32(&page, 8) != VERSION {
+                // Before anything else, because an older program wouldn't
+                // notice a second log.
+                disk.write(FileId::Main, 0, &main.encode()[..])?;
+                disk.sync(FileId::Main)?;
+            }
+            let last = self.wal.last_commit();
+            if let Place::Gone(log) = self.wal.read(disk, 0, last, &mut page)? {
+                return Err(damaged(disk, LOGS[log]));
+            }
+            self.header = Header {
+                id: main.id,
+                ..Header::decode(&page)?
+            };
             // Until a checkpoint, the newest pages are only in the log.
-            if wal.is_empty() && length < offset(header.page_count) {
+            if self.wal.is_empty() && length < offset(self.header.page_count) {
                 return Err(too_short());
             }
-            (header, wal)
-        };
-        let mut pager = Pager {
-            disk,
-            wal,
-            checkpoint_size: CHECKPOINT_SIZE,
-            header,
-            committed: header,
-            clean: HashMap::new(),
-            dirty: BTreeMap::new(),
-            new,
-            failed: false,
-        };
-        // If this fails, because the disk is full for example, the data can
-        // still be read from the log.
-        if let Err(e) = pager.checkpoint()
-            && (pager.failed || matches!(e, Error::Corrupt(_)))
-        {
-            return Err(e);
         }
-        Ok(pager)
+        self.wal.publish_first(disk, self.header)?;
+        Ok(())
+    }
+
+    /// Lets others open and close the database.
+    fn open_gate(&mut self) {
+        if std::mem::take(&mut self.gate) {
+            self.disk.unlock(Lock::Gate);
+        }
+    }
+
+    /// Takes a snapshot: until [`Pager::end`], or a commit, this reads the
+    /// database as it is now, whatever others commit.
+    pub fn begin(&mut self) -> Result<()> {
+        if self.new {
+            return Ok(());
+        }
+        loop {
+            // A log can only be copied once no snapshot is left from while
+            // commits went to it. So the lock has to be for the log that is
+            // current at a moment when the lock is already held.
+            let current = self.read_state()?.current;
+            self.disk.lock(Lock::Snapshots(current), LockKind::Shared)?;
+            self.snapshot = Some(current);
+            let result = self
+                .read_state()
+                .and_then(|state| Ok(state.current == current && self.refresh(state)?));
+            match result {
+                Ok(true) => return Ok(()),
+                Ok(false) => self.end(),
+                Err(e) => {
+                    self.end();
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    /// Gives up the snapshot, if there is one.
+    pub fn end(&mut self) {
+        if let Some(log) = self.snapshot.take() {
+            self.disk.unlock(Lock::Snapshots(log));
+        }
+    }
+
+    fn read_state(&mut self) -> Result<State> {
+        if let Some(state) = State::read(self.disk.as_mut())? {
+            return Ok(state);
+        }
+        // It may just have been changing. That can't happen with the lock.
+        self.disk.lock(Lock::Commit, LockKind::Exclusive)?;
+        let state = State::read(self.disk.as_mut());
+        self.disk.unlock(Lock::Commit);
+        state?.ok_or_else(|| self.state_missing())
+    }
+
+    fn state_missing(&self) -> Error {
+        Error::corrupt(format!(
+            "the files in {} are damaged; close the database everywhere, then open it again",
+            self.disk.name(FileId::State)
+        ))
+    }
+
+    /// Catches up with other sessions. Returns whether the state was still up
+    /// to date.
+    fn refresh(&mut self, state: State) -> Result<bool> {
+        if state.failed {
+            self.failed = true;
+            self.check_usable()?;
+        }
+        let before = self.wal.last_commit();
+        let Some(main_file) = self.wal.refresh(self.disk.as_mut(), state)? else {
+            let now = self.read_state()?;
+            let same = (0..2).all(|i| {
+                let (now, then) = (now.logs[i], state.logs[i]);
+                (now.status, now.generation) == (then.status, then.generation)
+            });
+            if same {
+                return Err(Error::corrupt("a log is damaged"));
+            }
+            return Ok(false);
+        };
+        match main_file {
+            MainFile::Unchanged => {}
+            MainFile::Has(pages) => {
+                for (no, version) in pages {
+                    self.clean.remove(&(no, 0));
+                    if let Some(page) = self.clean.remove(&(no, version)) {
+                        self.clean.insert((no, 0), page);
+                    }
+                }
+            }
+            MainFile::Changed => self.clean.retain(|&(_, version), _| version != 0),
+        }
+        if self.dirty.is_empty() {
+            self.header = state.header;
+        } else {
+            debug_assert_eq!(before, state.last_commit, "changes to an old version");
+        }
+        Ok(true)
+    }
+
+    /// Keeps others from committing, and moves on to the newest version of the
+    /// database, for the changes to be made there. [`Pager::commit`] and
+    /// [`Pager::rollback`] end this.
+    pub fn start_writing(&mut self) -> Result<()> {
+        if self.writing || self.new {
+            return Ok(());
+        }
+        self.disk.lock(Lock::Commit, LockKind::Exclusive)?;
+        self.writing = true;
+        let result = self.catch_up();
+        if result.is_err() {
+            self.stop_writing();
+        }
+        result
+    }
+
+    fn stop_writing(&mut self) {
+        if std::mem::take(&mut self.writing) {
+            self.disk.unlock(Lock::Commit);
+        }
+    }
+
+    /// Moves on to the newest version of the database, and cleans up after a
+    /// session that was killed while it held the lock for commits.
+    fn catch_up(&mut self) -> Result<()> {
+        let state = State::read(self.disk.as_mut())?.ok_or_else(|| self.state_missing())?;
+        if state.failed {
+            self.failed = true;
+            return self.check_usable();
+        }
+        if !self.refresh(state)? {
+            return Err(Error::corrupt("a log is damaged"));
+        }
+        if state.busy {
+            let result = self.wal.clean_up(self.disk.as_mut());
+            result.map_err(|e| self.append_failed(e))?;
+        }
+        Ok(())
+    }
+
+    /// Takes note of a failure to write to a log. Needs the lock for commits.
+    fn append_failed(&mut self, e: AppendError) -> Error {
+        if e.outcome != Outcome::Unchanged {
+            self.failed = true;
+            // Others must not build on this either. If they can't be told,
+            // they find the log busy, and clean up.
+            let _ = self
+                .wal
+                .publish(self.disk.as_mut(), |state| state.failed = true);
+        }
+        match e.outcome {
+            Outcome::Unknown => Error::Uncertain(e.error),
+            _ => Error::Io(e.error),
+        }
     }
 
     #[cfg(test)]
@@ -237,6 +455,11 @@ impl Pager {
     #[cfg(test)]
     pub fn set_checkpoint_size(&mut self, size: u64) {
         self.checkpoint_size = size;
+    }
+
+    /// Changes whenever a table definition does.
+    pub fn schema_version(&self) -> u32 {
+        self.header.schema_version
     }
 
     /// The root page of the catalog, or 0 if the database is new.
@@ -270,20 +493,23 @@ impl Pager {
         if self.dirty.contains_key(&no) {
             return Ok(&self.dirty[&no]);
         }
-        if !self.clean.contains_key(&no) {
-            let page = self.read(no)?;
-            self.cache(no, page);
+        let last = self.wal.last_commit();
+        let key = (no, self.wal.version(no, last));
+        if !self.clean.contains_key(&key) {
+            let page = self.read(no, last)?;
+            self.cache(key, page);
         }
-        Ok(&self.clean[&no])
+        Ok(&self.clean[&key])
     }
 
     /// Returns a page to change. The change is written by the next commit.
     pub fn page_mut(&mut self, no: PageNo) -> Result<&mut Page> {
         self.check_number(no)?;
         if !self.dirty.contains_key(&no) {
-            let page = match self.clean.remove(&no) {
+            let last = self.wal.last_commit();
+            let page = match self.clean.remove(&(no, self.wal.version(no, last))) {
                 Some(page) => page,
-                None => self.read(no)?,
+                None => self.read(no, last)?,
             };
             self.dirty.insert(no, page);
         }
@@ -324,35 +550,43 @@ impl Pager {
     /// Makes all changes durable. If this fails, they are forgotten, as by
     /// [`Pager::rollback`], except that with [`Error::Uncertain`] they may be
     /// there after the database has been reopened.
+    ///
+    /// This ends the snapshot. If others can commit, the changes must have
+    /// been made after [`Pager::start_writing`].
     pub fn commit(&mut self) -> Result<()> {
         if self.dirty.is_empty() {
+            self.rollback();
             return Ok(());
         }
         let result = if self.new {
             self.create().map_err(Error::from)
         } else {
-            self.append_to_log()
+            self.start_writing().and_then(|()| self.append_to_log())
         };
         if let Err(e) = result {
             self.rollback();
             return Err(e);
         }
-        self.committed = self.header;
+        let last = self.wal.last_commit();
         for (no, page) in std::mem::take(&mut self.dirty) {
-            self.cache(no, page);
+            self.cache((no, self.wal.version(no, last)), page);
         }
-        if self.wal.length() > self.checkpoint_size {
-            // The commit is safe in the log whether or not this works. If it
-            // doesn't, the next commit tries again.
-            let _ = self.checkpoint();
-        }
+        self.end();
+        self.stop_writing();
+        // The commit is safe in the log whether or not this works. If it
+        // doesn't, the next commit tries again.
+        let _ = self.checkpoint(self.checkpoint_size);
         Ok(())
     }
 
-    /// Forgets all changes since the last commit.
+    /// Forgets all changes since the last commit, and ends the snapshot.
     pub fn rollback(&mut self) {
         self.dirty.clear();
-        self.header = self.committed;
+        if !self.new {
+            self.header = self.wal.state().header;
+        }
+        self.end();
+        self.stop_writing();
     }
 
     fn check_number(&self, no: PageNo) -> Result<()> {
@@ -362,10 +596,23 @@ impl Pager {
         Ok(())
     }
 
-    /// Reads a page as of the last commit.
-    fn read(&mut self, no: PageNo) -> Result<Box<Page>> {
+    /// Reads a page as it was after a commit. What the main file has must not
+    /// be newer than that.
+    fn read(&mut self, no: PageNo, commit: u64) -> Result<Box<Page>> {
         let mut page = Box::new([0; PAGE_SIZE]);
-        if !self.wal.read(self.disk.as_mut(), no, &mut page)? {
+        let place = self.wal.read(self.disk.as_mut(), no, commit, &mut page)?;
+        if let Place::Gone(log) = place {
+            // Whoever has the lock for commits can't wait for it, but the
+            // state isn't changing then either.
+            let now = match self.writing {
+                true => State::read(self.disk.as_mut())?.ok_or_else(|| self.state_missing())?,
+                false => self.read_state()?,
+            };
+            if self.wal.is_same_log(log, &now) {
+                return Err(damaged(self.disk.as_ref(), LOGS[log]));
+            }
+        }
+        if place != Place::Log {
             let result = self.disk.read(FileId::Main, offset(no), &mut page[..]);
             result.map_err(|e| match e.kind() {
                 std::io::ErrorKind::UnexpectedEof => too_short(),
@@ -376,12 +623,12 @@ impl Pager {
         Ok(page)
     }
 
-    fn cache(&mut self, no: PageNo, page: Box<Page>) {
+    fn cache(&mut self, key: (PageNo, u64), page: Box<Page>) {
         if self.clean.len() >= CACHE_PAGES {
             // Crude, but it bounds memory, and the hot pages soon return.
             self.clean.clear();
         }
-        self.clean.insert(no, page);
+        self.clean.insert(key, page);
     }
 
     /// Commits by adding the changed pages to the log.
@@ -391,17 +638,12 @@ impl Pager {
         }
         let header = self.header.encode();
         let mut pages: Vec<(PageNo, &Page)> = Vec::with_capacity(self.dirty.len() + 1);
-        if self.header != self.committed {
+        if self.header != self.wal.state().header {
             pages.push((0, &header));
         }
         pages.extend(self.dirty.iter().map(|(no, page)| (*no, &**page)));
-        self.wal.append(self.disk.as_mut(), &pages).map_err(|e| {
-            self.failed = e.outcome != Outcome::Unchanged;
-            match e.outcome {
-                Outcome::Unknown => Error::Uncertain(e.error),
-                _ => Error::Io(e.error),
-            }
-        })
+        let result = self.wal.append(self.disk.as_mut(), &pages, self.header);
+        result.map_err(|e| self.append_failed(e))
     }
 
     /// Makes the first commit, which creates the database. It goes straight
@@ -425,47 +667,157 @@ impl Pager {
             return Err(e);
         }
         self.new = false;
+        let header = self.header;
+        let published = self
+            .wal
+            .publish(self.disk.as_mut(), |state| state.header = header);
+        if published.is_err() {
+            // The database is there, but others would take it for a new one.
+            self.failed = true;
+        } else {
+            self.open_gate();
+        }
+        published
+    }
+
+    /// Copies what the older log holds to the main file, if there is one, and
+    /// the current log if it is longer than `limit`. Commits then go to the
+    /// other log. Logs that a snapshot still needs are left for later.
+    fn checkpoint(&mut self, limit: u64) -> Result<()> {
+        debug_assert!(self.snapshot.is_none() && !self.writing);
+        while self.wal.older().is_some() || self.wal.length() > limit {
+            if !self.disk.try_lock(Lock::Checkpoint, LockKind::Exclusive)? {
+                // Another session is doing it.
+                return Ok(());
+            }
+            let result = self.copy_older_log(limit);
+            self.disk.unlock(Lock::Checkpoint);
+            if !result? {
+                return Ok(());
+            }
+        }
         Ok(())
     }
 
-    /// Copies the pages in the log to the main file, then empties the log.
+    /// One step of a checkpoint. Returns whether it could be done.
+    fn copy_older_log(&mut self, limit: u64) -> Result<bool> {
+        // Nobody else can copy a log now, so once one is the older, it stays
+        // that, and nothing is added to it. Only then does it make sense to
+        // ask who still needs to read from before it.
+        let state = self.read_state()?;
+        if !self.refresh(state)? {
+            return Ok(false);
+        }
+        if self.wal.older().is_none() {
+            self.start_writing()?;
+            let switched = self.switch_logs(limit);
+            self.stop_writing();
+            switched?;
+        }
+        let Some(older) = self.wal.older() else {
+            return Ok(true);
+        };
+        // Snapshots from before the switch may need what the main file has.
+        // New ones don't, so the lock doesn't have to be kept.
+        let lock = Lock::Snapshots(older);
+        if !self.disk.try_lock(lock, LockKind::Exclusive)? {
+            return Ok(false);
+        }
+        self.disk.unlock(lock);
+
+        let id = self.copy_log(older)?;
+        self.start_writing()?;
+        let mut state = *self.wal.state();
+        state.sequence += 1;
+        state.logs[older].status = LogStatus::Retired;
+        state.header.id = id;
+        state.main_synced = true;
+        // This session then learns of it like any other.
+        let result = state.write(self.disk.as_mut()).map_err(Error::from);
+        let result = result.and_then(|()| self.catch_up());
+        self.stop_writing();
+        result?;
+        Ok(true)
+    }
+
+    /// Makes commits go to the other log, if nobody else has done that, and if
+    /// the current one is long enough.
+    fn switch_logs(&mut self, limit: u64) -> Result<()> {
+        if self.wal.older().is_none() && self.wal.length() > limit {
+            let result = self.wal.switch(self.disk.as_mut());
+            result.map_err(|e| self.append_failed(e))?;
+        }
+        Ok(())
+    }
+
+    /// Copies the pages in the older log to the main file, and returns the id
+    /// that this has given it.
     ///
     /// Until the main file has been synced the log keeps everything, so this
-    /// can fail or be interrupted at any point and be done again.
-    fn checkpoint(&mut self) -> Result<()> {
-        if self.wal.is_empty() {
-            return Ok(());
-        }
-        for no in self.wal.page_numbers() {
+    /// can fail or be interrupted at any point and be done again. Until then,
+    /// others read these pages from the log too.
+    fn copy_log(&mut self, older: usize) -> Result<u64> {
+        // As of the log's last commit, even if the other log has newer pages:
+        // the main file's id promises exactly this state.
+        let LogState {
+            last_commit,
+            generation,
+            ..
+        } = self.wal.state().logs[older];
+        for (no, _) in self.wal.newest_in(older) {
             if no != 0 {
-                let page = self.read(no)?;
+                let page = self.read(no, last_commit)?;
                 self.disk.write(FileId::Main, offset(no), &page[..])?;
             }
         }
         let header = Header {
-            id: self.wal.next_id(),
-            ..self.committed
+            id: generation,
+            ..Header::decode(&*self.read(0, last_commit)?)?
         };
         self.disk.write(FileId::Main, 0, &header.encode()[..])?;
         self.disk.sync(FileId::Main)?;
-        let result = self.wal.reset(self.disk.as_mut());
-        if self.wal.is_empty() {
-            self.failed = result.is_err();
-            self.header.id = header.id;
-            self.committed.id = header.id;
-        }
-        result.map_err(Error::from)
+        Ok(generation)
     }
 
-    /// Forgets uncommitted changes, brings the main file up to date and
-    /// removes the log. If this fails, the log stays, and the next open does
-    /// the work instead.
+    /// Forgets uncommitted changes. If nobody else has the database open, this
+    /// brings the main file up to date and removes the logs and the lock
+    /// folder. If that fails, the logs stay, and the next open does the work
+    /// instead.
     pub fn close(&mut self) -> Result<()> {
+        if std::mem::replace(&mut self.closed, true) {
+            return Ok(());
+        }
         self.rollback();
-        self.check_usable()?;
-        if self.disk.log_exists() {
-            self.checkpoint()?;
-            self.disk.remove_log()?;
+        if !self.gate {
+            self.disk.lock(Lock::Gate, LockKind::Exclusive)?;
+            self.gate = true;
+        }
+        self.disk.unlock(Lock::Open);
+        let last = self.disk.try_lock(Lock::Open, LockKind::Exclusive)?;
+        let mut result = self.check_usable();
+        if last {
+            if result.is_ok() && !self.new {
+                result = self.remove_logs();
+            }
+            self.disk.remove_folder();
+        } else {
+            self.disk.unlock(Lock::Gate);
+        }
+        result
+    }
+
+    /// Copies everything to the main file, and removes the logs.
+    fn remove_logs(&mut self) -> Result<()> {
+        // Catches up with what others did before they closed the database.
+        self.start_writing()?;
+        self.stop_writing();
+        self.checkpoint(0)?;
+        if self.wal.is_empty() {
+            for (index, log) in LOGS.into_iter().enumerate() {
+                if self.wal.state().logs[index].status != LogStatus::Absent {
+                    self.disk.remove_log(log)?;
+                }
+            }
         }
         Ok(())
     }
@@ -500,9 +852,13 @@ fn too_short() -> Error {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
     use super::*;
+    use crate::interleave::interleave;
     use crate::sim_disk::{Fault, SimDisk};
     use crate::storage::btree;
+    use crate::test_util::Random;
 
     fn open(disk: &SimDisk) -> Pager {
         Pager::open(Box::new(disk.clone())).unwrap()
@@ -529,6 +885,265 @@ mod tests {
         assert_eq!(pager.page(no).unwrap()[0], 1);
     }
 
+    /// Several sessions commit random pages, and take snapshots at random
+    /// moments. Each has to see what its snapshot had, through other sessions'
+    /// commits, switches of the log and checkpoints.
+    #[test]
+    fn a_snapshot_stays_as_it_was() {
+        const PAGES: usize = 12;
+        let (mut both, mut old) = (0, 0);
+        for seed in 0..40 {
+            let mut random = Random::new(seed);
+            let disk = SimDisk::new();
+            let open = || {
+                let mut pager = open(&disk);
+                pager.set_checkpoint_size(40_000);
+                pager
+            };
+            let mut first = open();
+            for _ in 0..PAGES {
+                first.allocate().unwrap();
+            }
+            first.set_catalog_root(1);
+            first.commit().unwrap();
+            // Each session with what it has to see, if it has a snapshot.
+            let mut sessions = vec![(first, None), (open(), None), (open(), None)];
+            let mut latest = [0; PAGES];
+            for round in 1..200 {
+                let (pager, snapshot) = &mut sessions[random.below(3) as usize];
+                match random.below(6) {
+                    0 if snapshot.is_none() => {
+                        pager.begin().unwrap();
+                        *snapshot = Some(latest);
+                    }
+                    1 if snapshot.is_some() => {
+                        pager.end();
+                        *snapshot = None;
+                    }
+                    2 if snapshot.is_none() => {
+                        // Leaves, and comes back knowing nothing.
+                        pager.close().unwrap();
+                        *pager = open();
+                    }
+                    _ if snapshot.is_none() => {
+                        pager.start_writing().unwrap();
+                        for _ in 0..=random.below(3) {
+                            let index = random.below(PAGES as u64) as usize;
+                            let page = pager.page_mut(index as u32 + 1).unwrap();
+                            assert_eq!(page[7], latest[index], "{seed}, {round}");
+                            page[7] = round;
+                            latest[index] = round;
+                        }
+                        pager.commit().unwrap();
+                        both += u32::from(pager.wal.older().is_some());
+                    }
+                    _ => {}
+                }
+                for (pager, snapshot) in &mut sessions {
+                    // A few pages, so that others stay in the cache unseen.
+                    let index = random.below(PAGES as u64) as usize;
+                    if let Some(expected) = snapshot {
+                        let found = pager.page(index as u32 + 1).unwrap()[7];
+                        assert_eq!(found, expected[index], "{seed}, {round}");
+                        old += u32::from(found != latest[index]);
+                    } else if random.below(3) == 0 {
+                        pager.begin().unwrap();
+                        let found = pager.page(index as u32 + 1).unwrap()[7];
+                        assert_eq!(found, latest[index], "{seed}, {round}");
+                        pager.end();
+                    }
+                }
+            }
+            drop(sessions);
+            assert!(!disk.has_folder() && !LOGS.iter().any(|&log| disk.exists(log)));
+            let mut pager = open();
+            for (index, expected) in latest.iter().enumerate() {
+                assert_eq!(pager.page(index as u32 + 1).unwrap()[7], *expected);
+            }
+        }
+        assert!(both > 100 && old > 100, "{both}, {old}");
+    }
+
+    /// Sessions take snapshots while others commit, switch logs and copy them.
+    /// A snapshot has to have exactly what some commit left.
+    #[test]
+    fn snapshots_are_consistent_at_any_moment() {
+        const PAGES: u32 = 8;
+        for seed in 0..400 {
+            let disk = SimDisk::new();
+            let mut pager = open(&disk);
+            for _ in 0..PAGES {
+                pager.allocate().unwrap();
+            }
+            pager.set_catalog_root(1);
+            pager.commit().unwrap();
+            // What the pages have after each commit.
+            let history = Mutex::new(HashMap::from([(0, [0; PAGES as usize])]));
+            interleave(&disk, seed, 4, |index, disk| {
+                let mut random = Random::new(seed * 4 + index as u64);
+                let mut pager = open(&disk);
+                pager.set_checkpoint_size(5_000);
+                for round in 0..12 {
+                    if index < 2 {
+                        let no = random.below(PAGES.into()) as u32 + 1;
+                        pager.start_writing().unwrap();
+                        let last = pager.wal.last_commit();
+                        let mut pages = history.lock().unwrap()[&last];
+                        pages[no as usize - 1] = index as u8 * 100 + round + 1;
+                        pager.page_mut(no).unwrap()[7] = pages[no as usize - 1];
+                        // Others can see it before this returns.
+                        history.lock().unwrap().insert(last + 1, pages);
+                        pager.commit().unwrap();
+                    } else {
+                        pager.clean.clear();
+                        pager.begin().unwrap();
+                        let commit = pager.wal.last_commit();
+                        let expected = history.lock().unwrap()[&commit];
+                        for no in 1..=PAGES {
+                            let found = pager.page(no).unwrap()[7];
+                            assert_eq!(found, expected[no as usize - 1], "{seed}");
+                        }
+                        pager.end();
+                    }
+                }
+                pager.close().unwrap();
+            });
+        }
+    }
+
+    /// Commits go to the other log just when a session is about to take the
+    /// lock for snapshots of the first. It must not end up with that lock and
+    /// a snapshot of the second.
+    #[test]
+    fn a_snapshot_has_the_lock_for_its_log() {
+        let disk = SimDisk::new();
+        let mut writer = open(&disk);
+        // Two commits make a log long enough.
+        writer.set_checkpoint_size(5_000);
+        for _ in 0..3 {
+            writer.allocate().unwrap();
+        }
+        writer.set_catalog_root(1);
+        writer.commit().unwrap();
+        let mut reader = open(&disk);
+        let writer = Arc::new(Mutex::new(writer));
+        let commit = {
+            let writer = writer.clone();
+            move |no| {
+                let mut writer = writer.lock().unwrap();
+                writer.page_mut(no).unwrap()[7] += 1;
+                writer.commit().unwrap();
+            }
+        };
+        commit(1);
+        assert_eq!(writer.lock().unwrap().wal.state().current, 0);
+        disk.interrupt(Lock::Snapshots(0), {
+            let commit = commit.clone();
+            move || {
+                commit(2);
+                commit(3);
+            }
+        });
+        reader.begin().unwrap();
+        assert_eq!(reader.wal.state().current, 1);
+        // This would be copied to the main file if nobody had a snapshot.
+        commit(1);
+        commit(2);
+        for no in 1..=3 {
+            assert_eq!(reader.page(no).unwrap()[7], 1, "page {no}");
+        }
+        reader.end();
+    }
+
+    /// The state may be changing just when a session looks whether a log has
+    /// been emptied. That is no damage.
+    #[test]
+    fn a_state_that_is_changing_is_read_again() {
+        let disk = SimDisk::new();
+        let mut writer = open(&disk);
+        writer.set_checkpoint_size(0);
+        writer.allocate().unwrap();
+        writer.set_catalog_root(1);
+        writer.commit().unwrap();
+        let mut holder = open(&disk);
+        holder.begin().unwrap();
+        writer.page_mut(1).unwrap()[7] = 1;
+        writer.commit().unwrap();
+        // The page is in the first log, and the snapshot is of the second.
+        let mut reader = open(&disk);
+        reader.begin().unwrap();
+        holder.end();
+        writer.checkpoint(0).unwrap();
+        let mut file: Box<dyn Disk> = Box::new(disk.clone());
+        file.truncate(FileId::Log, 0).unwrap();
+
+        file.open_folder().unwrap();
+        let mut good = vec![0; file.length(FileId::State).unwrap() as usize];
+        file.read(FileId::State, 0, &mut good).unwrap();
+        let torn = vec![0xFF; good.len()];
+        file.write(FileId::State, 0, &torn).unwrap();
+        disk.interrupt(Lock::Commit, move || {
+            file.write(FileId::State, 0, &good).unwrap();
+        });
+        assert_eq!(reader.page(1).unwrap()[7], 1);
+    }
+
+    /// A session that does nothing for a while may miss that both logs were
+    /// copied. What it has cached from the main file is then out of date, even
+    /// for pages that only the first of them had.
+    #[test]
+    fn a_session_notices_that_both_logs_were_copied() {
+        let disk = SimDisk::new();
+        let mut writer = open(&disk);
+        writer.set_checkpoint_size(0);
+        for _ in 0..2 {
+            writer.allocate().unwrap();
+        }
+        writer.set_catalog_root(1);
+        writer.commit().unwrap();
+        let (mut idle, mut holder) = (open(&disk), open(&disk));
+        idle.begin().unwrap();
+        assert_eq!(idle.page(1).unwrap()[7], 0);
+        idle.end();
+
+        holder.begin().unwrap();
+        for no in 1..=2 {
+            writer.page_mut(no).unwrap()[7] = 9;
+            writer.commit().unwrap();
+        }
+        // Reads the logs, but not the pages.
+        idle.begin().unwrap();
+        idle.end();
+        holder.end();
+        writer.checkpoint(0).unwrap();
+        assert!(writer.wal.is_empty());
+        idle.begin().unwrap();
+        for no in 1..=2 {
+            assert_eq!(idle.page(no).unwrap()[7], 9, "page {no}");
+        }
+        idle.end();
+    }
+
+    /// Without anything to wait for, no log grows much beyond the limit.
+    #[test]
+    fn logs_are_used_in_turn() {
+        let disk = SimDisk::new();
+        let mut pager = open(&disk);
+        pager.set_checkpoint_size(40_000);
+        let no = pager.allocate().unwrap();
+        pager.set_catalog_root(no);
+        pager.commit().unwrap();
+        for round in 0..200 {
+            pager.page_mut(no).unwrap()[7] = round;
+            pager.commit().unwrap();
+            assert!(pager.wal.older().is_none());
+            for log in LOGS {
+                assert!(disk.content(log).len() < 100_000);
+            }
+        }
+        assert!(LOGS.iter().all(|&log| disk.exists(log)));
+    }
+
     #[test]
     fn any_changed_byte_is_noticed() {
         let disk = SimDisk::new();
@@ -537,6 +1152,7 @@ mod tests {
         pager.set_catalog_root(root);
         btree::insert(&mut pager, root, 1, b"value").unwrap();
         pager.commit().unwrap();
+        drop(pager);
         let content = disk.content(FileId::Main);
         for (at, byte) in content.iter().enumerate() {
             disk.damage(FileId::Main, at, byte ^ 0x10);
@@ -549,17 +1165,21 @@ mod tests {
 
     #[test]
     fn a_failed_append_is_harmless_but_a_failed_sync_is_not() {
-        // The operations are: create the log, sync the main file, sync the
-        // directory, make the log longer (which may fail), write its header,
-        // sync it, write a frame, sync it.
+        // The operations are: take the lock, set the log to busy, create it,
+        // sync the main file, sync the directory, make the log longer (which
+        // may fail), write its header, sync it, write a frame, sync it, tell
+        // other sessions.
         for (operation, usable, uncertain) in [
             (0, true, false),
-            (1, false, false),
-            (2, false, false),
-            (4, true, false),
-            (5, false, false),
+            (1, true, false),
+            (2, true, false),
+            (3, false, false),
+            (4, false, false),
             (6, true, false),
-            (7, false, true),
+            (7, false, false),
+            (8, true, false),
+            (9, false, true),
+            (10, false, true),
         ] {
             let disk = SimDisk::new();
             let mut pager = open(&disk);
@@ -579,7 +1199,7 @@ mod tests {
                 pager.page_mut(no).unwrap()[0] = 2;
                 pager.commit().unwrap();
                 drop(pager);
-                assert!(!disk.log_exists());
+                assert!(!disk.exists(FileId::Log));
                 assert_eq!(open(&disk).page(no).unwrap()[0], 2);
             }
         }

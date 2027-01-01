@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 
+use crate::changes::{self, TableId};
 use crate::error::{Error, Result};
 use crate::sql::ast::Column;
 use crate::storage::btree::{self, Cursor};
@@ -15,7 +16,7 @@ use crate::value::{DataType, Value};
 
 pub struct Table {
     pub name: String,
-    pub root: PageNo,
+    pub id: TableId,
     pub columns: Vec<Column>,
 }
 
@@ -36,7 +37,9 @@ impl Table {
 
 pub struct Catalog {
     tables: HashMap<String, Table>,
-    /// The names of the tables created since the last commit.
+    /// The version of the definitions that this has.
+    version: u32,
+    /// The names of the tables created since the last commit, in order.
     uncommitted: Vec<String>,
 }
 
@@ -56,7 +59,7 @@ impl Catalog {
             match row::decode(entry)?.as_slice() {
                 [Value::Text(name), Value::Integer(root)] => tables.push(Table {
                     name: name.clone(),
-                    root: PageNo::try_from(*root).map_err(|_| damaged())?,
+                    id: TableId::Stored(PageNo::try_from(*root).map_err(|_| damaged())?),
                     columns: Vec::new(),
                 }),
                 [
@@ -77,16 +80,50 @@ impl Catalog {
         let tables = tables.into_iter().map(|t| (t.name.clone(), t)).collect();
         Ok(Catalog {
             tables,
+            version: pager.schema_version(),
             uncommitted: Vec::new(),
         })
     }
 
-    /// To be called when the pager has committed.
-    pub fn commit(&mut self) {
-        self.uncommitted.clear();
+    /// Whether the definitions in the file are the ones that this has, leaving
+    /// aside tables created since the last commit.
+    pub fn is_current(&self, pager: &Pager) -> bool {
+        self.version == pager.schema_version()
     }
 
-    /// To be called when the pager has rolled back.
+    /// Writes the definitions of the tables created since the last commit,
+    /// and gives each a root page. Returns these, in the order in which the
+    /// tables were created.
+    pub fn apply(&self, pager: &mut Pager) -> Result<Vec<PageNo>> {
+        let mut roots = Vec::with_capacity(self.uncommitted.len());
+        for name in &self.uncommitted {
+            let root = btree::create(pager)?;
+            let entries = encode_table(name, root, &self.tables[name].columns)?;
+            changes::append(pager, pager.catalog_root(), &entries)?;
+            pager.schema_changed();
+            roots.push(root);
+        }
+        Ok(roots)
+    }
+
+    /// Whether any tables have been created since the last commit.
+    pub fn has_changes(&self) -> bool {
+        !self.uncommitted.is_empty()
+    }
+
+    /// To be called when the pager has committed, with what
+    /// [`Catalog::apply`] returned, and the version of the definitions if this
+    /// has all of them.
+    pub fn commit(&mut self, roots: &[PageNo], version: Option<u32>) {
+        self.version = version.unwrap_or(self.version);
+        for (name, &root) in self.uncommitted.drain(..).zip(roots) {
+            if let Some(table) = self.tables.get_mut(&name) {
+                table.id = TableId::Stored(root);
+            }
+        }
+    }
+
+    /// Forgets the tables created since the last commit.
     pub fn rollback(&mut self) {
         for name in self.uncommitted.drain(..) {
             self.tables.remove(&name);
@@ -99,12 +136,8 @@ impl Catalog {
             .ok_or_else(|| Error::Semantic(format!("there is no table '{name}'")))
     }
 
-    pub fn create_table(
-        &mut self,
-        pager: &mut Pager,
-        name: String,
-        columns: Vec<Column>,
-    ) -> Result<()> {
+    /// Adds a table. It is written to the file by [`Catalog::apply`].
+    pub fn create_table(&mut self, name: String, columns: Vec<Column>) -> Result<()> {
         if self.tables.contains_key(&name) {
             return Err(Error::Semantic(format!("table '{name}' already exists")));
         }
@@ -117,25 +150,14 @@ impl Catalog {
             }
         }
 
-        let root = btree::create(pager)?;
-        let mut entries = vec![vec![
-            Value::Text(name.clone()),
-            Value::Integer(i64::from(root)),
-        ]];
-        entries.extend(columns.iter().map(|c| {
-            vec![
-                Value::Text(c.name.clone()),
-                Value::Integer(encode_type(c.data_type)),
-                Value::Boolean(c.not_null),
-            ]
-        }));
-        append(pager, pager.catalog_root(), entries.into_iter().map(Ok))?;
-        pager.schema_changed();
+        // The root page isn't known yet, but any takes up the same space.
+        for entry in encode_table(&name, 0, &columns)? {
+            btree::check_size(&entry)?;
+        }
 
-        // Last, so that the catalog is unchanged if anything above fails.
         let table = Table {
             name: name.clone(),
-            root,
+            id: TableId::New(self.uncommitted.len()),
             columns,
         };
         self.uncommitted.push(name.clone());
@@ -144,23 +166,21 @@ impl Catalog {
     }
 }
 
-/// Adds rows to the end of a tree, giving each the next unused key. Returns
-/// how many there were.
-pub fn append(
-    pager: &mut Pager,
-    root: PageNo,
-    rows: impl Iterator<Item = Result<Vec<Value>>>,
-) -> Result<u64> {
-    let mut last = btree::last_key(pager, root)?.unwrap_or(0);
-    let mut added = 0;
-    for row in rows {
-        last = last
-            .checked_add(1)
-            .ok_or_else(|| Error::Limit("the table has run out of row ids".into()))?;
-        btree::insert(pager, root, last, &row::encode(&row?)?)?;
-        added += 1;
+/// The rows of the catalog that define a table.
+fn encode_table(name: &str, root: PageNo, columns: &[Column]) -> Result<Vec<Vec<u8>>> {
+    let table = [
+        Value::Text(name.to_string()),
+        Value::Integer(i64::from(root)),
+    ];
+    let mut entries = vec![row::encode(&table)?];
+    for column in columns {
+        entries.push(row::encode(&[
+            Value::Text(column.name.clone()),
+            Value::Integer(encode_type(column.data_type)),
+            Value::Boolean(column.not_null),
+        ])?);
     }
-    Ok(added)
+    Ok(entries)
 }
 
 fn encode_type(data_type: DataType) -> i64 {

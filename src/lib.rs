@@ -24,11 +24,16 @@
 #![forbid(unsafe_code)]
 
 mod catalog;
+mod changes;
 #[cfg(test)]
 mod crash_tests;
 mod error;
 mod exec;
 mod expr;
+#[cfg(test)]
+mod interleave;
+#[cfg(test)]
+mod program_tests;
 #[cfg(test)]
 mod sim_disk;
 mod sql;
@@ -44,6 +49,7 @@ pub use exec::QueryResult;
 pub use value::{DataType, Value};
 
 use catalog::Catalog;
+use changes::Changes;
 use sql::ast::Command;
 use storage::disk::{Disk, RealDisk};
 use storage::pager::Pager;
@@ -55,6 +61,8 @@ use storage::pager::Pager;
 pub struct Database {
     pager: Pager,
     catalog: Catalog,
+    /// What the current transaction has changed.
+    changes: Changes,
     transaction: Transaction,
 }
 
@@ -76,10 +84,13 @@ impl Database {
 
     fn open_on(disk: Box<dyn Disk>) -> Result<Database> {
         let mut pager = Pager::open(disk)?;
+        pager.begin()?;
         let catalog = Catalog::load(&mut pager)?;
+        pager.end();
         Ok(Database {
             pager,
             catalog,
+            changes: Changes::default(),
             transaction: Transaction::None,
         })
     }
@@ -130,6 +141,7 @@ impl Database {
         match command {
             Command::Begin if open => Err(Error::Semantic("a transaction is already open".into())),
             Command::Begin => {
+                self.begin()?;
                 self.transaction = Transaction::Open;
                 Ok(QueryResult::Begun)
             }
@@ -138,6 +150,7 @@ impl Database {
             }
             Command::Commit => {
                 self.commit()?;
+                self.pager.end();
                 self.transaction = Transaction::None;
                 Ok(QueryResult::Committed)
             }
@@ -147,24 +160,52 @@ impl Database {
                 Ok(QueryResult::RolledBack)
             }
             Command::Statement(statement) => {
-                let result = exec::execute(&mut self.pager, &mut self.catalog, statement)?;
+                if !open {
+                    self.begin()?;
+                }
+                let result = exec::execute(
+                    &mut self.pager,
+                    &mut self.catalog,
+                    &mut self.changes,
+                    statement,
+                )?;
                 if !open {
                     self.commit()?;
+                    self.pager.end();
                 }
                 Ok(result)
             }
         }
     }
 
+    /// Takes a snapshot of the database as it is now.
+    fn begin(&mut self) -> Result<()> {
+        self.pager.begin()?;
+        if !self.catalog.is_current(&self.pager) {
+            self.catalog = Catalog::load(&mut self.pager)?;
+        }
+        Ok(())
+    }
+
     fn commit(&mut self) -> Result<()> {
+        if self.changes.is_empty() && !self.catalog.has_changes() {
+            return Ok(());
+        }
+        self.pager.start_writing()?;
+        let knows_all = self.catalog.is_current(&self.pager);
+        let roots = self.catalog.apply(&mut self.pager)?;
+        self.changes.apply(&mut self.pager, &roots)?;
+        let version = knows_all.then(|| self.pager.schema_version());
         self.pager.commit()?;
-        self.catalog.commit();
+        self.catalog.commit(&roots, version);
+        self.changes.clear();
         Ok(())
     }
 
     fn rollback(&mut self) {
         self.pager.rollback();
         self.catalog.rollback();
+        self.changes.clear();
     }
 
     /// Closes the database, and reports any problem in doing so. A transaction
