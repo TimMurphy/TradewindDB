@@ -9,6 +9,7 @@ use crate::number;
 use crate::sql::ast::{
     Aggregate, Cast, CompareOp, Expr, Function, Kind, Name, Operator, Subquery, Summary,
 };
+use crate::time::{Date, Field, Timestamp};
 use crate::value::{DataType, Exact, Value};
 
 /// Finds the place and type of a column.
@@ -191,7 +192,7 @@ fn type_of(expr: &Expr<usize>, types: &[ExprType]) -> Result<ExprType> {
     let boolean = Some(DataType::Boolean);
     Ok(match expr {
         Expr::Literal(Exact(value)) => value.data_type(),
-        Expr::Parameter(_) => unreachable!("values have taken their place"),
+        Expr::Parameter(_) | Expr::Now(_) => unreachable!("values have taken their place"),
         Expr::Column(_) => unreachable!("only the table knows its type"),
         Expr::Negate(_) => {
             check_number(types[0], "'-'")?;
@@ -215,24 +216,11 @@ fn type_of(expr: &Expr<usize>, types: &[ExprType]) -> Result<ExprType> {
             boolean
         }
         Expr::Calculate(_, rest) => {
-            // All of a chain is either text or numbers, by how it is parsed.
-            let is_text = rest[0].0 == Operator::Concat;
-            let mut result = match is_text {
-                true => DataType::Text,
-                false => DataType::Integer,
-            };
-            // The first operand belongs to the first operator too.
-            let operators = rest[..1].iter().chain(rest).map(|(operator, _)| *operator);
-            for (operator, operand_type) in operators.zip(types) {
-                let user = format!("'{}'", symbol(operator));
-                match is_text {
-                    true => check_type(*operand_type, DataType::Text, &user)?,
-                    false => check_number(*operand_type, &user)?,
-                }
-                let common = operand_type.and_then(|other| number::common(result, other));
-                result = common.unwrap_or(result);
+            let mut result = types[0];
+            for ((operator, _), other) in rest.iter().zip(&types[1..]) {
+                result = type_of_calculation(*operator, result, *other)?;
             }
-            Some(result)
+            result
         }
         Expr::Subquery(subquery) => match subquery.kind {
             Kind::Exists => boolean,
@@ -278,6 +266,44 @@ fn type_of(expr: &Expr<usize>, types: &[ExprType]) -> Result<ExprType> {
                 }
             }
             common
+        }
+    })
+}
+
+/// The type of what an operator gives for operands of these types.
+fn type_of_calculation(operator: Operator, left: ExprType, right: ExprType) -> Result<ExprType> {
+    use DataType::{Blob, Date, Integer, Text};
+    let user = format!("'{}'", symbol(operator));
+    if operator == Operator::Concat {
+        // It doesn't mix them.
+        let wanted = match left.or(right) {
+            Some(Blob) => Blob,
+            Some(_) => Text,
+            None => return Ok(None),
+        };
+        check_type(left, wanted, &user)?;
+        check_type(right, wanted, &user)?;
+        return Ok(Some(wanted));
+    }
+    // Days can be added to a date, and two dates have a distance in days.
+    Ok(match (operator, left, right) {
+        (Operator::Subtract, Some(Date), Some(Date)) => Some(Integer),
+        (Operator::Add | Operator::Subtract, Some(Date), Some(Integer))
+        | (Operator::Add, Some(Date), None)
+        | (Operator::Add, Some(Integer) | None, Some(Date)) => Some(Date),
+        (Operator::Subtract, None, Some(Date)) => Some(Integer),
+        // It is NULL, but would be a date if the other one were.
+        (Operator::Add | Operator::Subtract, None, None | Some(Integer))
+        | (Operator::Add, Some(Integer), None)
+        | (Operator::Subtract, Some(Date), None) => None,
+        _ => {
+            check_number(left, &user)?;
+            check_number(right, &user)?;
+            let common = match (left, right) {
+                (Some(left), Some(right)) => number::common(left, right),
+                (left, right) => left.or(right),
+            };
+            common.map(without_limits).or(Some(Integer))
         }
     })
 }
@@ -349,16 +375,46 @@ fn type_of_call(function: Function, types: &[ExprType]) -> Result<ExprType> {
             }
             types[0].map(without_limits).or(Some(DataType::Integer))
         }
-        Function::Length => {
-            check_type(types[0], DataType::Text, name)?;
-            Some(DataType::Integer)
-        }
-        Function::Lower | Function::Upper | Function::Substr => {
-            check_type(types[0], DataType::Text, name)?;
+        Function::Length | Function::Substr => {
+            let data_type = types[0].unwrap_or(DataType::Text);
+            if ![DataType::Text, DataType::Blob].contains(&data_type) {
+                return Err(Error::Type(format!(
+                    "{name} needs TEXT or BLOB, but was given {data_type}"
+                )));
+            }
             for data_type in &types[1..] {
                 check_type(*data_type, DataType::Integer, name)?;
             }
+            Some(match function {
+                Function::Length => DataType::Integer,
+                _ => data_type,
+            })
+        }
+        Function::Lower | Function::Upper => {
+            check_type(types[0], DataType::Text, name)?;
             Some(DataType::Text)
+        }
+        Function::ToTimestamp => {
+            check_type(types[0], DataType::Decimal(None), name)?;
+            Some(DataType::Timestamp)
+        }
+        Function::Extract(field) => {
+            match types[0] {
+                None | Some(DataType::Timestamp) => {}
+                Some(DataType::Date) if field.is_of_date() => {}
+                Some(DataType::Date) => {
+                    return Err(Error::Type(format!("a DATE has no {}", field.name())));
+                }
+                Some(other) => {
+                    return Err(Error::Type(format!(
+                        "{name} needs DATE or TIMESTAMP, but was given {other}"
+                    )));
+                }
+            }
+            Some(match field.is_exact() {
+                true => DataType::Decimal(None),
+                false => DataType::Integer,
+            })
         }
     })
 }
@@ -686,9 +742,23 @@ fn calculate(operator: Operator, left: Cow<Value>, right: &Value) -> Result<Valu
             text.push_str(b);
             return Ok(Value::Text(text));
         }
+        (Value::Blob(_), Value::Blob(b)) => {
+            let Value::Blob(bytes) = left.into_owned() else {
+                unreachable!("this was a BLOB before")
+            };
+            let mut bytes = Vec::from(bytes);
+            bytes.extend(b);
+            return Ok(Value::Blob(bytes.into()));
+        }
         (Value::Null, _) | (_, Value::Null) => return Ok(Value::Null),
         (Value::Real(_), _) | (_, Value::Real(_)) => {
             return calculate_real(operator, to_real(&left)?, to_real(right)?);
+        }
+        (Value::Date(a), Value::Date(b)) => {
+            return Ok(Value::Integer((a.days() - b.days()).into()));
+        }
+        (Value::Date(date), Value::Integer(days)) | (Value::Integer(days), Value::Date(date)) => {
+            return add_days(*date, operator, *days);
         }
         (left, right) => return calculate_decimal(operator, to_decimal(left)?, to_decimal(right)?),
     };
@@ -708,6 +778,18 @@ fn calculate(operator: Operator, left: Cow<Value>, right: &Value) -> Result<Valu
     let result =
         result.ok_or_else(|| out_of_range(format_args!("{a} {} {b}", symbol(operator))))?;
     Ok(Value::Integer(result))
+}
+
+/// Adds days to a date or subtracts them.
+fn add_days(date: Date, operator: Operator, days: i64) -> Result<Value> {
+    let start = i64::from(date.days());
+    let end = match operator {
+        Operator::Subtract => start.checked_sub(days),
+        _ => start.checked_add(days),
+    };
+    let end = end.and_then(|days| Date::from_days(i32::try_from(days).ok()?));
+    end.map(Value::Date)
+        .ok_or_else(|| out_of_range(format_args!("{date} {} {days}", symbol(operator))))
 }
 
 fn to_real(number: &Value) -> Result<f64> {
@@ -793,41 +875,60 @@ fn apply(function: Function, arguments: &[Cow<Value>]) -> Result<Value> {
             rounded.ok_or_else(|| out_of_range(format_args!("ROUND({value}, {places})")))?
         }
         (Function::Length, [Value::Text(text)]) => Value::Integer(text.chars().count() as i64),
+        (Function::Length, [Value::Blob(bytes)]) => Value::Integer(bytes.len() as i64),
+        (Function::ToTimestamp, [seconds]) if **seconds != Value::Null => {
+            let micros = to_decimal(seconds)?.multiply(&Decimal::from_integer(1_000_000));
+            let time = micros.and_then(|micros| Timestamp::from_micros(micros.to_integer()?));
+            let error = || out_of_range(format_args!("TO_TIMESTAMP({seconds})"));
+            Value::Timestamp(time.ok_or_else(error)?)
+        }
+        (Function::Extract(field), [Value::Date(date)]) => extract(field, (*date).into()),
+        (Function::Extract(field), [Value::Timestamp(time)]) => extract(field, *time),
         (Function::Lower, [Value::Text(text)]) => Value::Text(text.to_ascii_lowercase()),
         (Function::Upper, [Value::Text(text)]) => Value::Text(text.to_ascii_uppercase()),
-        (Function::Substr, [Value::Text(text), Value::Integer(start)]) => {
-            Value::Text(substring(text, *start, None))
-        }
-        (
-            Function::Substr,
-            [
-                Value::Text(text),
-                Value::Integer(start),
-                Value::Integer(length),
-            ],
-        ) => {
-            if *length < 0 {
+        (Function::Substr, values) if values.iter().any(|v| **v == Value::Null) => Value::Null,
+        (Function::Substr, [value, Value::Integer(start), rest @ ..]) => {
+            let length = match rest {
+                [Value::Integer(length)] => Some(*length),
+                _ => None,
+            };
+            if let Some(length @ ..0) = length {
                 return Err(Error::Arithmetic(format!(
                     "SUBSTR can't take {length} characters"
                 )));
             }
-            Value::Text(substring(text, *start, Some(*length)))
+            let (skipped, taken) = part(*start, length);
+            match value {
+                Value::Text(text) => Value::Text(text.chars().skip(skipped).take(taken).collect()),
+                Value::Blob(bytes) => {
+                    Value::Blob(bytes.iter().copied().skip(skipped).take(taken).collect())
+                }
+                _ => Value::Null,
+            }
         }
         _ => Value::Null,
     })
 }
 
-/// Takes `length` characters from `start`, or all from there, where the first
-/// has the number 1. Places before the first count too, but have no characters.
-fn substring(text: &str, start: i64, length: Option<i64>) -> String {
+/// How many characters or bytes to skip and how many to take, to get `length` of
+/// them from `start`, or all from there. The first has the number 1. Places before
+/// the first count too, but have nothing.
+fn part(start: i64, length: Option<i64>) -> (usize, usize) {
     let skipped = usize::try_from(start.saturating_sub(1)).unwrap_or(0);
-    let rest = text.chars().skip(skipped);
     let Some(length) = length else {
-        return rest.collect();
+        return (skipped, usize::MAX);
     };
     let end = start.saturating_add(length);
     let taken = usize::try_from(end.saturating_sub(start.max(1))).unwrap_or(0);
-    rest.take(taken).collect()
+    (skipped, taken)
+}
+
+fn extract(field: Field, time: Timestamp) -> Value {
+    let value = field.of(time);
+    match field.is_exact() {
+        true => Value::Decimal(Decimal::new(value.into(), 6).expect("it has up to 19 digits")),
+        false => Value::Integer(value),
+    }
 }
 
 /// One part of a pattern for `LIKE`.

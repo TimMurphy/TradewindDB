@@ -11,6 +11,7 @@ use crate::decimal::{Decimal, MAX_DIGITS};
 use crate::error::Result;
 use crate::nested::Nested;
 use crate::number;
+use crate::time::Field;
 use crate::value::{DataType, Digits, Exact, Value};
 
 /// How deeply expressions can nest. Parsing, evaluating and dropping an
@@ -26,8 +27,25 @@ const QUERY_DEPTH: usize = 10;
 
 /// Words that can't be used as the name of a table or column.
 const RESERVED: &[&str] = &[
-    "and", "case", "create", "distinct", "false", "from", "insert", "into", "is", "not", "null",
-    "or", "select", "table", "true", "values", "where",
+    "and",
+    "case",
+    "create",
+    "current_date",
+    "current_timestamp",
+    "distinct",
+    "false",
+    "from",
+    "insert",
+    "into",
+    "is",
+    "not",
+    "null",
+    "or",
+    "select",
+    "table",
+    "true",
+    "values",
+    "where",
 ];
 
 /// Words that go on after an expression in a `SELECT`, and so can only be the name
@@ -167,6 +185,8 @@ struct Parser<'a> {
     /// Whether the parameters have numbers, once there is one.
     numbered: Option<bool>,
     is_script: bool,
+    /// Whether the command uses the current time.
+    uses_time: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -184,6 +204,7 @@ impl<'a> Parser<'a> {
             parameters: 0,
             numbered: None,
             is_script: false,
+            uses_time: false,
         })
     }
 
@@ -270,6 +291,7 @@ impl<'a> Parser<'a> {
 
     fn command(&mut self) -> Result<Command> {
         self.queries = 0;
+        self.uses_time = false;
         for (word, command) in [
             ("begin", Command::Begin),
             ("commit", Command::Commit),
@@ -280,7 +302,11 @@ impl<'a> Parser<'a> {
                 return Ok(command);
             }
         }
-        self.statement().map(Command::Statement)
+        let statement = self.statement()?;
+        Ok(match self.uses_time {
+            true => Command::Timed(statement),
+            false => Command::Statement(statement),
+        })
     }
 
     fn statement(&mut self) -> Result<Statement> {
@@ -414,7 +440,10 @@ impl<'a> Parser<'a> {
             ("integer", DataType::Integer),
             ("real", DataType::Real),
             ("text", DataType::Text),
+            ("blob", DataType::Blob),
             ("boolean", DataType::Boolean),
+            ("date", DataType::Date),
+            ("timestamp", DataType::Timestamp),
         ] {
             if self.accept_word(name) {
                 return Ok(data_type);
@@ -423,7 +452,7 @@ impl<'a> Parser<'a> {
         if self.accept_word("decimal") || self.accept_word("numeric") {
             return self.digits().map(|digits| DataType::Decimal(Some(digits)));
         }
-        Err(self.expected("INTEGER, REAL, DECIMAL, TEXT or BOOLEAN"))
+        Err(self.expected("a type, such as INTEGER or TEXT"))
     }
 
     /// The limits of a `DECIMAL`, as in `(10, 2)`.
@@ -885,6 +914,7 @@ impl<'a> Parser<'a> {
             let token = &self.sql[from..to];
             let length = match &self.tokens[pos].0 {
                 Token::Text(text) => text.len() + text.matches('\'').count() + 2,
+                Token::Blob(bytes) => 2 * bytes.len() + 3,
                 Token::Word(word) => word.len(),
                 Token::Number(number) => number.len(),
                 Token::Integer(_) => token.bytes().take_while(u8::is_ascii_digit).count(),
@@ -1139,6 +1169,24 @@ impl<'a> Parser<'a> {
             },
             Token::Number(number) => self.number(number)?,
             Token::Text(s) => Value::Text(s.clone()),
+            Token::Blob(bytes) => Value::Blob(bytes[..].into()),
+            Token::Word(w) if w == "current_date" || w == "current_timestamp" => {
+                let data_type = match &w[..] {
+                    "current_date" => DataType::Date,
+                    _ => DataType::Timestamp,
+                };
+                self.advance();
+                self.uses_time = true;
+                return Ok(Expr::Now(data_type));
+            }
+            Token::Word(w)
+                if (w == "date" || w == "timestamp")
+                    && matches!(self.tokens[self.pos + 1].0, Token::Text(_)) =>
+            {
+                let is_date = w == "date";
+                self.advance();
+                self.time(is_date)?
+            }
             Token::Word(w) if w == "true" => Value::Boolean(true),
             Token::Word(w) if w == "false" => Value::Boolean(false),
             Token::Word(w) if w == "null" => Value::Null,
@@ -1184,6 +1232,23 @@ impl<'a> Parser<'a> {
         value.ok_or_else(|| self.error(format!("number {number} is out of range")))
     }
 
+    /// The value of a text after `DATE` or `TIMESTAMP`.
+    fn time(&self, is_date: bool) -> Result<Value> {
+        let Token::Text(text) = self.peek() else {
+            return Err(self.expected("a string"));
+        };
+        let value = match is_date {
+            true => text.parse().map(Value::Date),
+            false => text.parse().map(Value::Timestamp),
+        };
+        value.map_err(|_| {
+            self.error(match is_date {
+                true => "a DATE is written as '2027-01-31'",
+                false => "a TIMESTAMP is written as '2027-01-31 23:59:59.5'",
+            })
+        })
+    }
+
     fn column_name(&mut self) -> Result<Name> {
         let mut name = Name {
             table: None,
@@ -1223,12 +1288,31 @@ impl<'a> Parser<'a> {
         if name == "cast" {
             return self.cast();
         }
+        if name == "extract" {
+            return self.extract();
+        }
         let Some(function) = Function::find(&name) else {
             self.pos = position;
             return Err(self.error(format!("there is no function '{name}'")));
         };
         let arguments = self.parenthesized_list(|p| p.nested(Self::expr))?;
         Ok(Expr::Call(function, arguments))
+    }
+
+    /// Parses what follows `EXTRACT`.
+    fn extract(&mut self) -> Result<Expr> {
+        self.expect(&Token::LeftParen)?;
+        let Some((field, _)) = Field::ALL
+            .into_iter()
+            .find(|(_, name)| self.accept_word(&name.to_ascii_lowercase()))
+        else {
+            let names = Field::ALL.map(|(_, name)| name).join(", ");
+            return Err(self.expected(&format!("one of {names}")));
+        };
+        self.expect_word("from")?;
+        let operand = self.nested(Self::expr)?;
+        self.expect(&Token::RightParen)?;
+        Ok(Expr::Call(Function::Extract(field), vec![operand]))
     }
 
     /// Parses what follows `CAST`.
@@ -1452,7 +1536,7 @@ mod tests {
             ("a TEXT, UNIQUE ()", "expected a column name, found ')'"),
             (
                 "PRIMARY KEY (a)",
-                "expected INTEGER, REAL, DECIMAL, TEXT or BOOLEAN, found 'key'",
+                "expected a type, such as INTEGER or TEXT, found 'key'",
             ),
         ] {
             assert_eq!(error(&format!("CREATE TABLE t ({definition})")).0, expected);

@@ -9,7 +9,7 @@ use crate::expr;
 use crate::nested;
 use crate::number;
 use crate::query::{Plan, Row, Source};
-use crate::runs::{Parts, Run, size};
+use crate::runs::{self, Parts, Run, size};
 use crate::sql::ast::{Aggregate, Expr, Summary};
 use crate::storage::pager::Pager;
 use crate::value::Value;
@@ -284,11 +284,8 @@ impl Total {
         if let Some((wanted, extreme)) = &mut self.extreme
             && (*extreme == Value::Null || value.sort_cmp(extreme) == *wanted)
         {
-            let length = |value: &Value| match value {
-                Value::Text(text) => text.len(),
-                _ => 0,
-            };
-            let more = length(&value).saturating_sub(length(extreme));
+            let size = runs::content_size;
+            let more = size(&value).saturating_sub(size(extreme));
             *extreme = value;
             return more;
         }

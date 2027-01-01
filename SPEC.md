@@ -326,10 +326,13 @@ The limits, and how large rows are handled, are the same as in PostgreSQL, which
 - `REAL`, a 64-bit floating-point number. `NaN` can't be stored, and a calculation that gives `NaN` or infinity is an error. `-0.0` and `0.0` are the same value. As a text, it has as many digits as it takes to tell it from all others, and always a point or an exponent.
 - `DECIMAL(precision, scale)`, an exact number with up to 38 digits, of which `scale` are after the point. `NUMERIC` means the same. Without a scale, it is 0, and without a precision, that is 38. The scale is only a matter of how a value is written: `1.50` and `1.5` are equal, also as a key and in groups. A number with a point, such as `12.50`, is a `DECIMAL`, and one with an exponent, such as `1e3`, a `REAL`.
 - Calculations with `DECIMAL` are exact, except that a division and a value with more digits than its column has are rounded, with halves away from zero. A value that then still has too many digits before the point for its column is an error, and so is a result with more than 38 digits. The result of a division has 16 digits, or as many after the point as one of the operands if that is more and they fit, and no further zeros at the end.
-- `BLOB`, any bytes, written as `X'00FF'`.
-- `DATE`, and `TIMESTAMP` in UTC with microseconds, written as `DATE '2027-01-01'` and `TIMESTAMP '2027-01-01 12:00:00'`, with functions for the current time and for the parts of a date. Time zones aren't supported: programs convert to local time themselves.
+- `BLOB`, any bytes, written as `X'00FF'`. `LENGTH`, `SUBSTR` and `||` also work with its bytes. A `CAST` between `BLOB` and `TEXT` keeps the content, which has to be UTF-8 for a `TEXT`.
+- `DATE`, and `TIMESTAMP` in UTC with microseconds, written as `DATE '2027-01-01'` and `TIMESTAMP '2027-01-01 12:00:00'`, from the year 1 to 9999. Digits after the sixth are rounded. Time zones aren't supported: programs convert to local time themselves.
+- `CURRENT_DATE` and `CURRENT_TIMESTAMP` give the time at which the statement started, which is the same everywhere in it. These two words are reserved, unlike the names of the types.
+- `EXTRACT(field FROM time)` gives `YEAR`, `QUARTER`, `MONTH`, `DAY`, `DOW` (the day of the week, from 0 for Sunday), `DOY` (the day of the year), `HOUR` and `MINUTE` as an `INTEGER`, and `SECOND` and `EPOCH` (the seconds since 1970) as a `DECIMAL` with six digits after the point. `TO_TIMESTAMP(seconds)` is the opposite of the last.
+- Days can be added to a `DATE` and subtracted, and two dates subtracted from each other, which gives days. There is no type for intervals.
 - `CAST(expr AS type)` converts between types. Typing stays strict otherwise, with one exception: an `INTEGER` can be used where a `DECIMAL` is needed, and either of them where a `REAL` is. An `INTEGER` that a `REAL` can't represent exactly is an error. Comparing an `INTEGER` with a `REAL` is always exact, and never an error. A `DECIMAL` that is used as a `REAL` is rounded, also to be compared with one, so `0.1 = 1e-1` is true.
-- A `CAST` from any number to an `INTEGER` rounds halves away from zero. One from an `INTEGER` to a `REAL` gives the nearest one. Any type can become a `TEXT`, and a `TEXT` that is written like a value of a type can become that. `INTEGER` and `BOOLEAN` can become each other, where 1 is `TRUE`.
+- A `CAST` from any number to an `INTEGER` rounds halves away from zero. One from an `INTEGER` to a `REAL` gives the nearest one. Any type can become a `TEXT`, and a `TEXT` that is written like a value of a type can become that. `INTEGER` and `BOOLEAN` can become each other, where 1 is `TRUE`. A `DATE` as a `TIMESTAMP` is the start of the day.
 - An index can also be used for a comparison with a number of another type. That number is rounded to the type of the column, and the comparison changed to one that is true for the same rows.
 - `AVG` gives a `DECIMAL` for a `DECIMAL`, and a `REAL` for anything else. `ROUND(number, places)` keeps the type, rounds halves away from zero, and never adds digits. Without `places`, it rounds to a whole number, and if that is negative, to tens, hundreds and so on. A `REAL` is rounded as it is written, so `ROUND(1.005e0, 2)` is `1.01`.
 - All types can be in indexes, whose order is that of the values.
@@ -340,7 +343,7 @@ The limits, and how large rows are handled, are the same as in PostgreSQL, which
 2. Compression. Done. It takes about 4 seconds for a gigabyte, and source code gets half as large.
 3. `REAL` and `CAST`. Done.
 4. `DECIMAL`, `AVG` and `ROUND`. Done.
-5. `BLOB`, `DATE` and `TIMESTAMP`.
+5. `BLOB`, `DATE` and `TIMESTAMP`. Done.
 6. Crash, damage and stress tests with large rows, and measurements.
 
 ## Milestone 10
@@ -532,3 +535,4 @@ None at the moment.
 | 2027-01-01 | Large values are compressed. |
 | 2027-01-01 | Added `REAL` and `CAST`. Numbers of different types can be compared and calculated with. |
 | 2027-01-01 | Added `DECIMAL`, `AVG` and `ROUND`. A number with a point is a `DECIMAL`. |
+| 2027-01-01 | Added `BLOB`, `DATE` and `TIMESTAMP`, with the current time, `EXTRACT` and calculations with days. |

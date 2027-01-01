@@ -95,7 +95,7 @@ Each open `Database` uses about a dozen files, which counts towards the system's
 
 ## Supported SQL
 
-- `CREATE TABLE t (column TYPE [NOT NULL] [PRIMARY KEY | UNIQUE], ...)`, with the types `INTEGER`, `REAL`, `DECIMAL(precision, scale)`, `TEXT` and `BOOLEAN`. Keys of several columns go after the columns, as `PRIMARY KEY (column, ...)` and `UNIQUE (column, ...)`. They keep duplicates out, and make it fast to find rows by their values: see [Finding rows](#finding-rows).
+- `CREATE TABLE t (column TYPE [NOT NULL] [PRIMARY KEY | UNIQUE], ...)`, with the types `INTEGER`, `REAL`, `DECIMAL(precision, scale)`, `TEXT`, `BLOB`, `BOOLEAN`, `DATE` and `TIMESTAMP`. Keys of several columns go after the columns, as `PRIMARY KEY (column, ...)` and `UNIQUE (column, ...)`. They keep duplicates out, and make it fast to find rows by their values: see [Finding rows](#finding-rows).
 - `CREATE [UNIQUE] INDEX name ON t (column, ...)`, also for a table that has rows. Others can read and change the table meanwhile. This can't be part of a transaction. With `UNIQUE`, it fails if two rows have the same values, unless one of these is `NULL`.
 - `DROP INDEX name`. The indexes of keys have no name, and stay.
 - `INSERT INTO t [(columns)] VALUES (...), (...) [RETURNING expression, ...]`, or with a `SELECT` in place of `VALUES`
@@ -108,15 +108,16 @@ Each open `Database` uses about a dozen files, which counts towards the system's
 
 Expressions can use:
 
-- column names, also with their table as in `t.column`, numbers such as `5`, `1.5` and `1.5e0`, where the second is an exact `DECIMAL` and the third a `REAL`, texts in single quotes, `TRUE`, `FALSE` and `NULL`
+- column names, also with their table as in `t.column`, numbers such as `5`, `1.5` and `1.5e0`, where the second is an exact `DECIMAL` and the third a `REAL`, texts in single quotes, bytes as `X'00FF'`, `DATE '2027-01-31'`, `TIMESTAMP '2027-01-31 23:59:59.5'`, which is in UTC, `CURRENT_DATE`, `CURRENT_TIMESTAMP`, `TRUE`, `FALSE` and `NULL`
 - `?` or `?1` for values that a program gives along with the SQL
-- `+`, `-`, `*`, `/` and `%`. Dividing two integers drops the remainder. A division by zero, or a result that is too large, is an error.
-- `||` to join texts
+- `+`, `-`, `*`, `/` and `%`. Dividing two integers drops the remainder. A division by zero, or a result that is too large, is an error. `+` and `-` also add days to a date, and `-` gives the days between two.
+- `||` to join texts or bytes
 - `=`, `<>`, `<`, `<=`, `>`, `>=`, `IS [NOT] NULL`, `[NOT] IN (...)`, `[NOT] BETWEEN ... AND ...`, and `[NOT] LIKE`, in which `%` stands for any characters and `_` for one
 - `(SELECT ...)` as a value, `[NOT] IN (SELECT ...)` and `[NOT] EXISTS (SELECT ...)`. These queries can use columns of the one around them.
 - `AND`, `OR`, `NOT` and parentheses
 - `CASE WHEN ... THEN ... ELSE ... END`
-- `ABS`, `COALESCE`, `LENGTH`, `LOWER`, `ROUND(number, places)`, `SUBSTR(text, start, length)` and `UPPER`
+- `ABS`, `COALESCE`, `LENGTH`, `LOWER`, `ROUND(number, places)`, `SUBSTR(text, start, length)`, `TO_TIMESTAMP(seconds)` and `UPPER`
+- `EXTRACT(YEAR FROM time)`, also with `QUARTER`, `MONTH`, `DAY`, `DOW`, `DOY`, `HOUR`, `MINUTE`, `SECOND` and `EPOCH`
 - `CAST(expression AS TYPE)`, which converts a value to another type. Without it, only an `INTEGER` becomes a `DECIMAL`, and either of these a `REAL`, where that is needed
 - `COUNT(*)`, and `AVG`, `COUNT`, `SUM`, `MIN` and `MAX` of an expression or of `DISTINCT` and one, in the result, `HAVING` and `ORDER BY` of a `SELECT`. They leave out `NULL`.
 

@@ -625,7 +625,9 @@ impl Read {
         let mut pages = btree::estimate_leaves::<u64>(source.pager, root)?;
         let mut columns = self.table.columns.iter().zip(&*self.used);
         if self.table.values != 0
-            && columns.any(|(column, used)| *used && column.data_type == DataType::Text)
+            && columns.any(|(column, used)| {
+                *used && matches!(column.data_type, DataType::Text | DataType::Blob)
+            })
         {
             // All of these may have to be read for the whole table.
             pages += btree::estimate_leaves::<Piece>(source.pager, self.table.values)?;

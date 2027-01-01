@@ -13,6 +13,10 @@ fn rows(db: &mut Database, sql: &str) -> Vec<Vec<Value>> {
     }
 }
 
+fn blob(text: &str) -> Value {
+    Value::from(text.as_bytes())
+}
+
 /// A text that differs from most others in every part.
 fn text(random: &mut Random) -> String {
     let lengths = [0, 5, 300, 600, 990, 1000, 1001, 2500, 9000, 40_000];
@@ -41,7 +45,7 @@ fn large_values_belong_to_their_rows() {
         let mut random = Random::new(seed);
         let disk = SimDisk::new();
         let mut db = Database::open_on(Box::new(disk.clone())).unwrap();
-        db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, b TEXT, c INTEGER)")
+        db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, b BLOB, c INTEGER)")
             .unwrap();
         db.execute("CREATE INDEX i ON t (c)").unwrap();
         let mut committed: Vec<Row> = Vec::new();
@@ -59,7 +63,7 @@ fn large_values_belong_to_their_rows() {
                     0..=2 => {
                         let a = Some(text(&mut random)).filter(|a| a.len() != 5);
                         let b = text(&mut random);
-                        let values = [next.into(), a.clone().into(), b.clone().into(), c.into()];
+                        let values = [next.into(), a.clone().into(), blob(&b), c.into()];
                         db.execute_with("INSERT INTO t VALUES (?, ?, ?, ?)", &values)
                             .unwrap();
                         list.push((next, a, b, c));
@@ -73,17 +77,16 @@ fn large_values_belong_to_their_rows() {
                     }
                     4 => {
                         let b = text(&mut random);
-                        db.execute_with(
-                            &format!("UPDATE t SET b = ? WHERE c = {c}"),
-                            &[b.clone().into()],
-                        )
-                        .unwrap();
+                        db.execute_with(&format!("UPDATE t SET b = ? WHERE c = {c}"), &[blob(&b)])
+                            .unwrap();
                         let some = list.iter_mut().filter(|row| row.3 == c);
                         some.for_each(|row| row.2.clone_from(&b));
                     }
                     5 => {
-                        db.execute(&format!("UPDATE t SET a = b, b = b || 'x' WHERE c = {c}"))
-                            .unwrap();
+                        db.execute(&format!(
+                            "UPDATE t SET a = CAST(b AS TEXT), b = b || X'78' WHERE c = {c}"
+                        ))
+                        .unwrap();
                         for row in list.iter_mut().filter(|row| row.3 == c) {
                             row.1 = Some(row.2.clone());
                             row.2 += "x";
@@ -102,7 +105,7 @@ fn large_values_belong_to_their_rows() {
                             ),
                         );
                         let some = list.iter().filter(|row| row.1.is_none() && row.3 >= c);
-                        let some = some.take(2).map(|row| vec![row.2.clone().into()]);
+                        let some = some.take(2).map(|row| vec![blob(&row.2)]);
                         assert!(found == some.collect::<Vec<_>>(), "seed {seed}");
                     }
                 }
@@ -133,12 +136,7 @@ fn large_values_belong_to_their_rows() {
 fn check(db: &mut Database, expected: &[Row], seed: u64) {
     let found = rows(db, "SELECT * FROM t ORDER BY id");
     let expected = expected.iter().map(|(id, a, b, c)| {
-        let values = [
-            (*id).into(),
-            a.clone().into(),
-            b.clone().into(),
-            (*c).into(),
-        ];
+        let values = [(*id).into(), a.clone().into(), blob(b), (*c).into()];
         values.to_vec()
     });
     assert!(
@@ -154,12 +152,12 @@ fn large_values_are_compressed() {
     let pages = |values: &[Value]| {
         let disk = SimDisk::new();
         let mut db = Database::open_on(Box::new(disk.clone())).unwrap();
-        db.execute("CREATE TABLE t (a TEXT, b TEXT)").unwrap();
+        db.execute("CREATE TABLE t (a TEXT, b BLOB)").unwrap();
         for _ in 0..30 {
             db.execute_with("INSERT INTO t VALUES (?, ?)", values)
                 .unwrap();
         }
-        let found = rows(&mut db, "SELECT * FROM t WHERE b <> 'c'");
+        let found = rows(&mut db, "SELECT * FROM t WHERE b <> X'63'");
         assert!(found == vec![values.to_vec(); 30]);
         check_indexes(&mut db);
         let catalog = Catalog::load(&mut db.pager).unwrap();
@@ -176,7 +174,7 @@ fn large_values_are_compressed() {
         // With about 40,000 bytes of text, and 15,000 once it is compressed.
         (list, noise(10), true, 180),
     ] {
-        let (has_moved, count) = pages(&[a.into(), b.into()]);
+        let (has_moved, count) = pages(&[a.into(), blob(&b)]);
         assert_eq!(has_moved, moved);
         assert!(count <= most, "{count} rather than {most}");
     }

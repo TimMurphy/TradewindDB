@@ -15,6 +15,8 @@ pub enum Token {
     /// Any other unsigned number, as it is written.
     Number(String),
     Text(String),
+    /// `X'00FF'`
+    Blob(Vec<u8>),
     /// `?`, or `?` and a number.
     Parameter(Option<usize>),
     LeftParen,
@@ -44,6 +46,7 @@ impl fmt::Display for Token {
             Token::Integer(i) => return write!(f, "'{i}'"),
             Token::Number(number) => return write!(f, "'{number}'"),
             Token::Text(_) => "a string",
+            Token::Blob(_) => "a BLOB",
             Token::Parameter(None) => "'?'",
             Token::Parameter(Some(number)) => return write!(f, "'?{number}'"),
             Token::LeftParen => "'('",
@@ -118,6 +121,7 @@ pub fn tokenize(sql: &str) -> Result<Vec<(Token, usize)>> {
             (b'>', _) => (Token::Greater, 1),
             (b'\'', _) => string(sql, start)?,
             (b'?', _) => parameter(sql, start)?,
+            (b'x' | b'X', Some(b'\'')) => blob(sql, start)?,
             _ if is_word_byte(byte) => {
                 let length = bytes[start..]
                     .iter()
@@ -202,6 +206,23 @@ fn parameter(sql: &str, start: usize) -> Result<(Token, usize)> {
             format!("a parameter is '?', or '?1' to '?{MAX_PARAMETERS}', but found '?{number}'"),
         )),
     }
+}
+
+/// Reads the `X'00FF'` at `start`. Returns the token and its length in the source.
+fn blob(sql: &str, start: usize) -> Result<(Token, usize)> {
+    let digits = &sql[start + 2..];
+    let Some(length) = digits.find('\'') else {
+        return Err(syntax_error(sql, start, "BLOB is not closed"));
+    };
+    let pairs = digits.as_bytes()[..length].chunks(2).map(|pair| {
+        let digit = |place: usize| char::from(*pair.get(place)?).to_digit(16);
+        Some((digit(0)? * 16 + digit(1)?) as u8)
+    });
+    let bytes = pairs.collect::<Option<Vec<u8>>>().ok_or_else(|| {
+        let message = "a BLOB is written as X'00FF', with two digits for each byte";
+        syntax_error(sql, start, message)
+    })?;
+    Ok((Token::Blob(bytes), length + 3))
 }
 
 /// Reads the string literal whose opening quote is at `start`. Returns the

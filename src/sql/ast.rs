@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use crate::error::Result;
 use crate::nested::Nested;
+use crate::time::Field;
 use crate::value::{DataType, Exact};
 
 /// Anything that can be executed.
@@ -12,6 +13,8 @@ pub enum Command {
     Commit,
     Rollback,
     Statement(Statement),
+    /// One with [`Expr::Now`].
+    Timed(Statement),
 }
 
 /// A command that reads or changes tables. `returning` is what it gives back of
@@ -303,6 +306,9 @@ pub enum Expr<C = Name> {
     /// It is a literal by the time the names are resolved.
     Parameter(usize),
     Column(C),
+    /// The time at which the statement runs, as a `DATE` or `TIMESTAMP`. It is a
+    /// literal by then.
+    Now(DataType),
     Negate(Box<Expr<C>>),
     Not(Box<Expr<C>>),
     IsNull {
@@ -390,7 +396,7 @@ impl<C> Expr<C> {
     /// Calls `visit` with each direct operand, in the order of the statement.
     pub fn for_each_child<'e>(&'e self, visit: &mut dyn FnMut(&'e Expr<C>)) {
         match self {
-            Expr::Literal(_) | Expr::Parameter(_) | Expr::Column(_) => {}
+            Expr::Literal(_) | Expr::Parameter(_) | Expr::Column(_) | Expr::Now(_) => {}
             Expr::Negate(operand) | Expr::Not(operand) | Expr::IsNull { operand, .. } => {
                 visit(operand);
             }
@@ -461,6 +467,7 @@ impl<C> Expr<C> {
         match self {
             Expr::Literal(Exact(value)) => Ok(Expr::Literal(Exact(value))),
             Expr::Parameter(index) => Ok(Expr::Parameter(index)),
+            Expr::Now(data_type) => Ok(Expr::Now(data_type)),
             Expr::Column(name) => column(name).map(Expr::Column),
             Expr::Negate(operand) => map_box(operand, map).map(Expr::Negate),
             Expr::Not(operand) => map_box(operand, map).map(Expr::Not),
@@ -629,21 +636,26 @@ pub enum Operator {
 pub enum Function {
     Abs,
     Coalesce,
+    /// `EXTRACT(field FROM time)`
+    Extract(Field),
     Length,
     Lower,
     Round,
     Substr,
+    ToTimestamp,
     Upper,
 }
 
 impl Function {
-    const ALL: [Function; 7] = [
+    /// Those that are called in the usual way.
+    const ALL: [Function; 8] = [
         Function::Abs,
         Function::Coalesce,
         Function::Length,
         Function::Lower,
         Function::Round,
         Function::Substr,
+        Function::ToTimestamp,
         Function::Upper,
     ];
 
@@ -651,10 +663,12 @@ impl Function {
         match self {
             Function::Abs => "ABS",
             Function::Coalesce => "COALESCE",
+            Function::Extract(_) => "EXTRACT",
             Function::Length => "LENGTH",
             Function::Lower => "LOWER",
             Function::Round => "ROUND",
             Function::Substr => "SUBSTR",
+            Function::ToTimestamp => "TO_TIMESTAMP",
             Function::Upper => "UPPER",
         }
     }

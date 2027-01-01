@@ -11,8 +11,10 @@
 //!   makes it less.
 //! - A decimal is all of its digits as one number of 16 bytes, like an integer. In
 //!   a column, all have the same number of digits after the point.
+//! - A date is its 4 bytes and a timestamp its 8, like an integer.
 //! - Text is its UTF-8 bytes, which are in the order of the code points, and two
-//!   zeros to mark the end. A zero in the text itself is followed by 255.
+//!   zeros to mark the end. A zero in the text itself is followed by 255. The same goes
+//!   for the bytes of a `BLOB`.
 //! - The rest has no content.
 //!
 //! The id of the row follows, as 8 bytes with the highest first. In a unique
@@ -31,6 +33,9 @@ const FALSE: u8 = 3;
 const TRUE: u8 = 4;
 const REAL: u8 = 5;
 const DECIMAL: u8 = 6;
+const BLOB: u8 = 7;
+const DATE: u8 = 8;
+const TIMESTAMP: u8 = 9;
 
 /// The part of a key that stands for these values, which may be only those of
 /// the first columns of an index. Keys with these values start with it.
@@ -56,21 +61,37 @@ pub fn encode(values: &[Value]) -> Vec<u8> {
                 bytes.push(DECIMAL);
                 bytes.extend((d.digits() ^ i128::MIN).to_be_bytes());
             }
-            Value::Text(s) => {
+            Value::Date(date) => {
+                bytes.push(DATE);
+                bytes.extend((date.days() ^ i32::MIN).to_be_bytes());
+            }
+            Value::Timestamp(time) => {
+                bytes.push(TIMESTAMP);
+                bytes.extend((time.micros() ^ i64::MIN).to_be_bytes());
+            }
+            Value::Text(text) => {
                 bytes.push(TEXT);
-                for &byte in s.as_bytes() {
-                    bytes.push(byte);
-                    if byte == 0 {
-                        bytes.push(255);
-                    }
-                }
-                bytes.extend([0, 0]);
+                encode_content(text.as_bytes(), &mut bytes);
+            }
+            Value::Blob(content) => {
+                bytes.push(BLOB);
+                encode_content(content, &mut bytes);
             }
             Value::Boolean(false) => bytes.push(FALSE),
             Value::Boolean(true) => bytes.push(TRUE),
         }
     }
     bytes
+}
+
+fn encode_content(content: &[u8], bytes: &mut Vec<u8>) {
+    for &byte in content {
+        bytes.push(byte);
+        if byte == 0 {
+            bytes.push(255);
+        }
+    }
+    bytes.extend([0, 0]);
 }
 
 /// The key and value of a row's entry in an index. `values` are those of the
@@ -113,8 +134,8 @@ mod tests {
 
     use super::super::node::MAX_KEY;
     use super::*;
-    use crate::Decimal;
     use crate::testing::Random;
+    use crate::{Date, Decimal, Timestamp};
 
     /// What keys have to agree with: `NULL` first, then as SQL compares.
     fn compare(a: &[Value], b: &[Value]) -> Ordering {
@@ -178,10 +199,42 @@ mod tests {
         values
     }
 
+    fn blobs() -> Vec<Value> {
+        let blobs: [&[u8]; 8] = [
+            b"", b"\0", b"\0\0", b"\0\x01", b"a", b"a\xff", b"\xff", b"\xff\0",
+        ];
+        let mut values = vec![Value::Null];
+        values.extend(blobs.map(Value::from));
+        values
+    }
+
+    fn dates() -> Vec<Value> {
+        let days = [-719_162, -256, -1, 0, 1, 255, 2_932_896];
+        let mut values = vec![Value::Null];
+        values.extend(days.map(|days| Value::Date(Date::from_days(days).unwrap())));
+        values
+    }
+
+    fn timestamps() -> Vec<Value> {
+        let micros = [-62_135_596_800_000_000, -256, -1, 0, 1, 1 << 40];
+        let mut values = vec![Value::Null];
+        values.extend(micros.map(|m| Value::Timestamp(Timestamp::from_micros(m).unwrap())));
+        values
+    }
+
     #[test]
     fn keys_are_in_the_order_of_the_values() {
         let booleans = vec![Value::Null, Value::Boolean(false), Value::Boolean(true)];
-        for kind in [integers(), reals(), decimals(), texts(), booleans] {
+        for kind in [
+            integers(),
+            reals(),
+            decimals(),
+            texts(),
+            blobs(),
+            dates(),
+            timestamps(),
+            booleans,
+        ] {
             for a in &kind {
                 for b in &kind {
                     let (a, b) = (std::slice::from_ref(a), std::slice::from_ref(b));
