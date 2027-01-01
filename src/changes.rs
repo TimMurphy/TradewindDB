@@ -73,6 +73,10 @@ impl Changes {
         };
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.tables.is_empty()
+    }
+
     /// Forgets everything.
     pub fn clear(&mut self) {
         self.tables.clear();

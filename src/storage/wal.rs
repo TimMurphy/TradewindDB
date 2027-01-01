@@ -47,7 +47,8 @@ use std::io;
 
 use super::checksum::crc32c;
 use super::disk::{Disk, FileId, LOGS};
-use super::pager::{PAGE_SIZE, Page, PageNo, random};
+use super::pager::{Header as MainHeader, PAGE_SIZE, Page, PageNo, random};
+use super::state::{LogState, LogStatus, State};
 use crate::error::{Error, Result};
 
 const MAGIC: &[u8; 8] = b"TRADEWAL";
@@ -70,35 +71,13 @@ const MIN_GROWTH: u64 = 8 * FRAME as u64;
 const MAX_GROWTH: u64 = 1024 * 1024;
 
 pub struct Wal {
-    /// What the next log to be started builds on: the main file's id, or the
-    /// generation of the log that will have been copied to it by then.
-    next_base: u64,
-    /// The number of the last commit.
-    last_commit: u64,
-    /// In the order of [`LOGS`].
-    logs: [Log; 2],
-    /// The index of the log that commits go to.
-    current: usize,
+    /// The newest state that this session knows of.
+    state: State,
+    /// Which part of each log is in `pages`: the log's generation, and how far
+    /// it has been read.
+    read: [(u64, u64); 2],
     /// Where the versions of each page are, oldest first.
     pages: HashMap<PageNo, Vec<Version>>,
-    /// Whether the main file has been synced since the database was opened.
-    main_synced: bool,
-}
-
-#[derive(Default)]
-struct Log {
-    /// The version of its format.
-    version: u32,
-    generation: u64,
-    /// The number of its last commit, if it has any.
-    last_commit: u64,
-    /// The length of the part that holds commits. 0 if there is no header.
-    length: u64,
-    /// The length of the file, including the zeros at the end.
-    file_length: u64,
-    /// Whether the directory has been synced since the file was created or
-    /// the database was opened.
-    entry_synced: bool,
 }
 
 /// A version of a page in a log.
@@ -111,12 +90,13 @@ struct Version {
     offset: u64,
 }
 
-/// A log that commits no longer go to, and that is to be copied.
-#[derive(Clone, Copy)]
-pub struct Older {
-    pub last_commit: u64,
-    /// The id for the main file to have once it has been copied.
-    pub generation: u64,
+/// What has happened to the main file since this session last looked.
+pub enum MainFile {
+    Unchanged,
+    /// These versions of pages have been copied to it.
+    Has(Vec<(PageNo, u64)>),
+    /// Any page may be different.
+    Changed,
 }
 
 /// Why a commit could not be added to the log.
@@ -168,30 +148,29 @@ impl Contents {
 }
 
 impl Wal {
-    /// Empty logs for the main file with this id.
-    pub fn new(id: u64) -> Wal {
+    /// Knows nothing yet. [`Wal::refresh`] changes that.
+    pub fn new() -> Wal {
         Wal {
-            next_base: id,
-            last_commit: 0,
-            logs: Default::default(),
-            current: 0,
+            state: State::default(),
+            read: [(0, 0); 2],
             pages: HashMap::new(),
-            main_synced: false,
         }
     }
 
-    /// Reads the commits in a database's logs, if it has any. `id` is `None`
-    /// for a new database, whose logs can't have any.
-    pub fn open(disk: &mut dyn Disk, id: Option<u64>) -> Result<Wal> {
+    /// Reads the commits in a database's logs, if it has any, and removes what
+    /// was left unfinished. For the first session to open the database. `id`
+    /// is `None` for a new database, whose logs can't have any commits.
+    pub fn recover(disk: &mut dyn Disk, id: Option<u64>) -> Result<Wal> {
         // Both are checked before either is changed.
         let found = [read_log(disk, FileId::Log)?, read_log(disk, FileId::Log2)?];
         let order = check_order(disk, &found, id)?;
 
-        let mut wal = Wal::new(id.unwrap_or(0));
+        let mut wal = Wal::new();
         for (index, file) in LOGS.into_iter().enumerate() {
             if !disk.exists(file) {
                 continue;
             }
+            wal.state.logs[index].status = LogStatus::Empty;
             // Remove an unfinished commit, or a log that never got to its
             // first.
             let length = match &found[index] {
@@ -215,21 +194,121 @@ impl Wal {
             let Some(contents) = &found[index] else {
                 continue;
             };
-            wal.logs[index] = Log {
+            wal.state.logs[index] = LogState {
+                status: LogStatus::InUse,
                 version: contents.header.version,
                 generation: contents.header.generation,
+                start: contents.header.start,
                 last_commit: contents.last_commit,
                 length: contents.length,
                 file_length: contents.length,
                 entry_synced: false,
             };
+            wal.read[index] = (contents.header.generation, contents.length);
             for &(no, commit, offset) in &contents.pages {
                 wal.add_version(no, commit, index, offset);
             }
-            wal.last_commit = contents.last_commit;
-            wal.current = index;
+            wal.state.last_commit = contents.last_commit;
+            wal.state.current = index;
         }
         Ok(wal)
+    }
+
+    /// Writes the first state, once the header is known. Nobody else may have
+    /// the database open.
+    pub fn publish_first(&mut self, disk: &mut dyn Disk, header: MainHeader) -> io::Result<()> {
+        disk.truncate(FileId::State, 0)?;
+        self.publish(disk, |state| state.header = header)
+    }
+
+    /// Changes the state for every session. Needs the lock for commits.
+    pub fn publish(
+        &mut self,
+        disk: &mut dyn Disk,
+        change: impl FnOnce(&mut State),
+    ) -> io::Result<()> {
+        let mut state = self.state;
+        state.sequence += 1;
+        change(&mut state);
+        state.write(disk)?;
+        self.state = state;
+        Ok(())
+    }
+
+    pub fn state(&self) -> &State {
+        &self.state
+    }
+
+    /// Catches up with other sessions. Returns `None` if the state is out of
+    /// date, because a log that it mentions has been emptied since. That can't
+    /// happen to whoever holds the lock for commits.
+    pub fn refresh(&mut self, disk: &mut dyn Disk, state: State) -> Result<Option<MainFile>> {
+        let main_file = self.main_file(&state);
+        for (index, log) in state.logs.iter().enumerate() {
+            if log.status != LogStatus::InUse || self.read[index].0 != log.generation {
+                if self.read[index].1 > 0 {
+                    self.forget(index);
+                }
+                self.read[index] = (log.generation, 0);
+            }
+        }
+        for index in [1 - state.current, state.current] {
+            let log = &state.logs[index];
+            if log.status == LogStatus::InUse && !self.read_new(disk, index, log)? {
+                return Ok(None);
+            }
+        }
+        self.state = state;
+        Ok(Some(main_file))
+    }
+
+    /// Compares a new state with the one that this session knew of.
+    fn main_file(&self, state: &State) -> MainFile {
+        if state.header.id == self.state.header.id {
+            return MainFile::Unchanged;
+        }
+        // It is enough to know the log that was copied, if there was only one
+        // and all of it has been read.
+        let copied = (0..2).find(|&index| {
+            let log = &state.logs[index];
+            log.status == LogStatus::Retired
+                && log.generation == state.header.id
+                && self.read[index] == (log.generation, log.length)
+                && self.state.logs[1 - index].status != LogStatus::InUse
+        });
+        match copied {
+            Some(index) => MainFile::Has(self.newest_in(index)),
+            None => MainFile::Changed,
+        }
+    }
+
+    /// Reads the commits that have been added to a log. Returns whether they
+    /// were there.
+    fn read_new(&mut self, disk: &mut dyn Disk, index: usize, log: &LogState) -> Result<bool> {
+        let (header_size, frame_header) = header_sizes(log.version);
+        let mut offset = self.read[index].1.max(header_size as u64);
+        let mut bytes = vec![0; frame_header + PAGE_SIZE];
+        while offset < log.length {
+            match disk.read(LOGS[index], offset, &mut bytes) {
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(false),
+                result => result?,
+            }
+            let frame = decode_frame(log.version, &bytes)
+                .filter(|frame| frame.generation == log.generation)
+                .filter(|frame| frame.commit > log.start && frame.commit <= log.last_commit);
+            let Some(frame) = frame else {
+                return Ok(false);
+            };
+            self.add_version(
+                frame.page_no,
+                frame.commit,
+                index,
+                offset + frame_header as u64,
+            );
+            offset += bytes.len() as u64;
+            self.read[index].1 = offset;
+        }
+        Ok(true)
     }
 
     /// To be called in the order of the commits.
@@ -244,22 +323,28 @@ impl Wal {
         });
     }
 
+    /// Forgets the pages in a log.
+    fn forget(&mut self, log: usize) {
+        self.pages.retain(|_, versions| {
+            versions.retain(|version| version.log != log);
+            !versions.is_empty()
+        });
+    }
+
     /// The number of the last commit.
     pub fn last_commit(&self) -> u64 {
-        self.last_commit
+        self.state.last_commit
     }
 
     /// Whether there are no commits in the logs.
     pub fn is_empty(&self) -> bool {
-        self.pages.is_empty()
+        !self.state.logs.iter().any(LogState::has_commits)
     }
 
     /// The size in bytes of the log that commits go to, or 0 if it has none.
     pub fn length(&self) -> u64 {
-        match self.logs[self.current].length {
-            length if length > HEADER as u64 => length,
-            _ => 0,
-        }
+        let log = &self.state.logs[self.state.current];
+        if log.has_commits() { log.length } else { 0 }
     }
 
     /// The newest version of a page that isn't newer than `commit`.
@@ -275,37 +360,59 @@ impl Wal {
         self.find(no, commit).map_or(0, |version| version.commit)
     }
 
-    /// Reads a page as it was after `commit`, if that is in a log.
+    /// Reads a page as it was after `commit`, if that is in a log. Otherwise
+    /// it is in the main file, perhaps because the log has just been copied
+    /// and emptied.
     pub fn read(
         &self,
         disk: &mut dyn Disk,
         no: PageNo,
         commit: u64,
         page: &mut Page,
-    ) -> io::Result<bool> {
+    ) -> Result<bool> {
         let Some(version) = self.find(no, commit) else {
             return Ok(false);
         };
-        disk.read(LOGS[version.log], version.offset, page)?;
-        Ok(true)
+        let log = &self.state.logs[version.log];
+        let (_, frame_header) = header_sizes(log.version);
+        let mut bytes = vec![0; frame_header + PAGE_SIZE];
+        let file = LOGS[version.log];
+        match disk.read(file, version.offset - frame_header as u64, &mut bytes) {
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {}
+            result => {
+                result?;
+                let intact = decode_frame(log.version, &bytes).is_some_and(|frame| {
+                    (frame.generation, frame.commit, frame.page_no)
+                        == (log.generation, version.commit, no)
+                });
+                if intact {
+                    page.copy_from_slice(&bytes[frame_header..]);
+                    return Ok(true);
+                }
+            }
+        }
+        // If the log is still in use, nobody had a right to change it.
+        let now = State::read(disk)?.map(|state| state.logs[version.log]);
+        match now {
+            Some(now) if (now.status, now.generation) != (LogStatus::InUse, log.generation) => {
+                Ok(false)
+            }
+            _ => Err(damaged(disk, file)),
+        }
     }
 
-    /// The log that has to be copied to the main file, if there is one.
-    pub fn older(&self) -> Option<Older> {
-        let log = &self.logs[1 - self.current];
-        (log.length > 0).then_some(Older {
-            last_commit: log.last_commit,
-            generation: log.generation,
-        })
+    /// The index of the log that has to be copied to the main file, if there
+    /// is one.
+    pub fn older(&self) -> Option<usize> {
+        let older = 1 - self.state.current;
+        self.state.logs[older].has_commits().then_some(older)
     }
 
-    /// The pages in the older log, in order, each with its newest version
-    /// there.
-    pub fn older_pages(&self) -> Vec<(PageNo, u64)> {
-        let older = 1 - self.current;
+    /// The pages in a log, in order, each with its newest version there.
+    pub fn newest_in(&self, log: usize) -> Vec<(PageNo, u64)> {
         let newest = |versions: &[Version]| {
             let mut versions = versions.iter().rev();
-            versions.find(|version| version.log == older).copied()
+            versions.find(|version| version.log == log).copied()
         };
         let pages = self.pages.iter();
         let mut pages: Vec<_> = pages
@@ -315,152 +422,278 @@ impl Wal {
         pages
     }
 
-    /// Makes commits go to the other log, which must be empty, while this one
-    /// must have some. The other log is started by the next commit.
-    pub fn switch(&mut self) {
-        debug_assert!(self.older().is_none() && self.length() > 0);
-        self.next_base = self.logs[self.current].generation;
-        self.current = 1 - self.current;
+    /// Removes what a session that was killed left at the end of the current
+    /// log. If the sync fails, the logs can't be used any more.
+    pub fn clean_up(&mut self, disk: &mut dyn Disk) -> std::result::Result<(), AppendError> {
+        let unchanged = |error| AppendError {
+            error,
+            outcome: Outcome::Unchanged,
+        };
+        let index = self.state.current;
+        let file = LOGS[index];
+        let mut log = self.state.logs[index];
+        if log.status == LogStatus::InUse {
+            // Without the sync, the frames could turn up among those of the
+            // next commit after a crash, and pass for part of it.
+            disk.truncate(file, log.length).map_err(unchanged)?;
+            disk.sync(file).map_err(|error| AppendError {
+                error,
+                outcome: Outcome::Unusable,
+            })?;
+            log.file_length = log.length;
+        } else if disk.exists(file) {
+            if log.status == LogStatus::Absent {
+                // It was created by the session that was killed, or else by
+                // some other program.
+                read_log(disk, file).map_err(|e| unchanged(io::Error::other(e)))?;
+            }
+            log.status = LogStatus::Retired;
+            log.entry_synced = false;
+        }
+        self.publish(disk, |state| {
+            state.logs[index] = log;
+            state.busy = false;
+        })
+        .map_err(unchanged)
+    }
+
+    /// Makes commits go to the other log, which must have been copied. Needs
+    /// the lock for commits. If the sync fails, the logs can't be used any
+    /// more.
+    pub fn switch(&mut self, disk: &mut dyn Disk) -> std::result::Result<(), AppendError> {
+        let next = 1 - self.state.current;
+        let mut log = self.state.logs[next];
+        if log.status == LogStatus::Retired {
+            // The current log can be copied from now on. By then, the older
+            // commits in this one must be gone for good, because they wouldn't
+            // fit the main file any more.
+            empty(disk, LOGS[next], &mut log)?;
+        }
+        self.publish(disk, |state| {
+            state.logs[next] = log;
+            state.current = next;
+        })
+        .map_err(|error| AppendError {
+            error,
+            outcome: Outcome::Unchanged,
+        })
     }
 
     /// Adds a commit that writes `pages`, of which there must be at least
-    /// one, and waits until it is on disk.
+    /// one, waits until it is on disk, and tells the other sessions. Needs the
+    /// lock for commits. `header` is the database's new one.
     pub fn append(
         &mut self,
         disk: &mut dyn Disk,
         pages: &[(PageNo, &Page)],
+        header: MainHeader,
     ) -> std::result::Result<(), AppendError> {
-        // After a failed sync, there is no telling what is on the disk.
-        let sync_failed = |error| AppendError {
+        let mut state = self.state;
+        let current = &state.logs[state.current];
+        if current.status == LogStatus::InUse && current.version != VERSION {
+            // Opening a database switches away from a log in an old format, so
+            // this is only for when that failed. Older programs have one log,
+            // so the other is free.
+            state.current = 1 - state.current;
+        }
+        let busy = self.publish(disk, |published| {
+            published.current = state.current;
+            published.busy = true;
+        });
+        busy.map_err(|error| AppendError {
             error,
-            outcome: Outcome::Unusable,
-        };
-        // Opening a database switches away from any log that it finds, so one
-        // in an old format never gets here.
-        let current = &self.logs[self.current];
-        debug_assert!(current.length == 0 || current.version == VERSION);
-        let file = LOGS[self.current];
-        if !disk.exists(file) {
-            disk.create_log(file).map_err(|error| AppendError {
-                error,
-                outcome: Outcome::Unchanged,
-            })?;
-            self.logs[self.current].entry_synced = false;
-        }
-        if !self.main_synced {
-            // What the log builds on has to be durable. If the last user of
-            // the database was killed, it may not have got round to syncing
-            // what it wrote.
-            disk.sync(FileId::Main).map_err(sync_failed)?;
-            self.main_synced = true;
-        }
-        let commit = self.last_commit + 1;
-        let log = &mut self.logs[self.current];
-        if !log.entry_synced {
-            // So does the log's directory entry.
-            disk.sync_directory().map_err(sync_failed)?;
-            log.entry_synced = true;
-        }
-        let start = log.length.max(HEADER as u64);
-        let end = start + (pages.len() * FRAME) as u64;
-        if end > log.file_length {
-            log.grow(disk, file, end);
-        }
+            outcome: Outcome::Unchanged,
+        })?;
 
-        if log.length == 0 {
-            let header = Header {
-                version: VERSION,
-                base: self.next_base,
-                generation: random(),
-                start: self.last_commit,
+        let result = write_commit(disk, &mut state, pages);
+        // Even if it failed, the log may have been created, for example.
+        let outcome = result.as_ref().err().map(|e| e.outcome);
+        let published = self.publish(disk, |published| {
+            *published = State {
+                sequence: published.sequence,
+                busy: false,
+                failed: outcome.is_some_and(|outcome| outcome != Outcome::Unchanged),
+                header: match outcome {
+                    None => MainHeader {
+                        id: state.header.id,
+                        ..header
+                    },
+                    Some(_) => state.header,
+                },
+                ..state
             };
-            if let Err(error) = disk.write(file, 0, &encode_header(&header)) {
-                return Err(log.trim(disk, file, error));
-            }
-            disk.sync(file).map_err(sync_failed)?;
-            log.version = VERSION;
-            log.generation = header.generation;
-            log.last_commit = self.last_commit;
-            log.length = HEADER as u64;
-        }
-
-        let mut write = || {
-            for (i, &(page_no, page)) in pages.iter().enumerate() {
-                let frame = Frame {
-                    page_no,
-                    last: i + 1 == pages.len(),
-                    commit,
-                    generation: log.generation,
-                    synced: self.last_commit,
-                };
-                let offset = start + (i * FRAME) as u64;
-                disk.write(file, offset, &encode_frame(&frame, page))?;
-            }
-            Ok(())
-        };
-        if let Err(error) = write() {
-            return Err(log.trim(disk, file, error));
-        }
-        disk.sync(file).map_err(|error| AppendError {
+        });
+        result?;
+        // Without this, the next session to commit would take the commit for
+        // one that was interrupted, and remove it.
+        published.map_err(|error| AppendError {
             error,
             outcome: Outcome::Unknown,
         })?;
 
-        log.last_commit = commit;
-        log.length = end;
-        // It is longer than `grow` left it if that failed. The next call must
-        // not write its zeros over this commit.
-        log.file_length = log.file_length.max(end);
-        self.last_commit = commit;
+        let log = &state.logs[state.current];
+        let first = log.length - (pages.len() * FRAME) as u64;
+        self.read[state.current] = (log.generation, log.length);
         for (i, (no, _)) in pages.iter().enumerate() {
-            let offset = start + (i * FRAME + FRAME_HEADER) as u64;
-            self.add_version(*no, commit, self.current, offset);
+            let offset = first + (i * FRAME + FRAME_HEADER) as u64;
+            self.add_version(*no, state.last_commit, state.current, offset);
         }
         Ok(())
     }
-
-    /// Empties the older log, once all its pages are safely in the main file.
-    /// If this fails and leaves the log empty, the logs can't be used any more.
-    pub fn reset_older(&mut self, disk: &mut dyn Disk) -> io::Result<()> {
-        let older = 1 - self.current;
-        disk.truncate(LOGS[older], 0)?;
-        self.logs[older].length = 0;
-        self.logs[older].file_length = 0;
-        self.pages.retain(|_, versions| {
-            versions.retain(|version| version.log != older);
-            !versions.is_empty()
-        });
-        // Without this, a crash during a later commit could leave some of its
-        // frames among the old ones, which would look like damage. And the
-        // other log must not be copied while this one can come back.
-        disk.sync(LOGS[older])
-    }
 }
 
-impl Log {
-    /// Removes what a failed write left at the end of the log.
-    fn trim(&mut self, disk: &mut dyn Disk, file: FileId, error: io::Error) -> AppendError {
-        // Without the sync, these frames could turn up among those of the
-        // next commit after a crash, and pass for part of it.
-        let trimmed = disk
-            .truncate(file, self.length)
-            .and_then(|()| disk.sync(file));
-        self.file_length = self.length;
-        let outcome = match trimmed {
-            Ok(()) => Outcome::Unchanged,
-            Err(_) => Outcome::Unusable,
-        };
-        AppendError { error, outcome }
+/// Writes a commit to the current log and syncs it. Starts the log if it has
+/// none of its own yet. Keeps `state` up to date.
+fn write_commit(
+    disk: &mut dyn Disk,
+    state: &mut State,
+    pages: &[(PageNo, &Page)],
+) -> std::result::Result<(), AppendError> {
+    let unchanged = |error| AppendError {
+        error,
+        outcome: Outcome::Unchanged,
+    };
+    // After a failed sync, there is no telling what is on the disk.
+    let sync_failed = |error| AppendError {
+        error,
+        outcome: Outcome::Unusable,
+    };
+    let other = state.logs[1 - state.current];
+    let log = &mut state.logs[state.current];
+    let file = LOGS[state.current];
+    match log.status {
+        LogStatus::Absent => {
+            disk.create_log(file).map_err(unchanged)?;
+            *log = LogState {
+                status: LogStatus::Empty,
+                ..LogState::default()
+            };
+        }
+        LogStatus::Retired => empty(disk, file, log)?,
+        LogStatus::Empty | LogStatus::InUse => {}
+    }
+    if !state.main_synced {
+        // What the log builds on has to be durable. If the last user of the
+        // database was killed, it may not have got round to syncing what it
+        // wrote.
+        disk.sync(FileId::Main).map_err(sync_failed)?;
+        state.main_synced = true;
+    }
+    if !log.entry_synced {
+        // So does the log's directory entry.
+        disk.sync_directory().map_err(sync_failed)?;
+        log.entry_synced = true;
+    }
+    let started = log.status == LogStatus::InUse;
+    let start = if started { log.length } else { HEADER as u64 };
+    let end = start + (pages.len() * FRAME) as u64;
+    if end > log.file_length {
+        grow(disk, file, log, end);
     }
 
-    /// Makes the file longer than `end`, by more the longer it already is.
-    fn grow(&mut self, disk: &mut dyn Disk, file: FileId, end: u64) {
-        let target = end + end.clamp(MIN_GROWTH, MAX_GROWTH);
-        let zeros = vec![0; (target - self.file_length) as usize];
-        // If there is no space for this, there may still be for the commit.
-        if disk.write(file, self.file_length, &zeros).is_ok() {
-            self.file_length = target;
+    if !started {
+        let header = Header {
+            version: VERSION,
+            // What the main file is going to be by the time that this log is
+            // copied to it.
+            base: if other.has_commits() {
+                other.generation
+            } else {
+                state.header.id
+            },
+            generation: random(),
+            start: state.last_commit,
+        };
+        log.length = 0;
+        if let Err(error) = disk.write(file, 0, &encode_header(&header)) {
+            return Err(trim(disk, file, log, error));
         }
+        disk.sync(file).map_err(sync_failed)?;
+        *log = LogState {
+            status: LogStatus::InUse,
+            version: VERSION,
+            generation: header.generation,
+            start: header.start,
+            last_commit: header.start,
+            length: HEADER as u64,
+            ..*log
+        };
+    }
+
+    let commit = state.last_commit + 1;
+    let mut write = || {
+        for (i, &(page_no, page)) in pages.iter().enumerate() {
+            let frame = Frame {
+                page_no,
+                last: i + 1 == pages.len(),
+                commit,
+                generation: log.generation,
+                synced: state.last_commit,
+            };
+            let offset = start + (i * FRAME) as u64;
+            disk.write(file, offset, &encode_frame(&frame, page))?;
+        }
+        Ok(())
+    };
+    if let Err(error) = write() {
+        return Err(trim(disk, file, log, error));
+    }
+    disk.sync(file).map_err(|error| AppendError {
+        error,
+        outcome: Outcome::Unknown,
+    })?;
+
+    log.last_commit = commit;
+    log.length = end;
+    // It is longer than `grow` left it if that failed. The next commit must
+    // not write its zeros over this one.
+    log.file_length = log.file_length.max(end);
+    state.last_commit = commit;
+    Ok(())
+}
+
+/// Removes all that is in a log that has been retired.
+fn empty(
+    disk: &mut dyn Disk,
+    file: FileId,
+    log: &mut LogState,
+) -> std::result::Result<(), AppendError> {
+    disk.truncate(file, 0).map_err(|error| AppendError {
+        error,
+        outcome: Outcome::Unchanged,
+    })?;
+    // Without this, a crash during a later commit could leave some of its
+    // frames among the old ones, which would look like damage.
+    disk.sync(file).map_err(|error| AppendError {
+        error,
+        outcome: Outcome::Unusable,
+    })?;
+    log.status = LogStatus::Empty;
+    log.file_length = 0;
+    Ok(())
+}
+
+/// Removes what a failed write left at the end of a log.
+fn trim(disk: &mut dyn Disk, file: FileId, log: &mut LogState, error: io::Error) -> AppendError {
+    // The sync is needed for the same reason as in `Wal::clean_up`.
+    let trimmed = disk
+        .truncate(file, log.length)
+        .and_then(|()| disk.sync(file));
+    log.file_length = log.length;
+    let outcome = match trimmed {
+        Ok(()) => Outcome::Unchanged,
+        Err(_) => Outcome::Unusable,
+    };
+    AppendError { error, outcome }
+}
+
+/// Makes a log's file longer than `end`, by more the longer it already is.
+fn grow(disk: &mut dyn Disk, file: FileId, log: &mut LogState, end: u64) {
+    let target = end + end.clamp(MIN_GROWTH, MAX_GROWTH);
+    let zeros = vec![0; (target - log.file_length) as usize];
+    // If there is no space for this, there may still be for the commit.
+    if disk.write(file, log.file_length, &zeros).is_ok() {
+        log.file_length = target;
     }
 }
 

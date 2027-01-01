@@ -100,8 +100,7 @@ Many readers and writers can use a database at once, from threads of one program
 - A transaction holds the rows that it changes, not pages. At commit it takes a lock, and replays them on the newest version of the tables. Inserted rows get their ids then.
 - Rows get no versions in the file. The log holds whole versions of pages, so a snapshot is a position in the log.
 - A log is only copied to the main file once every snapshot from before its last commit has ended. A transaction that stays open makes the other log grow, but doesn't hold up others.
-- Programs coordinate through files and the standard library's file locks, not through shared memory, so there is still no `unsafe`. The locks are on separate small files, because a lock covers a whole file, and on Windows also prevents reading and writing it. They are in a folder named after the database file with `-lock` added, such as `ports.tradewind-lock`, which the last program to close the database removes.
-- The operating system releases the locks of a program that is killed. The next program to notice finishes or discards its commit.
+- Programs coordinate through files and the standard library's file locks, not through shared memory, so there is still no `unsafe`. The locks are on separate small files, because a lock covers a whole file, and on Windows also prevents reading and writing it. See "Lock folder".
 - Waiting commits share a sync, so several commits can be unfinished after a crash. What each frame in the log says about the last synced commit still tells damage from an unfinished commit.
 - A second `Database` can only open a file once all of this is in place, because changes could be lost before then.
 
@@ -110,7 +109,7 @@ Many readers and writers can use a database at once, from threads of one program
 1. Transactions hold rows, and replay them at commit. Done.
 2. The new log format, with two logs, reading of earlier states, and recovery. Done. Nothing reads an earlier state yet, because nobody else can commit.
 3. A simulated disk with several programs, locks, kills and repeatable random interleaving. Done.
-4. The lock folder, and opening, closing and cleaning up after a killed program.
+4. The lock folder, and opening, closing and cleaning up after a killed program. Done, but only the tests open a database more than once so far.
 5. Waiting for rows, detecting circles, and `Conflict`. From here on, a database can be opened more than once.
 6. Commits that share a sync.
 7. Stress tests with real processes on every platform.
@@ -140,6 +139,16 @@ Many readers and writers can use a database at once, from threads of one program
 - A commit appends its changed pages, then syncs the log once. The first commit after opening also syncs the main file and the directory, in case the last program was killed before it did.
 - If a commit can't be written, because the disk is full for example, the log is cut back to where it was and synced. The commit's changes are undone and the database stays usable. If that fails, or any sync does, the database has to be reopened.
 - When a log passes 4 MiB, commits go to the other one. A checkpoint then copies the newest version of each page in the first to the main file, syncs it, and empties that log. This also happens to both logs when a database is opened, and when it is closed, which also removes them. If a checkpoint fails, the log is kept and the next commit tries again.
+
+## Lock folder
+
+- While a database is open, there is a folder named after the database file with `-lock` added, such as `ports.tradewind-lock`. It has the files that sessions lock, and one in which they tell each other the state of the database: how far each log goes, which log commits go to, and the newest header. The last session to close the database removes it. Nothing in it has to survive, and what a killed program leaves is replaced. Other files in it are left alone.
+- The directory of the database has to be writable, even for reading. On Unix, the folder is as accessible as the database.
+- Opening and closing take turns. The first session to open a database recovers it, and the last to close it does the final checkpoint.
+- Commits take turns too. A session marks the log as busy before it writes to it, and tells the others about the commit once it is synced. If the next session to commit finds the log busy, the one before was killed, and its unfinished commit is removed.
+- A snapshot holds a shared lock that belongs to the log that commits go to at the time. A log can be copied to the main file once nobody holds its lock. Commits go on during that.
+- A log that has been copied is emptied before commits go to it again, and before the other log can be copied.
+- If a sync fails, all sessions have to close the database before it can be used again.
 
 ## Recovery
 
@@ -180,3 +189,4 @@ Many readers and writers can use a database at once, from threads of one program
 | 2027-01-01 | Added `UPDATE` and `DELETE`. |
 | 2027-01-01 | Designed milestone 4: transactions hold rows, two logs, and a folder of lock files. Waiting for a row is limited to 10 seconds, each thread opens the database for itself, and single statements that conflict are run again. |
 | 2027-01-01 | Two logs, used in turn. Format version 4 and log version 2, to which files are upgraded when they are opened. |
+| 2027-01-01 | Added the lock folder, through which sessions coordinate. Opening a database now needs a writable directory. |

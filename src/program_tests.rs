@@ -4,8 +4,8 @@ use std::io;
 use std::sync::Mutex;
 
 use crate::interleave::interleave;
-use crate::sim_disk::{Fault, LockKind, SimDisk, Survival};
-use crate::storage::disk::{Disk, FileId};
+use crate::sim_disk::{Fault, SimDisk, Survival};
+use crate::storage::disk::{Disk, FileId, LockKind};
 use crate::test_util::Random;
 use crate::{Database, Error, QueryResult, Value};
 
@@ -242,6 +242,135 @@ fn numbers(db: &mut Database) -> Result<Vec<i64>, Error> {
     negative.sort_unstable();
     assert_eq!(positive, negative);
     Ok(positive)
+}
+
+/// Programs have a database open at the same time, and insert rows, while some
+/// of them are killed and then the power fails. They see consistent snapshots,
+/// and nothing that was committed is lost.
+#[test]
+fn programs_that_insert_at_the_same_time_lose_nothing() {
+    let (mut kills, mut overlaps) = (0, 0);
+    for seed in 0..300 {
+        let mut random = Random::new(seed);
+        let disk = SimDisk::new();
+        for _ in 0..random.below(3) {
+            disk.set_fault(random.below(600), Fault::Kill);
+        }
+        let confirmed = Mutex::new(Vec::new());
+        let opened = Mutex::new(0);
+        let most = Mutex::new(0);
+        let outcome = interleave(&disk, seed, 4, |index, disk| {
+            let run = |number: i64| {
+                let mut db = Database::open_on(Box::new(disk.clone()))?;
+                db.pager.set_checkpoint_size(10_000);
+                // Transactions can't tell yet that they create the same table.
+                if index == 0 && db.execute("SELECT n FROM t").is_err() {
+                    db.execute("CREATE TABLE t (n INTEGER)")?;
+                }
+                *opened.lock().unwrap() += 1;
+                for number in number..number + 3 {
+                    let before = confirmed.lock().unwrap().clone();
+                    db.execute("BEGIN")?;
+                    let Ok(found) = numbers(&mut db) else {
+                        db.pager.check_usable()?;
+                        db.execute("ROLLBACK")?;
+                        continue;
+                    };
+                    for number in before {
+                        assert!(found.contains(&number), "{number} is missing");
+                    }
+                    db.execute(&format!("INSERT INTO t VALUES ({number})"))?;
+                    db.execute(&format!("INSERT INTO t VALUES (-{number})"))?;
+                    let mut expected = found;
+                    expected.push(number);
+                    expected.sort_unstable();
+                    assert_eq!(numbers(&mut db)?, expected, "seed {seed}");
+                    db.execute("COMMIT")?;
+                    confirmed.lock().unwrap().push(number);
+                }
+                let count = *opened.lock().unwrap();
+                let mut most = most.lock().unwrap();
+                *most = count.max(*most);
+                drop(most);
+                *opened.lock().unwrap() -= 1;
+                db.close()
+            };
+            for round in 0..3 {
+                if let Err(e) = run(index as i64 * 100 + round * 10 + 1) {
+                    assert!(disk.killed(), "seed {seed}: {e}");
+                    return true;
+                }
+            }
+            // It may have happened at the very end, which is no error.
+            disk.killed()
+        });
+        assert!(!outcome.deadlock, "seed {seed}");
+        let killed = outcome.results.iter().filter(|&&killed| killed).count();
+        kills += killed;
+        overlaps += u32::from(most.into_inner().unwrap() > 1);
+        if killed == 0 {
+            // The last program has tidied up.
+            assert!(!disk.has_folder(), "seed {seed}");
+            assert!(!disk.exists(FileId::Log) && !disk.exists(FileId::Log2));
+        }
+
+        let confirmed = confirmed.into_inner().unwrap();
+        for survival in [Survival::None, Survival::All, Survival::Writes(seed)] {
+            let disk = disk.restart(survival);
+            let mut db = Database::open_on(Box::new(disk)).unwrap();
+            let Ok(found) = numbers(&mut db) else {
+                assert!(confirmed.is_empty());
+                continue;
+            };
+            for number in &confirmed {
+                assert!(found.contains(number), "seed {seed}: {number} is missing");
+            }
+            // A program may be killed after its commit, but before it says so.
+            assert!(found.len() <= confirmed.len() + killed, "seed {seed}");
+        }
+    }
+    assert!(kills > 100 && overlaps > 200, "{kills}, {overlaps}");
+}
+
+/// The same with real files and locks, and threads.
+#[test]
+fn sessions_share_real_files() {
+    use crate::storage::disk::RealDisk;
+    let directory = std::env::temp_dir().join(format!("tradewind-shared-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir(&directory).unwrap();
+    let path = directory.join("t.tradewind");
+    let open = || {
+        let mut db = Database::open_on(Box::new(RealDisk::open_shared(&path)?))?;
+        db.pager.set_checkpoint_size(50_000);
+        Ok::<_, Error>(db)
+    };
+    let mut db = open().unwrap();
+    db.execute("CREATE TABLE t (n INTEGER)").unwrap();
+    db.close().unwrap();
+    std::thread::scope(|scope| {
+        for thread in 0..4 {
+            scope.spawn(move || {
+                // Opening and closing races with the others as well.
+                for round in 0..10 {
+                    let mut db = open().unwrap();
+                    for i in 0..5 {
+                        let number = thread * 1000 + round * 10 + i + 1;
+                        let before = numbers(&mut db).unwrap().len();
+                        let sql = format!("INSERT INTO t VALUES ({number}), (-{number})");
+                        db.execute(&sql).unwrap();
+                        let after = numbers(&mut db).unwrap();
+                        assert!(after.len() > before && after.contains(&number));
+                    }
+                    db.close().unwrap();
+                }
+            });
+        }
+    });
+    // Neither the logs nor the lock folder are left.
+    assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1);
+    assert_eq!(numbers(&mut open().unwrap()).unwrap().len(), 200);
+    std::fs::remove_dir_all(&directory).unwrap();
 }
 
 /// Programs take turns to open a database, while some of them are killed, and

@@ -28,6 +28,9 @@ struct Schedule {
     /// How often out of 10 to let the current task go on. Some mistakes need
     /// many switches to show, and others need long stretches without any.
     stickiness: u64,
+    /// A task that isn't picked for a number of steps, as long as another can
+    /// go on. Real programs are held up like this too, at the worst moments.
+    paused: Option<(usize, u64)>,
     /// Which task ran at each step.
     trace: Vec<usize>,
     deadlock: bool,
@@ -45,11 +48,22 @@ impl Schedule {
                 }
             }
         }
-        let able = |status| matches!(status, Status::Ready | Status::Deadlocked);
-        let stays = able(self.tasks[self.current]) && self.random.below(10) < self.stickiness;
+        self.paused = match self.paused {
+            Some((task, steps)) if steps > 0 => Some((task, steps - 1)),
+            _ if self.random.below(40) == 0 => Some((self.current, self.random.below(300))),
+            _ => None,
+        };
+        let tasks = 0..self.tasks.len();
+        let mut able: Vec<_> = tasks
+            .filter(|&i| matches!(self.tasks[i], Status::Ready | Status::Deadlocked))
+            .collect();
+        if let Some((paused, _)) = self.paused
+            && able.len() > 1
+        {
+            able.retain(|&task| task != paused);
+        }
+        let stays = able.contains(&self.current) && self.random.below(10) < self.stickiness;
         if !stays {
-            let tasks = 0..self.tasks.len();
-            let able: Vec<_> = tasks.filter(|&i| able(self.tasks[i])).collect();
             if able.is_empty() {
                 return;
             }
@@ -156,6 +170,7 @@ pub fn interleave<T: Send>(
             current: random.below(programs as u64) as usize,
             stickiness: [0, 5, 9][random.below(3) as usize],
             random,
+            paused: None,
             trace: Vec::new(),
             deadlock: false,
         }),

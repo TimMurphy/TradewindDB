@@ -3,9 +3,11 @@
 //! They run a workload on a simulated disk, once for each operation that the
 //! disk does, and make something go wrong at that operation.
 
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use crate::sim_disk::{Fault, SimDisk, Survival};
 use crate::storage::checksum::crc32c;
-use crate::storage::disk::{Disk, FileId, LOGS};
+use crate::storage::disk::{FileId, LOGS};
 use crate::storage::pager::{PAGE_SIZE, seal};
 use crate::test_util::Random;
 use crate::{Database, Error, QueryResult, Result, Value};
@@ -19,10 +21,10 @@ enum Step {
     Commit(Vec<String>),
     /// Close the database and open it again.
     Reopen,
-    /// Keep the current state readable, as for a snapshot, so that the log
-    /// can't be copied and both get used.
+    /// Take a snapshot in another session, so that the log can't be copied and
+    /// both get used.
     Hold,
-    /// Stop that.
+    /// Close that session.
     Release,
 }
 
@@ -93,8 +95,15 @@ fn open(disk: &SimDisk) -> Result<Database> {
     Ok(db)
 }
 
-fn hold(db: &mut Database, step: &Step) {
-    db.pager.hold(matches!(step, Step::Hold));
+/// Opens or closes the session that has a snapshot.
+fn hold(holder: &mut Option<Database>, disk: &SimDisk, step: &Step) -> Result<()> {
+    *holder = None;
+    if matches!(step, Step::Hold) {
+        let mut db = open(disk)?;
+        db.execute("BEGIN")?;
+        *holder = Some(db);
+    }
+    Ok(())
 }
 
 /// Whether a log has more in it than zeros.
@@ -119,7 +128,15 @@ fn commit(db: &mut Database, statements: &[String]) -> Result<()> {
 type Contents = Vec<Option<Vec<i64>>>;
 
 fn contents(db: &mut Database) -> Contents {
-    let mut read = |table| match db.execute(&format!("SELECT id FROM {table}")) {
+    // Taking a lock can fail too. Tests that cause an error cause only one.
+    let mut select = |table| {
+        let sql = format!("SELECT id FROM {table}");
+        match db.execute(&sql) {
+            Err(Error::Io(_)) => db.execute(&sql),
+            result => result,
+        }
+    };
+    let mut read = |table| match select(table) {
         Ok(QueryResult::Rows { rows, .. }) => Some(
             rows.iter()
                 .map(|row| match row[..] {
@@ -140,6 +157,7 @@ fn expected(workload: &[Step]) -> (Vec<Contents>, u64) {
     let disk = SimDisk::new();
     let mut db = open(&disk).unwrap();
     let mut states = vec![contents(&mut db)];
+    let mut holder = None;
     for step in workload {
         match step {
             Step::Commit(statements) => {
@@ -150,13 +168,32 @@ fn expected(workload: &[Step]) -> (Vec<Contents>, u64) {
                 drop(db);
                 db = open(&disk).unwrap();
             }
-            Step::Hold | Step::Release => hold(&mut db, step),
+            Step::Hold | Step::Release => hold(&mut holder, &disk, step).unwrap(),
         }
     }
-    hold(&mut db, &Step::Release);
+    drop(holder);
     db.close().unwrap();
+    assert!(!disk.has_folder());
     assert!(!LOGS.iter().any(|&log| disk.exists(log)));
+    // Reading the contents takes operations too, which `run` doesn't do.
+    let disk = SimDisk::new();
+    assert_eq!(run(&disk, workload), states.len() - 1);
     (states, disk.operations())
+}
+
+/// Calls `check` with each operation, on a few threads.
+fn for_each_operation(operations: u64, check: impl Fn(u64) + Sync) {
+    const THREADS: u64 = 4;
+    std::thread::scope(|scope| {
+        for thread in 0..THREADS {
+            let check = &check;
+            scope.spawn(move || {
+                (thread..operations)
+                    .step_by(THREADS as usize)
+                    .for_each(check)
+            });
+        }
+    });
 }
 
 /// Runs the workload until something fails. Returns how many commits
@@ -166,6 +203,7 @@ fn run(disk: &SimDisk, workload: &[Step]) -> usize {
     let Ok(mut db) = open(disk) else {
         return commits;
     };
+    let mut holder = None;
     for step in workload {
         match step {
             Step::Commit(statements) => {
@@ -181,10 +219,14 @@ fn run(disk: &SimDisk, workload: &[Step]) -> usize {
                     Err(_) => return commits,
                 }
             }
-            Step::Hold | Step::Release => hold(&mut db, step),
+            Step::Hold | Step::Release => {
+                if hold(&mut holder, disk, step).is_err() {
+                    return commits;
+                }
+            }
         }
     }
-    hold(&mut db, &Step::Release);
+    drop(holder);
     commits
 }
 
@@ -221,14 +263,15 @@ fn check_usable(mut db: Database, disk: &SimDisk, case: &str) {
 fn committed_data_survives_a_crash_at_any_moment() {
     let workload = workload();
     let (states, operations) = expected(&workload);
-    let mut random = Random::new(3);
-    let mut with_both_logs = 0;
-    for operation in 0..operations {
+    let with_both_logs = AtomicU32::new(0);
+    for_each_operation(operations, |operation| {
+        let mut random = Random::new(operation);
         let disk = SimDisk::new();
         disk.set_fault(operation, Fault::Crash);
         let commits = run(&disk, &workload);
         assert!(disk.crashed(), "operation {operation}");
-        with_both_logs += u32::from(LOGS.iter().all(|&log| in_use(&disk, log)));
+        let both = LOGS.iter().all(|&log| in_use(&disk, log));
+        with_both_logs.fetch_add(both.into(), Ordering::Relaxed);
 
         let mut survivals = vec![Survival::None, Survival::All];
         for _ in 0..4 {
@@ -260,7 +303,8 @@ fn committed_data_survives_a_crash_at_any_moment() {
         disk.revive();
         let db = check_recovery(&disk, &states, commits, &case);
         check_usable(db, &disk, &case);
-    }
+    });
+    let with_both_logs = with_both_logs.into_inner();
     assert!(with_both_logs > 30, "{with_both_logs}");
 }
 
@@ -374,7 +418,7 @@ fn an_unfinished_commit_does_not_mix_with_the_next() {
     // program goes on, or because the program is killed. In the second case,
     // an error then keeps the next open from emptying the log.
     for killed in [false, true] {
-        for failure in 1..5 {
+        for failure in 4..8 {
             for crash in 0.. {
                 let (disk, states) = disk_with_log();
                 let mut db = open(&disk).unwrap();
@@ -387,9 +431,14 @@ fn an_unfinished_commit_does_not_mix_with_the_next() {
                 if killed {
                     drop(db);
                     disk.revive();
-                    // Sync the first log, which is empty. Trim the second,
-                    // write it again, sync it, then write to the main file.
-                    disk.set_fault(4, Fault::Error);
+                    // Open the lock folder and take two locks (0 to 2). Sync
+                    // the first log, which is empty (3). Trim the second,
+                    // write it again and sync it (4 to 6). Write the state (7
+                    // and 8). For the checkpoint, take two locks, make commits
+                    // go to the other log, release a lock, and take and
+                    // release the one for snapshots (9 to 14). Then write to
+                    // the main file.
+                    disk.set_fault(15, Fault::Error);
                     db = open(&disk).unwrap();
                     assert!(disk.content(FileId::Log2).len() > PAGE_SIZE);
                 }
@@ -397,7 +446,11 @@ fn an_unfinished_commit_does_not_mix_with_the_next() {
 
                 disk.set_fault(disk.operations() + crash, Fault::Crash);
                 let committed = commit(&mut db, &next).is_ok();
-                let after = committed.then(|| contents(&mut db));
+                let after = committed.then(|| {
+                    let mut after = before.clone();
+                    after[0].as_mut().unwrap().extend(200..212);
+                    after
+                });
                 drop(db);
                 for _ in 0..60 {
                     let survival = Survival::Writes(random.below(u64::MAX));
@@ -427,18 +480,22 @@ fn an_unfinished_commit_does_not_mix_with_the_next() {
 fn a_disk_error_at_any_moment_loses_nothing() {
     let workload = workload();
     let (states, operations) = expected(&workload);
-    let mut still_usable = 0;
-    let mut random = Random::new(13);
-    for operation in 0..operations {
+    let still_usable = AtomicU32::new(0);
+    for_each_operation(operations, |operation| {
+        let mut random = Random::new(operation);
         let disk = SimDisk::new();
         disk.set_fault(operation, Fault::Error);
         let mut db = open(&disk).or_else(|_| open(&disk)).unwrap();
         let mut commits = 0;
+        let mut holder = None;
         for step in &workload {
             let case = format!("operation {operation}, commit {commits}");
             let Step::Commit(statements) = step else {
                 if !matches!(step, Step::Reopen) {
-                    hold(&mut db, step);
+                    // The one error may have been in opening it.
+                    hold(&mut holder, &disk, step)
+                        .or_else(|_| hold(&mut holder, &disk, step))
+                        .unwrap();
                     continue;
                 }
                 drop(db);
@@ -448,10 +505,12 @@ fn a_disk_error_at_any_moment_loses_nothing() {
             };
             if commit(&mut db, statements).is_err() {
                 if db.pager.check_usable().is_ok() {
-                    still_usable += 1;
+                    still_usable.fetch_add(1, Ordering::Relaxed);
                     assert_eq!(contents(&mut db), states[commits], "{case}");
                 } else {
                     drop(db);
+                    // Everybody has to close the database.
+                    holder = None;
                     for _ in 0..8 {
                         check_power_failure_after_kill(&disk, &states, commits, &mut random);
                     }
@@ -466,14 +525,17 @@ fn a_disk_error_at_any_moment_loses_nothing() {
             if db.pager.check_usable().is_err() {
                 // The commit worked, but emptying the log after it didn't.
                 drop(db);
+                holder = None;
                 db = open(&disk).unwrap();
             }
             assert_eq!(contents(&mut db), states[commits], "{case}");
         }
-        hold(&mut db, &Step::Release);
+        drop(holder);
         drop(db);
-        assert_eq!(contents(&mut open(&disk).unwrap()), states[commits]);
-    }
+        let mut db = open(&disk).or_else(|_| open(&disk)).unwrap();
+        assert_eq!(contents(&mut db), states[commits]);
+    });
+    let still_usable = still_usable.into_inner();
     assert!(still_usable > 20, "{still_usable}");
 }
 
@@ -580,7 +642,8 @@ fn disk_with_both_logs() -> (SimDisk, Vec<Contents>) {
     drop(db);
     let mut db = open(&disk).unwrap();
     db.pager.set_checkpoint_size(PAGE_SIZE as u64 * 3 / 2);
-    db.pager.hold(true);
+    let mut holder = None;
+    hold(&mut holder, &disk, &Step::Hold).unwrap();
     let mut states = vec![contents(&mut db)];
     for id in 0..4 {
         db.execute(&format!("INSERT INTO a VALUES ({id}, 'x')"))
@@ -588,7 +651,7 @@ fn disk_with_both_logs() -> (SimDisk, Vec<Contents>) {
         states.push(contents(&mut db));
     }
     disk.set_fault(disk.operations(), Fault::Crash);
-    drop(db);
+    drop((holder, db));
     disk.revive();
     assert!(LOGS.iter().all(|&log| in_use(&disk, log)));
     (disk, states)
@@ -690,8 +753,8 @@ fn a_version_1_log_is_recovered() {
     // in the old log.
     let mut random = Random::new(17);
     let mut second_log = 0;
-    for operation in 0..16 {
-        for crash in 0..20 {
+    for operation in 0..28 {
+        for crash in 0..26 {
             let disk = old();
             disk.set_fault(operation, Fault::Error);
             let mut committed = false;

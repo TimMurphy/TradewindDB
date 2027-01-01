@@ -37,6 +37,8 @@ impl Table {
 
 pub struct Catalog {
     tables: HashMap<String, Table>,
+    /// The version of the definitions that this has.
+    version: u32,
     /// The names of the tables created since the last commit, in order.
     uncommitted: Vec<String>,
 }
@@ -78,8 +80,15 @@ impl Catalog {
         let tables = tables.into_iter().map(|t| (t.name.clone(), t)).collect();
         Ok(Catalog {
             tables,
+            version: pager.schema_version(),
             uncommitted: Vec::new(),
         })
+    }
+
+    /// Whether the definitions in the file are the ones that this has, leaving
+    /// aside tables created since the last commit.
+    pub fn is_current(&self, pager: &Pager) -> bool {
+        self.version == pager.schema_version()
     }
 
     /// Writes the definitions of the tables created since the last commit,
@@ -97,9 +106,16 @@ impl Catalog {
         Ok(roots)
     }
 
+    /// Whether any tables have been created since the last commit.
+    pub fn has_changes(&self) -> bool {
+        !self.uncommitted.is_empty()
+    }
+
     /// To be called when the pager has committed, with what
-    /// [`Catalog::apply`] returned.
-    pub fn commit(&mut self, roots: &[PageNo]) {
+    /// [`Catalog::apply`] returned, and the version of the definitions if this
+    /// has all of them.
+    pub fn commit(&mut self, roots: &[PageNo], version: Option<u32>) {
+        self.version = version.unwrap_or(self.version);
         for (name, &root) in self.uncommitted.drain(..).zip(roots) {
             if let Some(table) = self.tables.get_mut(&name) {
                 table.id = TableId::Stored(root);

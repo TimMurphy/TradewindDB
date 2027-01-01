@@ -27,6 +27,12 @@ impl TempFile {
         log.into()
     }
 
+    fn lock_folder(&self) -> PathBuf {
+        let mut folder = self.0.clone().into_os_string();
+        folder.push("-lock");
+        folder.into()
+    }
+
     fn open(&self) -> Database {
         Database::open(&self.0).unwrap()
     }
@@ -576,6 +582,37 @@ fn a_file_that_only_has_the_name_of_a_log_is_left_alone() {
     assert_eq!(ids(&mut file.open()), [1, 2, 3, -4]);
 }
 
+#[test]
+fn the_lock_folder_is_only_there_while_it_is_needed() {
+    let file = TempFile::new("folder");
+    let folder = file.lock_folder();
+    let db = sample(&file);
+    assert!(folder.is_dir());
+    drop(db);
+    assert!(!folder.exists());
+
+    // What a killed program left doesn't matter, and nor does damage to it.
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("state"), "x".repeat(1000)).unwrap();
+    std::fs::write(folder.join("commit"), "").unwrap();
+    assert_eq!(ids(&mut file.open()), [1, 2, 3, -4]);
+    assert!(!folder.exists());
+
+    // Somebody else's file is left alone.
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("notes"), "important").unwrap();
+    assert_eq!(ids(&mut file.open()), [1, 2, 3, -4]);
+    assert_eq!(std::fs::read(folder.join("notes")).unwrap(), b"important");
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+    std::fs::remove_dir_all(&folder).unwrap();
+
+    // So is a file in place of the folder.
+    std::fs::write(&folder, "important").unwrap();
+    assert!(matches!(Database::open(&file), Err(Error::Io(_))));
+    assert_eq!(std::fs::read(&folder).unwrap(), b"important");
+    std::fs::remove_file(&folder).unwrap();
+}
+
 /// Enough changes to fill a log several times.
 #[test]
 fn both_logs_are_removed_on_closing() {
@@ -647,6 +684,11 @@ fn the_log_is_as_private_as_the_database() {
         db.execute("INSERT INTO t (id) VALUES (5)").unwrap();
         let log = std::fs::metadata(file.log()).unwrap();
         assert_eq!(log.permissions().mode() & 0o777, mode);
+        let folder = std::fs::metadata(file.lock_folder()).unwrap();
+        let expected = if mode == 0o600 { 0o700 } else { 0o777 };
+        assert_eq!(folder.permissions().mode() & 0o777, expected);
+        let state = std::fs::metadata(file.lock_folder().join("state")).unwrap();
+        assert_eq!(state.permissions().mode() & 0o777, mode);
     }
 }
 

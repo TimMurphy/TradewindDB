@@ -1,0 +1,225 @@
+//! What the sessions that have a database open tell each other.
+//!
+//! It is in a small file in the lock folder: how far each log goes, which one
+//! commits go to, and the header of the newest version of the database. Only
+//! a session that holds [`Lock::Commit`](super::disk::Lock::Commit) changes
+//! it, but any can read it at any time.
+//!
+//! The file has two slots, which are written in turn. A session that is killed
+//! while writing one, or that reads one while it is being written, therefore
+//! still has the other. Nothing here has to survive a crash of the system: the
+//! first session to open a database writes it from what is in the logs.
+
+use std::io;
+
+use super::checksum::crc32c;
+use super::disk::{Disk, FileId};
+use super::pager::Header;
+
+/// The numbers in a slot, before its checksum.
+const FIELDS: usize = 24;
+const SLOT: usize = FIELDS * 8 + 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LogStatus {
+    /// There is no such file, as far as is known. One that turns up belongs to
+    /// somebody else.
+    #[default]
+    Absent,
+    /// The file has nothing in it, and this has been synced.
+    Empty,
+    /// The file has a header, and may have commits.
+    InUse,
+    /// The file has been copied to the main file, or an attempt to start it
+    /// was interrupted. It has to be emptied before it is used again.
+    Retired,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LogState {
+    pub status: LogStatus,
+    /// The version of its format.
+    pub version: u32,
+    pub generation: u64,
+    /// The number of the last commit before it.
+    pub start: u64,
+    /// The number of its last commit, if it has any.
+    pub last_commit: u64,
+    /// The length of the part that holds commits.
+    pub length: u64,
+    /// The length of the file, including the zeros at the end.
+    pub file_length: u64,
+    /// Whether the directory has been synced since the file was created or
+    /// the first session opened the database.
+    pub entry_synced: bool,
+}
+
+impl LogState {
+    pub fn has_commits(&self) -> bool {
+        self.status == LogStatus::InUse && self.last_commit > self.start
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct State {
+    /// Counts the changes of the state.
+    pub sequence: u64,
+    /// Set if what is on the disk has become unknown. Every session then has
+    /// to close the database.
+    pub failed: bool,
+    /// Set while the current log is being written. If nobody is doing that, a
+    /// session was killed, and what it left has to be removed.
+    pub busy: bool,
+    /// Whether the main file has been synced since the first session opened
+    /// the database.
+    pub main_synced: bool,
+    /// The index of the log that commits go to.
+    pub current: usize,
+    /// The number of the last commit.
+    pub last_commit: u64,
+    /// As of the last commit, except that the id is that of the main file as
+    /// it is now.
+    pub header: Header,
+    pub logs: [LogState; 2],
+}
+
+impl State {
+    fn encode(&self) -> [u8; SLOT] {
+        let header = &self.header;
+        let mut fields = vec![
+            self.sequence,
+            u64::from(self.failed),
+            u64::from(self.busy),
+            u64::from(self.main_synced),
+            self.current as u64,
+            self.last_commit,
+            header.id,
+            u64::from(header.page_count) << 32 | u64::from(header.catalog_root),
+            u64::from(header.first_free) << 32 | u64::from(header.schema_version),
+        ];
+        for log in &self.logs {
+            fields.extend([
+                u64::from(log.version) << 32 | u64::from(log.entry_synced) << 8 | log.status as u64,
+                log.generation,
+                log.start,
+                log.last_commit,
+                log.length,
+                log.file_length,
+            ]);
+        }
+        let mut slot = [0; SLOT];
+        for (chunk, field) in slot.as_chunks_mut::<8>().0.iter_mut().zip(fields) {
+            *chunk = field.to_le_bytes();
+        }
+        let checksum = crc32c(&[&slot[..FIELDS * 8]]);
+        slot[FIELDS * 8..].copy_from_slice(&checksum.to_le_bytes());
+        slot
+    }
+
+    /// Returns `None` if the slot has never been written, or not completely.
+    fn decode(slot: &[u8]) -> Option<State> {
+        let (fields, checksum) = slot.split_at(FIELDS * 8);
+        if crc32c(&[fields]).to_le_bytes() != *checksum {
+            return None;
+        }
+        let mut numbers = fields.as_chunks::<8>().0.iter();
+        let mut next = || numbers.next().map_or(0, |field| u64::from_le_bytes(*field));
+        let halves = |field: u64| ((field >> 32) as u32, field as u32);
+        let mut state = State {
+            sequence: next(),
+            failed: next() != 0,
+            busy: next() != 0,
+            main_synced: next() != 0,
+            current: usize::from(next() != 0),
+            last_commit: next(),
+            ..State::default()
+        };
+        state.header.id = next();
+        (state.header.page_count, state.header.catalog_root) = halves(next());
+        (state.header.first_free, state.header.schema_version) = halves(next());
+        for log in &mut state.logs {
+            let (version, flags) = halves(next());
+            *log = LogState {
+                status: match flags & 0xFF {
+                    0 => LogStatus::Absent,
+                    1 => LogStatus::Empty,
+                    2 => LogStatus::InUse,
+                    _ => LogStatus::Retired,
+                },
+                version,
+                entry_synced: flags >> 8 != 0,
+                generation: next(),
+                start: next(),
+                last_commit: next(),
+                length: next(),
+                file_length: next(),
+            };
+        }
+        (state.sequence > 0).then_some(state)
+    }
+
+    /// Reads the newest state. Returns `None` if there is none, or, unless
+    /// the caller holds the lock for commits, if it was being changed.
+    pub fn read(disk: &mut dyn Disk) -> io::Result<Option<State>> {
+        let mut slots = [0; 2 * SLOT];
+        let length = disk.length(FileId::State)?.min(slots.len() as u64) as usize;
+        disk.read(FileId::State, 0, &mut slots[..length])?;
+        let states = slots.chunks(SLOT).filter_map(State::decode);
+        Ok(states.max_by_key(|state| state.sequence))
+    }
+
+    /// Writes the state over the older of the two slots.
+    pub fn write(&self, disk: &mut dyn Disk) -> io::Result<()> {
+        let slot = self.sequence % 2 * SLOT as u64;
+        disk.write(FileId::State, slot, &self.encode())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sim_disk::{Fault, SimDisk};
+
+    #[test]
+    fn a_state_survives_an_interrupted_write_of_the_next() {
+        let state = |sequence| State {
+            sequence,
+            failed: false,
+            busy: true,
+            main_synced: true,
+            current: 1,
+            last_commit: 1 << 40,
+            header: Header {
+                page_count: 5,
+                catalog_root: 1,
+                id: u64::MAX,
+                first_free: 4,
+                schema_version: 7,
+            },
+            logs: [
+                LogState::default(),
+                LogState {
+                    status: LogStatus::InUse,
+                    version: 2,
+                    generation: 9,
+                    start: 3,
+                    last_commit: sequence,
+                    length: 5000,
+                    file_length: 6000,
+                    entry_synced: true,
+                },
+            ],
+        };
+        let mut disk = SimDisk::new();
+        disk.open_folder().unwrap();
+        assert_eq!(State::read(&mut disk).unwrap(), None);
+        for sequence in 1..5 {
+            state(sequence).write(&mut disk).unwrap();
+            assert_eq!(State::read(&mut disk).unwrap(), Some(state(sequence)));
+            // Half of it is written all the same.
+            disk.set_fault(disk.operations(), Fault::Error);
+            assert!(state(sequence + 1).write(&mut disk).is_err());
+            assert_eq!(State::read(&mut disk).unwrap(), Some(state(sequence)));
+        }
+    }
+}

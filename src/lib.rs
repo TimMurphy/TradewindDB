@@ -84,7 +84,9 @@ impl Database {
 
     fn open_on(disk: Box<dyn Disk>) -> Result<Database> {
         let mut pager = Pager::open(disk)?;
+        pager.begin()?;
         let catalog = Catalog::load(&mut pager)?;
+        pager.end();
         Ok(Database {
             pager,
             catalog,
@@ -139,6 +141,7 @@ impl Database {
         match command {
             Command::Begin if open => Err(Error::Semantic("a transaction is already open".into())),
             Command::Begin => {
+                self.begin()?;
                 self.transaction = Transaction::Open;
                 Ok(QueryResult::Begun)
             }
@@ -147,6 +150,7 @@ impl Database {
             }
             Command::Commit => {
                 self.commit()?;
+                self.pager.end();
                 self.transaction = Transaction::None;
                 Ok(QueryResult::Committed)
             }
@@ -156,6 +160,9 @@ impl Database {
                 Ok(QueryResult::RolledBack)
             }
             Command::Statement(statement) => {
+                if !open {
+                    self.begin()?;
+                }
                 let result = exec::execute(
                     &mut self.pager,
                     &mut self.catalog,
@@ -164,17 +171,33 @@ impl Database {
                 )?;
                 if !open {
                     self.commit()?;
+                    self.pager.end();
                 }
                 Ok(result)
             }
         }
     }
 
+    /// Takes a snapshot of the database as it is now.
+    fn begin(&mut self) -> Result<()> {
+        self.pager.begin()?;
+        if !self.catalog.is_current(&self.pager) {
+            self.catalog = Catalog::load(&mut self.pager)?;
+        }
+        Ok(())
+    }
+
     fn commit(&mut self) -> Result<()> {
+        if self.changes.is_empty() && !self.catalog.has_changes() {
+            return Ok(());
+        }
+        self.pager.start_writing()?;
+        let knows_all = self.catalog.is_current(&self.pager);
         let roots = self.catalog.apply(&mut self.pager)?;
         self.changes.apply(&mut self.pager, &roots)?;
+        let version = knows_all.then(|| self.pager.schema_version());
         self.pager.commit()?;
-        self.catalog.commit(&roots);
+        self.catalog.commit(&roots, version);
         self.changes.clear();
         Ok(())
     }

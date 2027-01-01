@@ -13,7 +13,7 @@ use std::io;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::interleave::Task;
-use crate::storage::disk::{Disk, FileId};
+use crate::storage::disk::{Disk, FileId, Lock, LockKind};
 use crate::test_util::Random;
 
 const SECTOR: u64 = 512;
@@ -62,13 +62,6 @@ struct SimFile {
     exists_synced: bool,
 }
 
-/// How a lock can be held.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LockKind {
-    Shared,
-    Exclusive,
-}
-
 struct Holder {
     handle: u64,
     program: u64,
@@ -87,6 +80,13 @@ struct State {
     killed: HashSet<u64>,
     /// Who holds each lock.
     locks: HashMap<String, Vec<Holder>>,
+    /// The lock folder that is there now, if any.
+    folder: Option<u64>,
+    /// What the state file has in each folder there ever was. A folder that
+    /// has been removed still exists for those who have it open.
+    folders: HashMap<u64, Vec<u8>>,
+    /// What to do just before a lock is taken.
+    interruption: Option<(Lock, Box<dyn FnOnce() + Send>)>,
     /// The last number given to a program or a handle.
     last_id: u64,
 }
@@ -97,6 +97,7 @@ impl State {
             FileId::Main => &mut self.main,
             FileId::Log => &mut self.log,
             FileId::Log2 => &mut self.log2,
+            FileId::State => unreachable!("the state file is in a folder"),
         }
     }
 
@@ -152,6 +153,8 @@ pub struct SimDisk {
     /// The program's place in the schedule, if it is one of several that run
     /// at the same time.
     task: Option<Task>,
+    /// The lock folder that this handle has open.
+    folder: Option<u64>,
 }
 
 impl Default for SimDisk {
@@ -167,6 +170,7 @@ impl Clone for SimDisk {
             program: self.program,
             handle: self.state().new_id(),
             task: self.task.clone(),
+            folder: None,
         }
     }
 }
@@ -191,6 +195,7 @@ impl SimDisk {
             program,
             handle,
             task: None,
+            folder: None,
         }
     }
 
@@ -205,6 +210,7 @@ impl SimDisk {
             program,
             handle,
             task,
+            folder: None,
         }
     }
 
@@ -285,6 +291,28 @@ impl SimDisk {
         Ok(())
     }
 
+    pub fn exists(&self, file: FileId) -> bool {
+        self.step();
+        self.state().file(file).exists
+    }
+
+    /// Whether the lock folder is there.
+    pub fn has_folder(&self) -> bool {
+        self.state().folder.is_some()
+    }
+
+    /// Runs something, such as other sessions, the next time that any session
+    /// waits for this lock, just before it gets it.
+    pub fn interrupt(&self, lock: Lock, action: impl FnOnce() + Send + 'static) {
+        self.state().interruption = Some((lock, Box::new(action)));
+    }
+
+    /// The name of a lock in the folder that is open.
+    fn lock_name(&self, lock: Lock) -> String {
+        let folder = self.folder.expect("the lock folder isn't open");
+        format!("{folder}: {lock:?}")
+    }
+
     /// Whether this handle's program has been killed.
     pub fn killed(&self) -> bool {
         self.state().killed.contains(&self.program)
@@ -361,6 +389,8 @@ impl SimDisk {
             main: state.main.clone(),
             log: state.log.clone(),
             log2: state.log2.clone(),
+            folder: state.folder,
+            folders: state.folders.clone(),
             crashed: state.crashed,
             ..State::default()
         })
@@ -420,12 +450,24 @@ impl SimDisk {
         };
         let (mut main, log) = (restart(&state.main), restart(&state.log));
         let log2 = restart(&state.log2);
+        // The lock folder may be left, with whatever in it.
+        let folder = state.folder.filter(|_| survives());
+        let folders = folder.map(|id| {
+            let mut content = state.folders[&id].clone();
+            if !survives() {
+                content.truncate(content.len() / 2);
+            }
+            (id, content)
+        });
         // Opening a database creates its file if that is missing.
         main.exists = true;
         SimDisk::from_state(State {
             main,
             log,
             log2,
+            folder,
+            folders: folders.into_iter().collect(),
+            last_id: state.last_id,
             ..State::default()
         })
     }
@@ -457,6 +499,9 @@ impl Disk for SimDisk {
         self.step();
         let mut state = self.state();
         state.check_running(self.program)?;
+        if file == FileId::State {
+            return Ok(state.folders[&self.folder.unwrap()].len() as u64);
+        }
         Ok(state.file(file).content.len() as u64)
     }
 
@@ -464,7 +509,10 @@ impl Disk for SimDisk {
         self.step();
         let mut state = self.state();
         state.check_running(self.program)?;
-        let content = &state.file(file).content;
+        let content = match file {
+            FileId::State => &state.folders[&self.folder.unwrap()],
+            _ => &state.file(file).content,
+        };
         let start = offset as usize;
         let bytes = content
             .get(start..start + buffer.len())
@@ -476,18 +524,27 @@ impl Disk for SimDisk {
     fn write(&mut self, file: FileId, offset: u64, bytes: &[u8]) -> io::Result<()> {
         self.step();
         let mut state = self.state();
-        assert!(state.file(file).exists, "write to a missing file");
-        let alive = state.check_running(self.program).is_ok();
+        if state.check_running(self.program).is_err() {
+            return state.operation(self.program);
+        }
+        assert!(
+            file == FileId::State || state.file(file).exists,
+            "write to a missing file"
+        );
         let result = state.operation(self.program);
         // A write that fails may still have done part of its work.
         let done = match result {
             Ok(()) => bytes,
-            Err(_) if alive => &bytes[..bytes.len() / 2],
-            Err(_) => &[],
+            Err(_) => &bytes[..bytes.len() / 2],
         };
-        let file = state.file(file);
-        write(&mut file.content, offset, done);
-        file.unsynced.push(Change::Write(offset, done.to_vec()));
+        if file == FileId::State {
+            let content = state.folders.get_mut(&self.folder.unwrap());
+            write(content.unwrap(), offset, done);
+        } else {
+            let file = state.file(file);
+            write(&mut file.content, offset, done);
+            file.unsynced.push(Change::Write(offset, done.to_vec()));
+        }
         drop(state);
         if result.is_err() {
             self.wake_all();
@@ -498,6 +555,11 @@ impl Disk for SimDisk {
     fn truncate(&mut self, file: FileId, length: u64) -> io::Result<()> {
         self.operation()?;
         let mut state = self.state();
+        if file == FileId::State {
+            let content = state.folders.get_mut(&self.folder.unwrap());
+            content.unwrap().resize(length as usize, 0);
+            return Ok(());
+        }
         let file = state.file(file);
         file.content.resize(length as usize, 0);
         file.unsynced.push(Change::Truncate(length));
@@ -540,9 +602,8 @@ impl Disk for SimDisk {
         Ok(())
     }
 
-    fn exists(&self, file: FileId) -> bool {
-        self.step();
-        self.state().file(file).exists
+    fn exists(&mut self, file: FileId) -> bool {
+        SimDisk::exists(self, file)
     }
 
     fn create_log(&mut self, log: FileId) -> io::Result<()> {
@@ -572,8 +633,69 @@ impl Disk for SimDisk {
             FileId::Main => "simulated",
             FileId::Log => "simulated-log",
             FileId::Log2 => "simulated-log2",
+            FileId::State => "simulated-lock",
         }
         .into()
+    }
+
+    fn open_folder(&mut self) -> io::Result<()> {
+        self.operation()?;
+        let mut state = self.state();
+        let id = match state.folder {
+            Some(id) => id,
+            None => {
+                let id = state.new_id();
+                state.folder = Some(id);
+                state.folders.insert(id, Vec::new());
+                id
+            }
+        };
+        drop(state);
+        self.folder = Some(id);
+        Ok(())
+    }
+
+    fn folder_is_current(&mut self) -> io::Result<bool> {
+        self.step();
+        let state = self.state();
+        state.check_running(self.program)?;
+        Ok(state.folder == self.folder)
+    }
+
+    fn remove_folder(&mut self) {
+        if self.operation().is_ok() {
+            let handle = self.handle;
+            let mut state = self.state();
+            assert!(state.folder == self.folder, "this is another folder");
+            state.folder = None;
+            for holders in state.locks.values_mut() {
+                holders.retain(|holder| holder.handle != handle);
+            }
+            drop(state);
+            self.wake_all();
+        }
+    }
+
+    fn lock(&mut self, lock: Lock, kind: LockKind) -> io::Result<()> {
+        let interruption = self.state().interruption.take_if(|(at, _)| *at == lock);
+        if let Some((_, action)) = interruption {
+            action();
+        }
+        SimDisk::lock(self, &self.lock_name(lock), kind)
+    }
+
+    fn try_lock(&mut self, lock: Lock, kind: LockKind) -> io::Result<bool> {
+        SimDisk::try_lock(self, &self.lock_name(lock), kind)
+    }
+
+    fn unlock(&mut self, lock: Lock) {
+        // An error doesn't keep the lock from being released.
+        let _ = self.operation();
+        let (name, handle) = (self.lock_name(lock), self.handle);
+        if let Some(holders) = self.state().locks.get_mut(&name) {
+            holders.retain(|holder| holder.handle != handle);
+        }
+        self.wake_all();
     }
 }
 
