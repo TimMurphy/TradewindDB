@@ -28,6 +28,7 @@ mod changes;
 mod error;
 mod exec;
 mod expr;
+mod lookup;
 mod sql;
 mod storage;
 #[cfg(test)]

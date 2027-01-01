@@ -2,7 +2,7 @@
 
 A SQL database engine written from scratch in Rust: storage, indexes, transactions and an SQL parser. It is a library that you embed in a program, and it uses no third-party crates.
 
-This project is at an early stage. It can create tables, and insert, change, delete and query rows, and it keeps them in a single file. It supports transactions, and what has been committed survives a crash. Indexes are still to come. [SPEC.md](SPEC.md) describes what it should do.
+This project is at an early stage. It can create tables, and insert, change, delete and query rows, and it keeps them in a single file. It supports transactions, and what has been committed survives a crash. Keys have indexes, but other indexes can't be created yet. [SPEC.md](SPEC.md) describes what it should do.
 
 ## Try it
 
@@ -57,7 +57,7 @@ Each open `Database` uses about a dozen files, which counts towards the system's
 
 ## Supported SQL
 
-- `CREATE TABLE t (column TYPE [NOT NULL] [PRIMARY KEY | UNIQUE], ...)`, with the types `INTEGER`, `TEXT` and `BOOLEAN`. Keys of several columns go after the columns, as `PRIMARY KEY (column, ...)` and `UNIQUE (column, ...)`. They keep duplicates out, but don't make queries faster yet.
+- `CREATE TABLE t (column TYPE [NOT NULL] [PRIMARY KEY | UNIQUE], ...)`, with the types `INTEGER`, `TEXT` and `BOOLEAN`. Keys of several columns go after the columns, as `PRIMARY KEY (column, ...)` and `UNIQUE (column, ...)`. They keep duplicates out, and make it fast to find rows by their values: see [Finding rows](#finding-rows).
 - `INSERT INTO t [(columns)] VALUES (...), (...)`
 - `SELECT * | columns FROM t [WHERE condition]`
 - `UPDATE t SET column = value, ... [WHERE condition]`
@@ -65,6 +65,12 @@ Each open `Database` uses about a dozen files, which counts towards the system's
 - `BEGIN`, `COMMIT` and `ROLLBACK`. Any error during a transaction undoes it, and only `ROLLBACK` is accepted after that.
 
 Values and conditions can use column names, but there is no arithmetic yet. Conditions can also use comparisons, `IS [NOT] NULL`, `AND`, `OR`, `NOT` and parentheses.
+
+### Finding rows
+
+`SELECT`, `UPDATE` and `DELETE` only read the rows that they need if the condition compares the first columns of a key with constants. With `UNIQUE (port, berth)`, that is the case for `port = 'Lisbon'`, and for `port = 'Lisbon' AND berth > 3`, but not for `berth > 3`. Comparisons can be joined by `AND` with any other conditions, but not by `OR`. Otherwise, the whole table is read.
+
+The order of the rows in a result isn't specified.
 
 ## Files
 
@@ -87,7 +93,7 @@ To back up a database, copy it while no program has it open and there are no log
 
 - `src/lib.rs`: the library's API, and running statements and transactions
 - `src/sql/`: turns SQL text into a syntax tree
-- `src/exec.rs`, `expr.rs`, `catalog.rs` and `changes.rs`: run statements, evaluate conditions, and keep track of tables and of what a transaction has changed
+- `src/exec.rs`, `expr.rs`, `lookup.rs`, `catalog.rs` and `changes.rs`: run statements, evaluate conditions, choose indexes, and keep track of tables and of what a transaction has changed
 - `src/storage/`: pages, B+trees, the write-ahead logs, and the locks that sessions share
 - `src/bin/tradewind.rs`: the shell
 - `src/testing/`: a simulated disk, and tests in which programs crash or run at the same time
