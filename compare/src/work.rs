@@ -35,7 +35,8 @@ impl Work<'_> {
         action: impl FnOnce(&mut dyn Session) -> Result<u64>,
     ) -> Result<()> {
         let start = Instant::now();
-        let digest = action(self.session).map_err(|error| format!("{name}: {error}"))?;
+        let digest =
+            action(self.session).map_err(|error| format!("{name}: {}", crate::explain(&*error)))?;
         let time = start.elapsed();
         self.done.push(Measured {
             name: name.to_owned(),
@@ -270,7 +271,8 @@ fn in_sessions(
     let mut digest = 0_u64;
     for result in digests {
         let result = result.map_err(|_| format!("{name}: a thread panicked"))?;
-        digest = digest.rotate_left(1) ^ result.map_err(|error| format!("{name}: {error}"))?;
+        digest = digest.rotate_left(1)
+            ^ result.map_err(|error| format!("{name}: {}", crate::explain(&*error)))?;
     }
     Ok(Measured {
         name,

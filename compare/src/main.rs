@@ -8,10 +8,12 @@ mod server;
 mod work;
 
 use std::fs;
+use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use postgres::NoTls;
+use postgres::error::SqlState;
 
 use engines::{CACHE_MIB, Engine, STATEMENT_MIB};
 use server::Server;
@@ -114,9 +116,24 @@ fn main() {
         }
     });
     if let Err(error) = result {
-        eprintln!("Error: {error}");
+        eprintln!("Error: {}", explain(&*error));
         std::process::exit(1);
     }
+}
+
+/// An error with its causes. Those of `postgres` only say "db error" and the like themselves.
+fn explain(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        let cause_text = cause.to_string();
+        // Some errors already have the text of their cause in their own.
+        if !text.contains(&cause_text) {
+            text = format!("{text}: {cause_text}");
+        }
+        source = cause.source();
+    }
+    text
 }
 
 fn compare(args: &Args) -> Result<()> {
@@ -131,8 +148,9 @@ fn compare(args: &Args) -> Result<()> {
         None if !args.postgres => None,
         None => match server::find_programs() {
             Some(programs) => {
-                let started = Server::start(&programs, &scratch.0)
-                    .map_err(|error| format!("{error}\n--no-postgres leaves out PostgreSQL"))?;
+                let started = Server::start(&programs, &scratch.0).map_err(|error| {
+                    format!("{}\n--no-postgres leaves out PostgreSQL", explain(&*error))
+                })?;
                 Some(server.insert(started).config.clone())
             }
             None => {
@@ -146,7 +164,12 @@ fn compare(args: &Args) -> Result<()> {
     println!("TradewindDB {}", tradewind_version());
     println!("SQLite {}", rusqlite::version());
     if let Some(config) = &config {
-        println!("PostgreSQL {}", about_postgres(config)?);
+        if args.url.is_some() {
+            offer_database(config).map_err(|error| format!("PostgreSQL: {}", explain(&*error)))?;
+        }
+        let about =
+            about_postgres(config).map_err(|error| format!("PostgreSQL: {}", explain(&*error)))?;
+        println!("PostgreSQL {about}");
         kinds.push(Kind::Postgres);
     }
     println!(
@@ -170,7 +193,7 @@ fn compare(args: &Args) -> Result<()> {
                 (Kind::Postgres, None) => unreachable!("it is only in the list with a server"),
             };
             let done = work::run(&*engine, args.rows)
-                .map_err(|error| format!("{}: {error}", kind.name()))?;
+                .map_err(|error| format!("{}: {}", kind.name(), explain(&*error)))?;
             results[index].push(done);
         }
     }
@@ -186,6 +209,53 @@ fn tradewind_version() -> &'static str {
         .lines()
         .find_map(|line| line.strip_prefix("version = "))
         .map_or("of an unknown version", |version| version.trim_matches('"'))
+}
+
+/// Asks whether to create the database if the server doesn't have it. It is an error if it is
+/// still missing afterwards, or if there is nobody to ask.
+fn offer_database(config: &postgres::Config) -> Result<()> {
+    let Err(error) = config.connect(NoTls) else {
+        return Ok(());
+    };
+    let can_ask = io::stdin().is_terminal() && io::stderr().is_terminal();
+    if error.code() != Some(&SqlState::INVALID_CATALOG_NAME) || !can_ask {
+        return Err(error.into());
+    }
+    // One has to be connected to some database to create another. Most servers have these.
+    let connect = |name: &str| config.clone().dbname(name).connect(NoTls);
+    let mut client = connect("postgres")
+        .or_else(|_| connect("template1"))
+        .map_err(|other| {
+            let (error, other) = (explain(&error), explain(&other));
+            format!("{error}\nIt can't be created from here either: {other}")
+        })?;
+    let name = match config.get_dbname() {
+        Some(name) => name.to_owned(),
+        // The server then takes the name of the user, which doesn't have to be given either.
+        None => client
+            .query_one("SELECT session_user::text", &[])?
+            .try_get(0)?,
+    };
+    loop {
+        eprint!("PostgreSQL has no database \"{name}\". Create it? [Y/n] ");
+        io::stderr().flush()?;
+        let mut answer = String::new();
+        if io::stdin().read_line(&mut answer)? == 0 {
+            eprintln!();
+            return Err(error.into());
+        }
+        match answer.trim().to_lowercase().as_str() {
+            "" | "y" | "yes" => break,
+            "n" | "no" => return Err(error.into()),
+            _ => {}
+        }
+    }
+    let quoted = name.replace('"', "\"\"");
+    client
+        .batch_execute(&format!("CREATE DATABASE \"{quoted}\""))
+        .map_err(|error| format!("can't create the database: {}", explain(&error)))?;
+    eprintln!("Created the database \"{name}\". It isn't removed at the end.");
+    Ok(())
 }
 
 fn about_postgres(config: &postgres::Config) -> Result<String> {

@@ -120,6 +120,7 @@ impl Server {
                 return Err(failed("PostgreSQL didn't start"));
             }
             if start.elapsed() > Duration::from_secs(30) {
+                let error = crate::explain(&error);
                 return Err(failed(&format!("PostgreSQL can't be reached: {error}")));
             }
             std::thread::sleep(Duration::from_millis(50));

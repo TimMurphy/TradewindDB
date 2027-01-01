@@ -222,6 +222,7 @@ impl Drop for Postgres {
         });
         if let Err(error) = dropped {
             let schema = &self.schema;
+            let error = crate::explain(&error);
             eprintln!("The schema {schema} is still in PostgreSQL: {error}");
         }
     }

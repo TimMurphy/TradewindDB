@@ -463,7 +463,7 @@ Measured with 250,000 rows of three columns and two indexes: writing 13 MB of SQ
 ### Speed
 
 - `cargo bench` runs a set of measurements that is the same each time, and prints how long each took. `cargo bench -- 1000000 index` uses a million rows, and prints only those with `index` in their names. It isn't part of the continuous integration, because the times depend on the computer.
-- A program in `compare/`, also written in Rust, runs the same work in TradewindDB, SQLite and PostgreSQL, and prints the times side by side. It must not be part of the continuous integration. All three sync each commit and have the same limits for memory, and the program fails if their results differ. It starts a PostgreSQL server of its own, or uses one that is running. [Its README](compare/README.md) says how it measures.
+- A program in `compare/`, also written in Rust, runs the same work in TradewindDB, SQLite and PostgreSQL, and prints the times side by side. It must not be part of the continuous integration. All three sync each commit and have the same limits for memory, and the program fails if their results differ. It starts a PostgreSQL server of its own, or uses one that is running. If that one doesn't have the database, it asks whether to create it, with yes as the default, or fails if it doesn't run in a terminal. [Its README](compare/README.md) says how it measures.
 - [Building an index](#building-an-index) sorts the rows first. Dropping a table or an index changes only the root pages of its trees, so it needs little memory, however large they are.
 - The page cache keeps the pages that were used last, and only forgets those that haven't been used for the longest time, in two parts. It used to forget all when it was full.
 
@@ -653,3 +653,4 @@ None at the moment.
 | 2027-01-02 | A difference from SQLite doesn't fail the run if SQLite agrees without its indexes, because that is a bug in SQLite. |
 | 2027-01-02 | The formats of the file, the logs and the lock folder start at version 1 with the first release. What was made before it can't be opened. Everything in the catalog has its number there. |
 | 2027-01-02 | Added a program that compares the speed with SQLite and PostgreSQL, as a package of its own in `compare/`. It is not part of the continuous integration. |
+| 2027-01-02 | The comparison of speed asks whether to create a PostgreSQL database that is missing, if it runs in a terminal. |
