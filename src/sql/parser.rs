@@ -3,9 +3,9 @@ use std::ops::{Range, RangeInclusive};
 use std::sync::Arc;
 
 use super::ast::{
-    Aggregate, Cast, Column, ColumnDefault, Command, CompareOp, Expr, From, Function, Item,
-    JoinCondition, Joined, Kind, Name, NewRows, Operator, OrderBy, Select, SetOperator, Statement,
-    Subquery, Summary, UniqueKey,
+    Aggregate, Alteration, Cast, Column, ColumnDefault, Command, CompareOp, Expr, From, Function,
+    Item, JoinCondition, Joined, Kind, Name, NewRows, Operator, OrderBy, Select, SetOperator,
+    Statement, Subquery, Summary, UniqueKey,
 };
 use super::lexer::{MAX_PARAMETERS, Token, is_word_byte, syntax_error, tokenize};
 use crate::decimal::{Decimal, MAX_DIGITS};
@@ -368,6 +368,18 @@ impl<'a> Parser<'a> {
             } else {
                 Err(self.expected("TABLE or INDEX"))
             }
+        } else if self.accept_word("alter") {
+            if self.accept_word("table") {
+                self.alter_table()
+            } else if self.accept_word("index") {
+                let name = self.identifier("an index name")?;
+                self.expect_word("rename")?;
+                self.expect_word("to")?;
+                let new_name = self.identifier("an index name")?;
+                Ok(Statement::AlterIndex { name, new_name })
+            } else {
+                Err(self.expected("TABLE or INDEX"))
+            }
         } else if self.is_word(&["with"]) {
             self.named_queries()?;
             if !self.is_query_or_change() {
@@ -478,6 +490,30 @@ impl<'a> Parser<'a> {
         })
     }
 
+    fn alter_table(&mut self) -> Result<Statement> {
+        let name = self.identifier("a table name")?;
+        let change = if self.accept_word("rename") {
+            if self.accept_word("to") {
+                Alteration::Rename(self.identifier("a table name")?)
+            } else {
+                self.accept_word("column");
+                let column = self.identifier("a column name")?;
+                self.expect_word("to")?;
+                Alteration::RenameColumn(column, self.identifier("a column name")?)
+            }
+        } else if self.accept_word("add") {
+            self.accept_word("column");
+            let mut keys = Vec::new();
+            Alteration::AddColumn(self.column(&mut keys)?, keys)
+        } else if self.accept_word("drop") {
+            self.accept_word("column");
+            Alteration::DropColumn(self.identifier("a column name")?)
+        } else {
+            return Err(self.expected("RENAME, ADD or DROP"));
+        };
+        Ok(Statement::AlterTable { name, change })
+    }
+
     /// Parses a column. If it is a key by itself, adds that to `keys`.
     fn column(&mut self, keys: &mut Vec<UniqueKey>) -> Result<Column> {
         let name = self.identifier("a column name")?;
@@ -519,6 +555,7 @@ impl<'a> Parser<'a> {
             data_type,
             not_null,
             default,
+            added: None,
         })
     }
 
@@ -1568,6 +1605,7 @@ mod tests {
     fn create_table() {
         let column = |name: &str, data_type, not_null| Column {
             default: None,
+            added: None,
             name: name.into(),
             data_type,
             not_null,

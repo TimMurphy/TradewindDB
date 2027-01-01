@@ -868,6 +868,221 @@ fn a_dropped_table_conflicts_with_changes_of_its_rows() {
     }
 }
 
+#[test]
+fn an_altered_table_conflicts_with_changes_of_its_rows() {
+    for alter in [
+        "ALTER TABLE t ADD c INTEGER DEFAULT 1",
+        "ALTER TABLE t DROP COLUMN text",
+        "ALTER TABLE t RENAME n TO number",
+        "ALTER TABLE t RENAME TO u",
+    ] {
+        for change in [
+            "INSERT INTO t VALUES (6, NULL)",
+            "UPDATE t SET n = 7 WHERE n = 1",
+        ] {
+            let disk = disk_with_numbers();
+            let fixed = [
+                (0, "BEGIN", "fine"),
+                (0, change, "fine"),
+                (1, alter, "fine"),
+                (0, "SELECT n, text FROM t WHERE n = 3", "1 rows"),
+                (0, "COMMIT", "conflict"),
+            ];
+            take_turns(&disk, &fixed);
+            // If the row is changed first, the table is altered with it.
+            let disk = disk_with_numbers();
+            let steps = [
+                (0, "BEGIN", "fine"),
+                (0, alter, "fine"),
+                (1, change, "fine"),
+                (1, "SELECT n, text FROM t WHERE n > 5", "1 rows"),
+                (1, "CREATE INDEX i ON t (n)", "fine"),
+            ];
+            let commit = match alter.contains("DROP") {
+                // Somebody could still be building an index with the column.
+                true => "conflict",
+                false => "fine",
+            };
+            take_turns(&disk, &[&steps[..], &[(0, "COMMIT", commit)]].concat());
+        }
+    }
+}
+
+#[test]
+fn a_column_without_a_value_needs_a_table_without_rows() {
+    for column in ["c INTEGER NOT NULL", "c INTEGER UNIQUE"] {
+        let alter = format!("ALTER TABLE u ADD {column}");
+        let insert = "INSERT INTO u (a) VALUES (1)";
+        let disk = disk_with_numbers();
+        let steps = [
+            (0, "CREATE TABLE u (a INTEGER)", "fine"),
+            (0, "BEGIN", "fine"),
+            (0, &alter[..], "fine"),
+            (0, "INSERT INTO u VALUES (1, 2), (2, 3)", "fine"),
+            (0, "SELECT * FROM u WHERE c = 3", "1 rows"),
+        ];
+        take_turns(
+            &disk.fork(),
+            &[
+                &steps[..],
+                &[(1, insert, "fine"), (0, "COMMIT", "conflict")],
+            ]
+            .concat(),
+        );
+        take_turns(
+            &disk,
+            &[
+                &steps[..],
+                &[
+                    (0, "COMMIT", "fine"),
+                    (1, "SELECT * FROM u WHERE c = 3", "1 rows"),
+                ],
+            ]
+            .concat(),
+        );
+    }
+    // The key counts before the commit too.
+    let disk = disk_with_numbers();
+    let mut db = session(&disk);
+    db.execute("CREATE TABLE u (a INTEGER)").unwrap();
+    db.execute("BEGIN").unwrap();
+    db.execute("ALTER TABLE u ADD c INTEGER PRIMARY KEY")
+        .unwrap();
+    db.execute("INSERT INTO u VALUES (1, 2)").unwrap();
+    let result = db.execute("INSERT INTO u VALUES (3, 2)");
+    assert!(matches!(result, Err(Error::Constraint(_))), "{result:?}");
+}
+
+/// Two sessions that alter the same table, or use the same name.
+#[test]
+fn alterations_take_turns() {
+    let disk = disk_with_numbers();
+    take_turns(
+        &disk.fork(),
+        &[
+            (0, "BEGIN", "fine"),
+            (0, "ALTER TABLE t ADD a INTEGER", "fine"),
+            (1, "ALTER TABLE t ADD b INTEGER", "timeout"),
+            (1, "DROP TABLE t", "timeout"),
+            (1, "ALTER TABLE t RENAME TO u", "timeout"),
+            (1, "BEGIN", "fine"),
+            (1, "SELECT * FROM t", "5 rows"),
+            (0, "COMMIT", "fine"),
+            (1, "ALTER TABLE t ADD b INTEGER", "conflict"),
+            (1, "ROLLBACK", "fine"),
+            (1, "ALTER TABLE t ADD b INTEGER", "fine"),
+            (1, "SELECT n, a, b FROM t", "5 rows"),
+        ],
+    );
+    take_turns(
+        &disk.fork(),
+        &[
+            (0, "BEGIN", "fine"),
+            (0, "ALTER TABLE t RENAME TO u", "fine"),
+            (1, "CREATE TABLE u (a INTEGER)", "timeout"),
+            (1, "CREATE TABLE v (a INTEGER)", "fine"),
+            // Others have changed definitions since, and it has the claims.
+            (0, "ALTER TABLE u RENAME TO t", "fine"),
+            (0, "ALTER TABLE t RENAME TO w", "fine"),
+            (0, "ALTER TABLE w ADD c INTEGER", "fine"),
+            (0, "CREATE TABLE t (a INTEGER)", "fine"),
+            (0, "COMMIT", "fine"),
+            (1, "SELECT n, c FROM w", "5 rows"),
+            (1, "SELECT a FROM t", "0 rows"),
+            (1, "DROP TABLE v", "fine"),
+        ],
+    );
+    take_turns(
+        &disk.fork(),
+        &[
+            (0, "CREATE INDEX i ON t (n)", "fine"),
+            (0, "BEGIN", "fine"),
+            (0, "ALTER INDEX i RENAME TO j", "fine"),
+            (1, "DROP INDEX i", "timeout"),
+            (1, "CREATE INDEX j ON t (n)", "timeout"),
+            (1, "CREATE INDEX k ON t (n)", "fine"),
+            (0, "ALTER INDEX j RENAME TO i", "fine"),
+            (0, "ALTER INDEX i RENAME TO h", "fine"),
+            (0, "COMMIT", "fine"),
+            (1, "DROP INDEX h", "fine"),
+            (1, "DROP INDEX k", "fine"),
+            (1, "DROP INDEX i", "there is no index 'i'"),
+        ],
+    );
+    // Altering the table leaves what others call its indexes.
+    take_turns(
+        &disk.fork(),
+        &[
+            (0, "CREATE INDEX i ON t (n)", "fine"),
+            (0, "CREATE INDEX k ON t (text)", "fine"),
+            (0, "BEGIN", "fine"),
+            (0, "ALTER TABLE t ADD a INTEGER", "fine"),
+            (0, "ALTER INDEX k RENAME TO l", "fine"),
+            (1, "ALTER INDEX i RENAME TO j", "fine"),
+            (1, "CREATE INDEX i ON t (n)", "fine"),
+            (0, "COMMIT", "fine"),
+            (1, "DROP INDEX i", "fine"),
+            (1, "DROP INDEX j", "fine"),
+            (1, "DROP INDEX l", "fine"),
+        ],
+    );
+    // An index can't be created for a column that is dropped meanwhile.
+    take_turns(
+        &disk,
+        &[
+            (0, "BEGIN", "fine"),
+            (0, "ALTER TABLE t DROP COLUMN n", "fine"),
+            (0, "ALTER TABLE t ADD n TEXT DEFAULT 'x'", "fine"),
+            (1, "INSERT INTO t VALUES (6, NULL)", "fine"),
+            (0, "COMMIT", "fine"),
+            (1, "SELECT * FROM t WHERE n = 'x'", "6 rows"),
+            (1, "CREATE INDEX i ON t (n)", "fine"),
+            (1, "SELECT * FROM t WHERE n = 'x'", "6 rows"),
+        ],
+    );
+}
+
+/// While an index is built, its name and columns are taken. Once its session is
+/// gone, it doesn't count any more.
+#[test]
+fn unfinished_indexes_are_not_in_the_way_of_alterations() {
+    for sql in [
+        "ALTER INDEX j RENAME TO i",
+        "ALTER TABLE t DROP COLUMN n",
+        "ALTER TABLE t RENAME n TO m",
+    ] {
+        for finished in [false, true] {
+            let disk = disk_with_numbers();
+            let (mut db, mut other) = (session(&disk), session(&disk));
+            other.set_wait_limit(Some(Duration::ZERO));
+            other.execute("CREATE INDEX j ON t (text)").unwrap();
+            begin_build(&mut db, "CREATE INDEX i ON t (n)");
+            let result = other.execute("ALTER INDEX i RENAME TO h");
+            assert!(matches!(result, Err(Error::Semantic(_))), "{result:?}");
+            let result = other.execute(sql);
+            if sql.contains(" TO m") {
+                result.unwrap();
+                while !db.build_step("i").unwrap() {}
+                db.pager.end();
+                assert_eq!(check_indexes(&mut other), 10);
+                continue;
+            }
+            assert!(matches!(result, Err(Error::Timeout)), "{result:?}");
+            if finished {
+                while !db.build_step("i").unwrap() {}
+                db.pager.end();
+                let result = other.execute(sql);
+                assert!(matches!(result, Err(Error::Semantic(_))), "{result:?}");
+            } else {
+                drop(db);
+                other.execute(sql).unwrap();
+                assert!(other.catalog.unfinished_indexes().is_empty());
+            }
+            check_indexes(&mut other);
+        }
+    }
+}
+
 /// What others commit before a table is dropped goes with it, also if the
 /// transaction that drops it doesn't know that yet.
 #[test]

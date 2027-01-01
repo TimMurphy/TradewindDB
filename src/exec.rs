@@ -12,7 +12,7 @@ use crate::order;
 use crate::prepared;
 use crate::query::{self, Plan, Query, Read, Source};
 use crate::scope::Scope;
-use crate::sql::ast::{Column, Expr, Item, Name, NewRows, Select, Statement};
+use crate::sql::ast::{Alteration, Column, Expr, Item, Name, NewRows, Select, Statement};
 use crate::storage::large::{NewField, NewRow};
 use crate::storage::pager::Pager;
 use crate::time::Timestamp;
@@ -29,6 +29,10 @@ pub enum QueryResult {
     RolledBack,
     /// A table was created, or is there already after `IF NOT EXISTS`.
     Created,
+    /// A table was altered.
+    Altered,
+    /// An index was renamed.
+    IndexAltered,
     /// A table was dropped, or isn't there after `IF EXISTS`.
     Dropped,
     /// An index was created, and has all rows of its table, or is there already
@@ -71,6 +75,14 @@ pub fn execute(
                 catalog.create_table(pager, name, columns, keys)?;
             }
             Ok(QueryResult::Created)
+        }
+        Statement::AlterTable { name, change } => {
+            alter_table(pager, catalog, changes, &name, change)?;
+            Ok(QueryResult::Altered)
+        }
+        Statement::AlterIndex { name, new_name } => {
+            catalog.rename_index(pager, &name, new_name)?;
+            Ok(QueryResult::IndexAltered)
         }
         Statement::DropTable { name, if_exists } => {
             if !if_exists || catalog.table(&name).is_ok() {
@@ -289,6 +301,42 @@ impl Returning {
     }
 }
 
+fn alter_table(
+    pager: &mut Pager,
+    catalog: &mut Catalog,
+    changes: &Changes,
+    table: &str,
+    change: Alteration,
+) -> Result<()> {
+    match change {
+        Alteration::Rename(name) => catalog.rename_table(pager, table, name),
+        Alteration::RenameColumn(column, name) => {
+            catalog.rename_column(pager, table, &column, name)
+        }
+        Alteration::AddColumn(mut column, keys) => {
+            let value = default_value(&column, Timestamp::now())?;
+            let problem = if !keys.is_empty() {
+                Some("it is a key")
+            } else if column.not_null && value == Value::Null {
+                Some("it can't be NULL and has no default")
+            } else {
+                column.added = Some(value);
+                None
+            };
+            if let Some(problem) = problem
+                && changes.has_rows(pager, catalog.table(table)?)?
+            {
+                return Err(Error::Constraint(format!(
+                    "column '{}' can't be added to a table that has rows, because {problem}",
+                    column.name
+                )));
+            }
+            catalog.add_column(pager, table, column, keys)
+        }
+        Alteration::DropColumn(column) => catalog.drop_column(pager, table, &column),
+    }
+}
+
 /// What a column has without a value.
 fn default_value(column: &Column, now: Timestamp) -> Result<Value> {
     let Some(default) = &column.default else {
@@ -415,7 +463,10 @@ fn insert(
 /// The place in the table of each value in VALUES.
 fn bind_targets(table: &Table, columns: Option<Vec<String>>) -> Result<Vec<usize>> {
     let Some(names) = columns else {
-        return Ok((0..table.columns.len()).collect());
+        let places = 0..table.columns.len();
+        return Ok(places
+            .filter(|&place| !table.columns[place].is_dropped())
+            .collect());
     };
     let mut targets = Vec::with_capacity(names.len());
     for name in &names {
@@ -589,10 +640,12 @@ fn update(
         }
         // What stays the same is taken as it is, which leaves large values where
         // they are.
-        let fields = encoded.iter().enumerate();
-        let fields = fields.map(|(place, field)| match is_set[place] {
-            true => NewField::Value(&new[place]),
-            false => NewField::Encoded(field),
+        let fields = table.columns.iter().enumerate();
+        let fields = fields.map(|(place, column)| match encoded.get(place) {
+            _ if is_set[place] => NewField::Value(&new[place]),
+            _ if column.is_dropped() => NewField::Value(&Value::Null),
+            Some(field) => NewField::Encoded(field),
+            None => NewField::Value(column.added.as_ref().unwrap_or(&Value::Null)),
         });
         rows.push((id, NewRow::new(fields)?));
         Ok(())

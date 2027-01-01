@@ -7,7 +7,8 @@ use crate::error::{Error, Result};
 use crate::expr::ExprType;
 use crate::sql::ast::Name;
 
-/// The names and types of a table's columns.
+/// The names and types of a table's columns. Those that have been dropped have an
+/// empty name, which nothing else has.
 pub fn columns_of(table: &Table) -> Vec<(String, ExprType)> {
     let columns = table.columns.iter();
     columns
@@ -71,7 +72,9 @@ impl Scope {
             table: number,
         });
         self.columns.extend(columns);
-        self.shown.extend(start..self.width());
+        let places = start..self.width();
+        self.shown
+            .extend(places.filter(|&place| !self.columns[place].name.is_empty()));
     }
 
     /// Joins the last table to the ones before with `USING`: these columns are
@@ -194,6 +197,7 @@ impl Scope {
                 let places = 0..self.width();
                 places
                     .filter(|&place| self.columns[place].table == table)
+                    .filter(|&place| !self.columns[place].name.is_empty())
                     .collect()
             }
         };

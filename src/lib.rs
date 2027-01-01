@@ -735,6 +735,12 @@ impl Database {
             true => None,
             false => Some(Catalog::load(&mut self.pager)?),
         };
+        if let Some(newest) = &newest
+            && let mut tables = self.changes.tables()
+            && !tables.all(|table| self.catalog.is_unaltered(table, newest))
+        {
+            return Err(catalog::table_has_changed());
+        }
         if self.catalog.has_changes() {
             self.catalog.apply(&mut self.pager, newest.as_ref())?;
             if newest.is_some() {

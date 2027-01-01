@@ -911,6 +911,138 @@ fn columns_can_have_defaults() {
 }
 
 #[test]
+fn tables_can_be_altered() {
+    let file = TempFile::new("alter-table");
+    let mut db = sample(&file);
+    let altered = db.execute("ALTER TABLE t ADD COLUMN depth DECIMAL(4, 1) DEFAULT 1.5 NOT NULL");
+    assert_eq!(altered.unwrap(), QueryResult::Altered);
+    db.execute("ALTER TABLE t ADD note TEXT").unwrap();
+    db.execute("INSERT INTO t (id, note) VALUES (5, 'new')")
+        .unwrap();
+    db.execute("UPDATE t SET note = 'changed' WHERE id = 1")
+        .unwrap();
+    db.execute("ALTER TABLE t DROP COLUMN name").unwrap();
+    db.execute("ALTER TABLE t RENAME COLUMN ok TO fine")
+        .unwrap();
+    db.execute("ALTER TABLE t RENAME id TO number").unwrap();
+    db.execute("ALTER TABLE t RENAME TO ships").unwrap();
+    db.execute("CREATE INDEX i ON ships (depth, number)")
+        .unwrap();
+    let altered = db.execute("ALTER INDEX i RENAME TO depths");
+    assert_eq!(altered.unwrap(), QueryResult::IndexAltered);
+
+    for _ in 0..2 {
+        let decimal = Value::Decimal("1.5".parse().unwrap());
+        let yes = Value::Boolean(true);
+        let QueryResult::Rows {
+            columns,
+            rows: found,
+        } = db
+            .execute("SELECT * FROM ships WHERE number <> 2 ORDER BY number")
+            .unwrap()
+        else {
+            unreachable!()
+        };
+        assert_eq!(columns, ["number", "fine", "depth", "note"]);
+        assert_eq!(
+            found,
+            [
+                [int(-4), yes.clone(), decimal.clone(), Value::Null],
+                [int(1), yes, decimal.clone(), text("changed")],
+                [int(3), Value::Null, decimal.clone(), Value::Null],
+                [int(5), Value::Null, decimal, text("new")],
+            ]
+        );
+        let sql = "SELECT x.c, s.number FROM ships s (a, b, c) JOIN ships x (a, b, c) ON s.a = x.a WHERE s.a = 1";
+        assert!(db.execute(sql).is_err());
+        let sql = "SELECT x.c, COUNT(*) FROM ships s (a, b, c) JOIN ships x (a, b, c) ON s.c = x.c GROUP BY x.c";
+        assert_eq!(rows(&mut db, sql)[0][1], int(25));
+        db.close().unwrap();
+        db = file.open();
+    }
+    let sql = "INSERT INTO ships VALUES (6, TRUE, 2, 'all') RETURNING *";
+    assert_eq!(rows(&mut db, sql)[0].len(), 4);
+    let info = db.tables().unwrap().remove(0);
+    assert_eq!(
+        info.sql,
+        "CREATE TABLE ships (\n  number INTEGER NOT NULL,\n  fine BOOLEAN,\n  \
+         depth DECIMAL(4, 1) DEFAULT 1.5 NOT NULL,\n  note TEXT\n)"
+    );
+    assert_eq!(
+        info.indexes[0].sql,
+        "CREATE INDEX depths ON ships (depth, number)"
+    );
+
+    db.execute("CREATE TABLE u (a INTEGER PRIMARY KEY, b TEXT UNIQUE, c DATE)")
+        .unwrap();
+    db.execute("CREATE INDEX dates ON u (c)").unwrap();
+    for (sql, expected) in [
+        (
+            "ALTER TABLE missing ADD a INTEGER",
+            "there is no table 'missing'",
+        ),
+        ("ALTER TABLE ships RENAME TO u", "table 'u' already exists"),
+        ("ALTER TABLE u RENAME TO u", "table 'u' already exists"),
+        ("ALTER TABLE u RENAME a TO b", "already has a column 'b'"),
+        ("ALTER TABLE u RENAME x TO y", "has no column 'x'"),
+        ("ALTER TABLE u ADD a TEXT", "already has a column 'a'"),
+        (
+            "ALTER TABLE u ADD d INTEGER PRIMARY KEY",
+            "more than one primary key",
+        ),
+        ("ALTER TABLE u ADD d INTEGER DEFAULT 'x'", "needs INTEGER"),
+        (
+            "ALTER TABLE u ADD d TEXT DEFAULT ?",
+            "can't have parameters",
+        ),
+        ("ALTER TABLE u DROP a", "because a key has it"),
+        ("ALTER TABLE u DROP b", "because a key has it"),
+        ("ALTER TABLE u DROP c", "because index 'dates' has it"),
+        ("ALTER TABLE u DROP d", "has no column 'd'"),
+        (
+            "ALTER TABLE ships ADD d TEXT NOT NULL",
+            "it can't be NULL and has no default",
+        ),
+        (
+            "ALTER TABLE ships ADD d TEXT DEFAULT 'x' UNIQUE",
+            "it is a key",
+        ),
+        ("ALTER TABLE ships SET d", "expected RENAME, ADD or DROP"),
+        (
+            "ALTER INDEX dates RENAME TO depths",
+            "index 'depths' already exists",
+        ),
+        (
+            "ALTER INDEX missing RENAME TO x",
+            "there is no index 'missing'",
+        ),
+    ] {
+        let error = db.execute(sql).unwrap_err().to_string();
+        assert!(error.contains(expected), "{sql}: {error}");
+    }
+    db.execute("CREATE TABLE one (a INTEGER)").unwrap();
+    let error = db.execute("ALTER TABLE one DROP a").unwrap_err();
+    assert!(error.to_string().contains("the only one"), "{error}");
+
+    // Tables can trade names.
+    for sql in [
+        "BEGIN",
+        "ALTER TABLE u RENAME TO other",
+        "ALTER TABLE ships RENAME TO u",
+        "ALTER TABLE other RENAME TO ships",
+        "INSERT INTO ships VALUES (1, 'x', NULL)",
+        "ALTER TABLE ships ADD d INTEGER DEFAULT 7",
+        "UPDATE ships SET b = 'y'",
+        "COMMIT",
+    ] {
+        db.execute(sql).unwrap();
+    }
+    assert_eq!(rows(&mut db, "SELECT COUNT(*) FROM u"), [[int(6)]]);
+    let found = rows(&mut db, "SELECT * FROM ships WHERE b = 'y'");
+    assert_eq!(found, [[int(1), text("y"), Value::Null, int(7)]]);
+}
+
+#[test]
 fn tables_can_be_dropped() {
     let file = TempFile::new("drop-table");
     let mut db = sample(&file);
