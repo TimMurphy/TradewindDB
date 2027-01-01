@@ -383,14 +383,16 @@ The database can keep more rules by itself.
 - A table, unique index or column that a foreign key, a view or a `CHECK` uses can't be dropped before that is. Renaming it changes them too.
 - Rules can be added to a table with rows by `ALTER TABLE ... ADD CONSTRAINT`, which checks them, and removed again by `DROP CONSTRAINT`. Only a `CHECK` and a foreign key have such a name. A unique index can be added as a key, and keys that come with a table stay. If anything was committed since the snapshot, the rows are checked again at the commit, which others have to wait for, and it is a conflict if they break the rule. This isn't necessary for a new column whose rules are only about itself, because all rows have the same there.
 - `INSERT ... ON CONFLICT DO NOTHING` and `DO UPDATE SET ... [WHERE ...]`, for rows whose key is there already. As in PostgreSQL, `ON CONFLICT (columns)` is about one key, which `DO UPDATE` needs, `excluded` has the values of the row that wasn't inserted, and a statement can't change a row twice. Columns of the table need its name in front, because `excluded` has them too. If somebody else has just added a row with the key, that is a conflict, so the statement is run again and finds it.
-- `CREATE VIEW name AS SELECT ...` and `DROP VIEW`. Rows can't be changed through a view.
+- `CREATE VIEW name AS SELECT ...` and `DROP VIEW`. Rows can't be changed through a view. Tables and views share their names, and the columns of a view need different ones. The catalog has the SQL of a view as it was created, with the number of each table that it reads, and the columns that the table had then, with their names. So the view goes on meaning the same, whatever is renamed or added: `SELECT *` doesn't get new columns. What the engine gives as its SQL is adapted to the new names, with aliases for the table and its columns, or a query in place of the table if `*` would stand for new columns. A query in `FROM` that only picks columns of one table therefore doesn't count towards the limits for depth and joins.
+- A view takes its place in a query like one from `WITH`, so it uses indexes in the same way. The limits for the depth of queries, and for how many there are and how many tables they join, count what is in the views.
+- Whoever creates a view claims the names of the tables and views that it reads until the end of the transaction. Dropping one of them, or a column, is a conflict if somebody has created a view with it that the transaction doesn't know.
 
 ### Steps
 
 1. `CHECK`, and `ON CONFLICT`. Done.
 2. Claims that can be shared, and foreign keys without actions. Done.
 3. Actions, and adding and removing rules. Done.
-4. Views.
+4. Views. Done.
 5. Interleaved and stress tests.
 
 ## Milestone 12
@@ -549,3 +551,4 @@ None at the moment.
 | 2027-01-01 | Format version 8. Added `CHECK` and `ON CONFLICT`. |
 | 2027-01-01 | Added foreign keys, without actions. Claims can be shared. |
 | 2027-01-01 | Added `ON DELETE`, `ON UPDATE`, `ADD CONSTRAINT` and `DROP CONSTRAINT`. |
+| 2027-01-02 | Added views. They keep their meaning when something is renamed. |

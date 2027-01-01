@@ -18,14 +18,14 @@ use crate::value::{DataType, Digits, Exact, Value};
 
 /// How deeply expressions can nest. Parsing, evaluating and dropping an
 /// expression all recurse, so this keeps them from exhausting the stack.
-const MAX_DEPTH: usize = 100;
+pub const MAX_DEPTH: usize = 100;
 
 /// How many tables a query can join. Joins are nested in each other too.
-const MAX_TABLES: usize = 64;
+pub const MAX_TABLES: usize = 64;
 
 /// As how many levels of an expression a query inside of one counts. It takes up
 /// more of the stack, because running it goes through all its steps.
-const QUERY_DEPTH: usize = 10;
+pub const QUERY_DEPTH: usize = 10;
 
 /// Words that can't be used as the name of a table or column.
 const RESERVED: &[&str] = &[
@@ -85,9 +85,9 @@ const AFTER_QUERY: &[&str] = &["except", "intersect", "limit", "offset", "order"
 
 /// How many queries a statement can have once those of `WITH` are in all the
 /// places where it uses them.
-const MAX_QUERIES: usize = 1000;
+pub const MAX_QUERIES: usize = 1000;
 
-const TOO_DEEP: &str = "the queries and expressions are nested too deeply";
+pub const TOO_DEEP: &str = "the queries and expressions are nested too deeply";
 
 /// A query that has got a name from `WITH`.
 struct Named {
@@ -100,21 +100,25 @@ struct Named {
 }
 
 /// How large a query is.
-#[derive(Clone, Copy, Default)]
-struct Size {
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Size {
     /// How deep its expressions and the queries inside of it are.
-    depth: usize,
+    pub depth: usize,
     /// How many queries it has, with itself.
-    queries: usize,
+    pub queries: usize,
 }
 
 impl Size {
-    fn of(select: &Select) -> Size {
+    pub fn of(select: &Select) -> Size {
         let mut size = Size {
             depth: 0,
             queries: 1,
         };
-        select.for_each_query(&mut |query| size.add_query(Size::of(query)));
+        select.for_each_query(&mut |query| {
+            if !query.is_projection() {
+                size.add_query(Size::of(query));
+            }
+        });
         select.for_each_expr(&mut |expr| size.add_expr(expr, 0));
         size
     }
@@ -216,17 +220,73 @@ pub fn rename_in_condition(sql: &str, what: Renamed, old: &str, new: &str) -> Re
             && name == old
         {
             let end = start + parser.token(place).len();
-            // There can be a word right before or after quotes.
-            let is_apart = |byte: Option<&u8>| !byte.is_some_and(|&byte| is_word_byte(byte));
-            let bytes = sql.as_bytes();
-            let before = is_apart(start.checked_sub(1).and_then(|place| bytes.get(place)));
-            let after = is_apart(bytes.get(end));
-            let space = |is_apart: bool| if is_apart { "" } else { " " };
-            let name = format!("{}{}{}", space(before), quoted(new), space(after));
-            renamed.replace_range(*start..end, &name);
+            replace_token(&mut renamed, *start..end, &quoted(new));
         }
     }
     parse_condition(&renamed)
+}
+
+/// Puts something else in the place of a token, apart from what is next to it.
+pub fn replace_token(sql: &mut String, at: Range<usize>, new: &str) {
+    // There can be a word right before or after quotes.
+    let is_apart = |byte: Option<&u8>| !byte.is_some_and(|&byte| is_word_byte(byte));
+    let bytes = sql.as_bytes();
+    let before = is_apart(at.start.checked_sub(1).and_then(|place| bytes.get(place)));
+    let after = is_apart(bytes.get(at.end));
+    let space = |is_apart: bool| if is_apart { "" } else { " " };
+    let new = format!("{}{new}{}", space(before), space(after));
+    sql.replace_range(at, &new);
+}
+
+/// How the query of a view uses a table.
+#[derive(Debug)]
+pub struct Written {
+    pub name: String,
+    /// What the query calls it.
+    pub alias: String,
+    /// Where this is in the SQL, with the other names of its columns.
+    pub at: Range<usize>,
+}
+
+/// A name that `WITH` gives, in the SQL of a view.
+#[derive(Debug)]
+pub struct Mention {
+    pub name: String,
+    pub at: Range<usize>,
+    /// Whether a query reads it here under this same name.
+    pub is_read: bool,
+}
+
+/// The query of a view, and what has to be known to change its SQL.
+#[derive(Debug)]
+pub struct WrittenView {
+    pub select: Select,
+    /// The tables that it reads, in their order.
+    pub tables: Vec<Written>,
+    /// Where it has names from `WITH`.
+    pub mentions: Vec<Mention>,
+    /// The expressions that are also the names of their columns.
+    pub unnamed: Vec<Range<usize>>,
+}
+
+/// Finds what a query is to read in place of a table. It also gets the other names of
+/// the columns.
+type Find<'a> = dyn FnMut(&str, &[String]) -> Result<From> + 'a;
+
+/// Parses the query of a view.
+pub fn parse_view(sql: &str, find: &mut Find) -> Result<WrittenView> {
+    let mut parser = Parser::new(sql)?;
+    parser.find = Some(find);
+    let select = parser.query()?;
+    match parser.peek() {
+        Token::End => Ok(WrittenView {
+            select,
+            tables: parser.written,
+            mentions: parser.mentions,
+            unnamed: parser.unnamed,
+        }),
+        _ => Err(parser.expected("the end of the query")),
+    }
 }
 
 /// A name as it has to be written in a statement, in quotes if necessary.
@@ -254,6 +314,8 @@ struct Parser<'a> {
     depth: usize,
     /// Whether this place is in a query.
     is_nested: bool,
+    /// Whether the next query is one in `FROM`.
+    is_in_from: bool,
     /// How many tables there are so far in the queries that this place is in.
     tables: usize,
     /// The most that there were in one of the queries next to each other.
@@ -272,6 +334,12 @@ struct Parser<'a> {
     uses_time: bool,
     /// The tokens that are names of columns, each with that of its table's name.
     columns_at: Vec<(Option<usize>, usize)>,
+    /// Only for the query of a view.
+    find: Option<&'a mut Find<'a>>,
+    /// The tables that have been found with it.
+    written: Vec<Written>,
+    mentions: Vec<Mention>,
+    unnamed: Vec<Range<usize>>,
 }
 
 impl<'a> Parser<'a> {
@@ -282,6 +350,7 @@ impl<'a> Parser<'a> {
             pos: 0,
             depth: 0,
             is_nested: false,
+            is_in_from: false,
             tables: 0,
             most_tables: 0,
             names: Vec::new(),
@@ -291,6 +360,10 @@ impl<'a> Parser<'a> {
             is_script: false,
             uses_time: false,
             columns_at: Vec::new(),
+            find: None,
+            written: Vec::new(),
+            mentions: Vec::new(),
+            unnamed: Vec::new(),
         })
     }
 
@@ -416,8 +489,10 @@ impl<'a> Parser<'a> {
                 self.create_index(true)
             } else if self.accept_word("index") {
                 self.create_index(false)
+            } else if self.accept_word("view") {
+                self.create_view()
             } else {
-                Err(self.expected("TABLE or INDEX"))
+                Err(self.expected("TABLE, INDEX or VIEW"))
             }
         } else if self.accept_word("drop") {
             if self.accept_word("table") {
@@ -428,8 +503,12 @@ impl<'a> Parser<'a> {
                 let if_exists = self.if_exists()?;
                 let name = self.identifier("an index name")?;
                 Ok(Statement::DropIndex { name, if_exists })
+            } else if self.accept_word("view") {
+                let if_exists = self.if_exists()?;
+                let name = self.identifier("a view name")?;
+                Ok(Statement::DropView { name, if_exists })
             } else {
-                Err(self.expected("TABLE or INDEX"))
+                Err(self.expected("TABLE, INDEX or VIEW"))
             }
         } else if self.accept_word("alter") {
             if self.accept_word("table") {
@@ -516,6 +595,22 @@ impl<'a> Parser<'a> {
             table,
             columns,
             unique,
+            if_missing,
+        })
+    }
+
+    fn create_view(&mut self) -> Result<Statement> {
+        let if_missing = self.if_missing()?;
+        let name = self.identifier("a view name")?;
+        self.expect_word("as")?;
+        let start = self.pos;
+        self.query()?;
+        self.check_no_parameters(start)?;
+        // It gets the time whenever it runs.
+        self.uses_time = false;
+        Ok(Statement::CreateView {
+            name,
+            sql: self.text(start, self.pos),
             if_missing,
         })
     }
@@ -905,13 +1000,18 @@ impl<'a> Parser<'a> {
         if self.is_nested {
             self.depth += QUERY_DEPTH;
         }
-        if self.depth > MAX_DEPTH {
+        let is_in_from = std::mem::take(&mut self.is_in_from);
+        let most = MAX_DEPTH + if is_in_from { QUERY_DEPTH } else { 0 };
+        if self.depth > most {
             return Err(self.error(TOO_DEEP));
         }
         let is_nested = std::mem::replace(&mut self.is_nested, true);
         let names = self.names.len();
         let select = self.named_queries().and_then(|()| self.combined());
         self.names.truncate(names);
+        if self.depth > MAX_DEPTH && select.as_ref().is_ok_and(|select| !select.is_projection()) {
+            return Err(self.error(TOO_DEEP));
+        }
         (self.is_nested, self.depth) = (is_nested, depth);
         select
     }
@@ -924,6 +1024,7 @@ impl<'a> Parser<'a> {
         }
         loop {
             let name = self.identifier("a name for the query")?;
+            self.mention(self.pos - 1, &name, false);
             let columns = match *self.peek() == Token::LeftParen {
                 true => self.parenthesized_list(|p| p.identifier("a column name"))?,
                 false => Vec::new(),
@@ -1103,6 +1204,17 @@ impl<'a> Parser<'a> {
             // More likely a mistake in FROM than in what can follow here.
             return Err(self.expected("FROM"));
         }
+        for joined in &tables {
+            let is_it = |item: &Item| match item {
+                Item::All(name) => name.as_ref().is_none_or(|name| *name == joined.name),
+                Item::Expr(..) => false,
+            };
+            if let From::Listed(listed) = &joined.table
+                && items.iter().any(is_it)
+            {
+                listed.set_all_read();
+            }
+        }
         let filter = self.filter()?;
         let mut group = Vec::new();
         if self.accept_word("group") {
@@ -1194,8 +1306,12 @@ impl<'a> Parser<'a> {
     /// Parses a table in `FROM`, without a condition.
     fn table(&mut self, keep: bool) -> Result<Joined> {
         let mut named = None;
+        let start = self.pos;
         let mut table = match self.is_subquery(0) {
-            true => From::Query(Box::new(self.subquery()?)),
+            true => {
+                self.is_in_from = true;
+                From::Query(Box::new(self.subquery()?))
+            }
             false => {
                 let name = self.identifier("a table name")?;
                 named = self.names.iter().rposition(|named| named.name == name);
@@ -1205,7 +1321,9 @@ impl<'a> Parser<'a> {
         if self.tables == MAX_TABLES {
             return Err(self.error(format!("a query can join up to {MAX_TABLES} tables")));
         }
-        self.tables += 1;
+        if !table.is_single() {
+            self.tables += 1;
+        }
         let has_as = self.accept_word("as");
         let is_name = self.is_name(&[CLAUSES, JOIN_WORDS]);
         let name = match &table {
@@ -1220,16 +1338,42 @@ impl<'a> Parser<'a> {
             columns = self.parenthesized_list(|p| p.identifier("a column name"))?;
         }
         if let Some(named) = named {
+            let name = self.names[named].name.clone();
+            self.mention(start, &name, !has_as && !is_name);
             (table, columns) = self.use_named(named, columns)?;
+        } else if let From::Table(table_name) = &table
+            && let Some(find) = &mut self.find
+        {
+            let found = find(table_name, &columns)?;
+            let last = self.pos - 1;
+            self.written.push(Written {
+                name: table_name.clone(),
+                alias: name.clone(),
+                at: self.tokens[start].1..self.tokens[last].1 + self.token(last).len(),
+            });
+            if let From::Listed(_) = found {
+                columns.clear();
+            }
+            table = found;
         }
         Ok(Joined {
             table,
             name,
             columns,
             is_named: named.is_some(),
+            now: None,
             keep,
             condition: JoinCondition::None,
         })
+    }
+
+    fn mention(&mut self, token: usize, name: &str, is_read: bool) {
+        let start = self.tokens[token].1;
+        self.mentions.push(Mention {
+            name: name.into(),
+            at: start..start + self.token(token).len(),
+            is_read,
+        });
     }
 
     /// A query that `WITH` has given a name to, in place of a table.
@@ -1289,6 +1433,9 @@ impl<'a> Parser<'a> {
         } else if let Expr::Column(name) = &expr {
             name.column.clone()
         } else {
+            let last = end - 1;
+            let end_at = self.tokens[last].1 + self.token(last).len();
+            self.unnamed.push(self.tokens[start].1..end_at);
             self.text(start, end)
         };
         Ok(Item::Expr(expr, name))
@@ -1404,7 +1551,7 @@ impl<'a> Parser<'a> {
 
     /// Runs `parse` one nesting level deeper.
     fn nested(&mut self, parse: fn(&mut Self) -> Result<Expr>) -> Result<Expr> {
-        if self.depth == MAX_DEPTH {
+        if self.depth >= MAX_DEPTH {
             return Err(self.error(format!(
                 "expression is nested more than {MAX_DEPTH} levels deep"
             )));
@@ -2015,10 +2162,10 @@ mod tests {
         // These words can still be names.
         parse("CREATE INDEX index ON on (drop)").unwrap();
         for (sql, expected) in [
-            ("CREATE i", "expected TABLE or INDEX, found 'i'"),
+            ("CREATE i", "expected TABLE, INDEX or VIEW, found 'i'"),
             ("CREATE UNIQUE TABLE t", "expected INDEX, found 'table'"),
             ("CREATE INDEX i (a)", "expected ON, found '('"),
-            ("DROP t", "expected TABLE or INDEX, found 't'"),
+            ("DROP t", "expected TABLE, INDEX or VIEW, found 't'"),
         ] {
             assert_eq!(error(sql).0, expected);
         }
@@ -2061,6 +2208,7 @@ mod tests {
                     name: "t".into(),
                     columns: Vec::new(),
                     is_named: false,
+                    now: None,
                     keep: false,
                     condition: JoinCondition::None,
                 }],
@@ -2089,6 +2237,7 @@ mod tests {
                     name: "t".into(),
                     columns: Vec::new(),
                     is_named: false,
+                    now: None,
                     keep: false,
                     condition: JoinCondition::None,
                 }],
@@ -2497,6 +2646,7 @@ mod tests {
             name: name.into(),
             columns: Vec::new(),
             is_named: false,
+            now: None,
             keep,
             condition,
         };

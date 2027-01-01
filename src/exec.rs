@@ -24,6 +24,7 @@ use crate::storage::large::{NewField, NewRow};
 use crate::storage::pager::Pager;
 use crate::time::Timestamp;
 use crate::value::{DataType, Exact, Value};
+use crate::views;
 
 /// What a statement produced.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,6 +48,10 @@ pub enum QueryResult {
     IndexCreated,
     /// An index was dropped, or isn't there after `IF EXISTS`.
     IndexDropped,
+    /// A view was created, or is there already after `IF NOT EXISTS`.
+    ViewCreated,
+    /// A view was dropped, or isn't there after `IF EXISTS`.
+    ViewDropped,
     /// This many rows were inserted.
     Inserted(u64),
     /// This many rows matched an `UPDATE`, whether or not their values changed.
@@ -68,7 +73,7 @@ pub fn execute(
     changes: &mut Changes,
     statement: Statement,
 ) -> Result<QueryResult> {
-    match statement {
+    match prepared::insert_views(statement, catalog)? {
         Statement::CreateTable {
             name,
             columns,
@@ -78,7 +83,7 @@ pub fn execute(
             for column in &columns {
                 default_value(column, Timestamp::now())?;
             }
-            if !if_missing || catalog.table(&name).is_err() {
+            if !if_missing || !catalog.has_table(&name) {
                 catalog.create_table(pager, name, columns, rules)?;
             }
             Ok(QueryResult::Created)
@@ -92,7 +97,7 @@ pub fn execute(
             Ok(QueryResult::IndexAltered)
         }
         Statement::DropTable { name, if_exists } => {
-            if !if_exists || catalog.table(&name).is_ok() {
+            if !if_exists || catalog.has_table(&name) || catalog.view(&name).is_some() {
                 changes.forget(catalog.drop_table(pager, &name)?);
             }
             Ok(QueryResult::Dropped)
@@ -115,6 +120,22 @@ pub fn execute(
                 catalog.drop_index(pager, &name)?;
             }
             Ok(QueryResult::IndexDropped)
+        }
+        Statement::CreateView {
+            name,
+            sql,
+            if_missing,
+        } => {
+            if !if_missing || catalog.view(&name).is_none() {
+                views::create(pager, catalog, changes, name, sql)?;
+            }
+            Ok(QueryResult::ViewCreated)
+        }
+        Statement::DropView { name, if_exists } => {
+            if !if_exists || catalog.view(&name).is_some() || catalog.has_table(&name) {
+                catalog.drop_view(pager, &name)?;
+            }
+            Ok(QueryResult::ViewDropped)
         }
         Statement::Insert(statement) => insert(pager, changes, catalog, statement),
         Statement::Select(statement) => select(pager, changes, catalog, *statement),

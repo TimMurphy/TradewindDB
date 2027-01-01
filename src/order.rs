@@ -13,7 +13,7 @@ use std::sync::Arc;
 use crate::catalog::{Catalog, Index};
 use crate::changes;
 use crate::combine;
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::expr::{self, ExprType};
 use crate::join::{Input, Join, Right, Spread};
 use crate::nested::{self, has_subquery};
@@ -21,6 +21,7 @@ use crate::query::{self, Filter, Read, Source, Step};
 use crate::scope::{Scope, columns_of};
 use crate::sql::ast::{CompareOp, Expr, From, Function, Item, JoinCondition, Joined, Select};
 use crate::value::DataType;
+use crate::views;
 
 /// A table of a query, and how it is joined with the ones before it.
 pub struct Part {
@@ -205,11 +206,7 @@ fn rename(
     let has_name = |column: &&mut (String, ExprType)| !column.0.is_empty();
     let count = columns.iter_mut().filter(has_name).count();
     if names.len() > count {
-        return Err(Error::Semantic(format!(
-            "there are {} names for the columns of '{table}', which has only {}",
-            names.len(),
-            count
-        )));
+        return Err(views::too_many_names(names.len(), table, count));
     }
     for (column, name) in columns.iter_mut().filter(has_name).zip(names) {
         column.0.clone_from(name);
@@ -223,6 +220,7 @@ pub fn scope(catalog: &Catalog, tables: &[Joined]) -> Result<Scope> {
     for joined in tables {
         let columns = match &joined.table {
             From::Table(table) => columns_of(catalog.table(table)?),
+            From::Listed(listed) => listed.columns_of(catalog.listed(listed)?),
             From::Query(query) => names_of(catalog, query)?,
             From::Combined(_, queries) => names_of(catalog, &queries[0])?,
         };
@@ -336,10 +334,17 @@ fn add_query(
 
 /// Adds anything else in `FROM`.
 fn add_part(source: &mut Source, bound: &mut Bound, joined: Joined) -> Result<()> {
+    let mut watched = None;
     let (input, columns) = match joined.table {
         From::Table(table) => {
             let table = source.catalog.table(&table)?;
             (Input::Table(table.clone()), columns_of(table))
+        }
+        From::Listed(listed) => {
+            let table = source.catalog.listed(&listed)?;
+            let columns = listed.columns_of(table);
+            watched = Some(listed);
+            (Input::Table(table.clone()), columns)
         }
         From::Query(query) => {
             let rows = nested::estimate_rows(source, &query)?;
@@ -357,6 +362,9 @@ fn add_part(source: &mut Source, bound: &mut Bound, joined: Joined) -> Result<()
         .extend(columns.iter().map(|(_, data_type)| *data_type));
     let places = start..bound.types.len();
     bound.scope.add(columns, &joined.name)?;
+    if let Some(listed) = watched {
+        bound.scope.watch(listed);
+    }
     bound.columns.extend(places.clone().map(Expr::Column));
     bound.parts.push(Part {
         input,

@@ -5324,3 +5324,430 @@ fn rules_come_and_go() {
     error_of(&mut db, "INSERT INTO v (a) VALUES (1)");
     db.execute("INSERT INTO v VALUES (1, 2)").unwrap();
 }
+
+/// The rows of a query as text.
+fn texts(db: &mut Database, sql: &str) -> Vec<Vec<String>> {
+    let rows = rows(db, sql).into_iter();
+    rows.map(|row| row.iter().map(|value| value.to_string()).collect())
+        .collect()
+}
+
+#[test]
+fn views_are_read_like_tables() {
+    let file = TempFile::new("views");
+    let mut db = file.open();
+    db.execute_script(
+        "CREATE TABLE ports (id INTEGER PRIMARY KEY, name TEXT, depth INTEGER);
+         CREATE TABLE ships (name TEXT, port INTEGER);
+         INSERT INTO ports VALUES (1, 'Lisbon', 17), (2, 'Macau', 4), (3, 'Goa', 9);
+         INSERT INTO ships VALUES ('Ana', 1), ('Bela', 1), ('Cora', 2);",
+    )
+    .unwrap();
+    let created = db.execute("CREATE VIEW deep AS SELECT id, name FROM ports WHERE depth > 5");
+    assert_eq!(created.unwrap(), QueryResult::ViewCreated);
+    db.execute("CREATE VIEW moored AS SELECT s.name, d.name AS port FROM ships s JOIN deep d ON d.id = s.port").unwrap();
+    db.execute("CREATE VIEW counts AS WITH c AS (SELECT port, count(*) AS n FROM moored GROUP BY port) SELECT * FROM c").unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            texts(&mut db, "SELECT * FROM deep ORDER BY id"),
+            [["1", "Lisbon"], ["3", "Goa"]]
+        );
+        assert_eq!(
+            texts(&mut db, "SELECT name, port FROM moored ORDER BY name"),
+            [["Ana", "Lisbon"], ["Bela", "Lisbon"]]
+        );
+        assert_eq!(texts(&mut db, "SELECT * FROM counts"), [["Lisbon", "2"]]);
+        // In a subquery, the names in the view never mean columns outside of it.
+        assert_eq!(
+            texts(
+                &mut db,
+                "SELECT p.name, (SELECT count(*) FROM moored AS m WHERE m.port = p.name) FROM ports p ORDER BY 1"
+            ),
+            [["Goa", "0"], ["Lisbon", "2"], ["Macau", "0"]]
+        );
+        let mut streamed = db
+            .query(
+                "SELECT x FROM deep AS d (x, y) WHERE y = ?",
+                &["Goa".into()],
+            )
+            .unwrap();
+        assert_eq!(
+            streamed.next().unwrap().unwrap().get::<i64>("x").unwrap(),
+            3
+        );
+        drop(streamed);
+        db.close().unwrap();
+        db = file.open();
+    }
+    // They can use indexes, and be used by statements that change rows.
+    let plan = texts(&mut db, "EXPLAIN SELECT * FROM deep WHERE id = 3");
+    assert!(plan.concat().concat().contains("key"), "{plan:?}");
+    db.execute("INSERT INTO ships SELECT 'of ' || name, id FROM deep")
+        .unwrap();
+    db.execute("DELETE FROM ships WHERE port IN (SELECT id FROM deep WHERE name = 'Goa')")
+        .unwrap();
+    db.execute(
+        "UPDATE ships SET name = (SELECT name FROM deep WHERE id = port) WHERE name = 'of Lisbon'",
+    )
+    .unwrap();
+    assert_eq!(
+        texts(&mut db, "SELECT name FROM ships ORDER BY name"),
+        [["Ana"], ["Bela"], ["Cora"], ["Lisbon"]]
+    );
+    for (sql, error) in [
+        (
+            "INSERT INTO deep VALUES (1, 'a')",
+            "'deep' is a view, not a table",
+        ),
+        (
+            "UPDATE deep SET name = 'a'",
+            "'deep' is a view, not a table",
+        ),
+        ("DELETE FROM deep", "'deep' is a view, not a table"),
+        (
+            "ALTER TABLE deep RENAME TO d",
+            "'deep' is a view, not a table",
+        ),
+        (
+            "CREATE INDEX i ON deep (id)",
+            "'deep' is a view, not a table",
+        ),
+        ("DROP TABLE deep", "'deep' is a view, not a table"),
+        ("DROP TABLE IF EXISTS deep", "'deep' is a view, not a table"),
+        ("DROP VIEW ships", "'ships' is a table, not a view"),
+        (
+            "DROP VIEW IF EXISTS ships",
+            "'ships' is a table, not a view",
+        ),
+        ("DROP VIEW d", "there is no view 'd'"),
+        (
+            "CREATE TABLE deep (a INTEGER)",
+            "view 'deep' already exists",
+        ),
+        (
+            "CREATE TABLE IF NOT EXISTS deep (a INTEGER)",
+            "view 'deep' already exists",
+        ),
+        ("CREATE VIEW deep AS SELECT 1", "view 'deep' already exists"),
+        (
+            "CREATE VIEW IF NOT EXISTS ships AS SELECT 1",
+            "table 'ships' already exists",
+        ),
+        (
+            "ALTER TABLE ships RENAME TO deep",
+            "view 'deep' already exists",
+        ),
+        ("CREATE VIEW v AS SELECT * FROM v", "there is no table 'v'"),
+        (
+            "CREATE VIEW v AS SELECT depht FROM ports",
+            "table 'ports' has no column 'depht'",
+        ),
+        (
+            "CREATE VIEW v AS SELECT * FROM ports p, ships",
+            "the view would have two columns called 'name', so one needs another name",
+        ),
+        (
+            "CREATE VIEW v AS SELECT id AS a, name AS \"A\" FROM ports",
+            "the view would have two columns called 'a', so one needs another name",
+        ),
+        (
+            "DROP VIEW deep",
+            "view 'deep' can't be dropped, because the view 'moored' uses it",
+        ),
+        (
+            "DROP TABLE ships",
+            "table 'ships' can't be dropped, because the view 'moored' uses it",
+        ),
+        (
+            "ALTER TABLE ports DROP COLUMN depth",
+            "column 'depth' can't be dropped, because the view 'deep' uses it",
+        ),
+    ] {
+        assert_eq!(error_of(&mut db, sql), error, "{sql}");
+    }
+    assert!(matches!(
+        db.execute_with("CREATE VIEW v AS SELECT ? AS a", &[1.into()]),
+        Err(Error::Syntax { message, .. }) if message == "a definition can't have parameters"
+    ));
+    db.execute("CREATE VIEW IF NOT EXISTS deep AS SELECT 1")
+        .unwrap();
+    for view in ["counts", "moored", "deep", "deep"] {
+        let dropped = db.execute(&format!("DROP VIEW IF EXISTS {view}"));
+        assert_eq!(dropped.unwrap(), QueryResult::ViewDropped);
+    }
+    assert!(db.views().unwrap().is_empty());
+    db.execute("DROP TABLE ships").unwrap();
+}
+
+#[test]
+fn views_keep_their_meaning() {
+    let file = TempFile::new("views-renamed");
+    let mut db = file.open();
+    db.execute_script(
+        "CREATE TABLE t (a INTEGER, b INTEGER, c INTEGER);
+         CREATE TABLE u (a INTEGER, d INTEGER);
+         INSERT INTO t VALUES (1, 2, 3), (4, 5, 6);
+         INSERT INTO u VALUES (1, 7);
+         CREATE VIEW every AS SELECT * FROM t;
+         CREATE VIEW some AS SELECT x.q FROM t AS x (p, q);
+         CREATE VIEW both AS SELECT b, d FROM t JOIN u USING (a);
+         CREATE VIEW inner_one AS SELECT b FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.a = t.a AND c = 3);
+         CREATE VIEW plain AS SELECT count(*) AS n FROM t;
+         CREATE VIEW unnamed AS SELECT (SELECT MAX(c) FROM t) + 1, (SELECT (SELECT 1 FROM t LIMIT 1)) FROM u;
+         CREATE VIEW outer_one AS SELECT \"(SELECT MAX(c) FROM t) + 1\" AS m FROM unnamed;
+         CREATE VIEW grouped AS SELECT (SELECT b FROM t WHERE t.a = u.a) AS x, count(*) AS n
+            FROM u GROUP BY (SELECT b FROM t WHERE t.a = u.a);
+         CREATE VIEW named AS WITH w AS (SELECT 1 AS a), \"my table\" AS (SELECT a FROM w),
+            t AS (SELECT a, c FROM t) SELECT \"my table\".a, u.d, t.c FROM \"my table\", u, t, w AS x WHERE t.a = u.a;
+         CREATE VIEW twice AS WITH w AS (SELECT a FROM t) SELECT w.a, v.a AS other FROM w, w AS v;",
+    )
+    .unwrap();
+    let queries = [
+        (
+            "SELECT * FROM every",
+            vec![vec!["1", "2", "3"], vec!["4", "5", "6"]],
+        ),
+        ("SELECT * FROM some", vec![vec!["2"], vec!["5"]]),
+        ("SELECT * FROM both", vec![vec!["2", "7"]]),
+        ("SELECT * FROM inner_one", vec![vec!["2"]]),
+        ("SELECT n FROM plain", vec![vec!["2"]]),
+        ("SELECT n FROM plain", vec![vec!["2"]]),
+        ("SELECT * FROM outer_one", vec![vec!["7"]]),
+        ("SELECT * FROM grouped", vec![vec!["2", "1"]]),
+        ("SELECT * FROM named", vec![vec!["1", "7", "3"]]),
+        ("SELECT sum(a * other) FROM twice", vec![vec!["25"]]),
+    ];
+    let check = |db: &mut Database, when: &str| {
+        for (sql, expected) in &queries {
+            assert_eq!(texts(db, sql), *expected, "{sql} after {when}");
+        }
+        // What is given as SQL means the same.
+        let script = |db: &mut Database| {
+            let tables = db.tables().unwrap().into_iter().map(|table| table.sql);
+            let tables: Vec<_> = tables.collect();
+            let views = db.views().unwrap().into_iter().map(|view| view.sql);
+            (tables, views.collect::<Vec<_>>())
+        };
+        let (tables, views) = script(db);
+        let file = TempFile::new("views-copy");
+        let mut copy = file.open();
+        tables
+            .iter()
+            .for_each(|sql| drop(copy.execute(sql).unwrap()));
+        for table in db.tables().unwrap() {
+            let found = texts(db, &format!("SELECT * FROM \"{}\"", table.name));
+            for row in found {
+                let row = row
+                    .iter()
+                    .map(|value| value.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                copy.execute(&format!("INSERT INTO \"{}\" VALUES ({row})", table.name))
+                    .unwrap();
+            }
+        }
+        for sql in &views {
+            copy.execute(sql)
+                .unwrap_or_else(|e| panic!("{sql} after {when}: {e}"));
+        }
+        for (sql, expected) in &queries {
+            assert_eq!(
+                texts(&mut copy, sql),
+                *expected,
+                "{sql} in a copy after {when}: {views:?}"
+            );
+        }
+    };
+    check(&mut db, "nothing");
+    for sql in [
+        "ALTER TABLE t RENAME TO \"my table\"",
+        "ALTER TABLE \"my table\" RENAME COLUMN a TO \"select\"",
+        "ALTER TABLE u RENAME COLUMN a TO c",
+        "ALTER TABLE u ADD COLUMN b INTEGER",
+        "ALTER TABLE \"my table\" ADD COLUMN d INTEGER DEFAULT 8",
+        "ALTER TABLE u ADD COLUMN \"new \"\"c\"\"\" INTEGER",
+        "ALTER TABLE u RENAME TO t",
+        "ALTER TABLE \"my table\" RENAME COLUMN b TO a",
+    ] {
+        db.execute(sql).unwrap();
+        check(&mut db, sql);
+        db.close().unwrap();
+        db = file.open();
+        check(&mut db, "opening it again");
+    }
+    let views = db.views().unwrap();
+    assert_eq!(
+        (&views[0].name[..], &views[0].sql[..]),
+        (
+            "every",
+            "CREATE VIEW every AS SELECT * FROM (SELECT \"select\" AS a, a AS b, c FROM \"my table\") AS t"
+        )
+    );
+}
+
+#[test]
+fn views_let_go_of_what_they_do_not_use() {
+    let file = TempFile::new("views-unused");
+    let mut db = file.open();
+    db.execute_script(
+        "CREATE TABLE t (a INTEGER, b INTEGER, c INTEGER);
+         INSERT INTO t VALUES (1, 2, 3);
+         CREATE VIEW v AS SELECT r FROM t AS x (p, q, r);
+         CREATE VIEW w AS SELECT (SELECT count(*) FROM t AS u WHERE u.a = t.c) AS m FROM t;",
+    )
+    .unwrap();
+    for (column, view) in [("c", "v"), ("a", "w")] {
+        assert_eq!(
+            error_of(&mut db, &format!("ALTER TABLE t DROP COLUMN {column}")),
+            format!("column '{column}' can't be dropped, because the view '{view}' uses it")
+        );
+    }
+    db.execute("DROP VIEW w").unwrap();
+    for sql in [
+        "ALTER TABLE t DROP COLUMN a",
+        "ALTER TABLE t ADD COLUMN a INTEGER DEFAULT 9",
+        "ALTER TABLE t DROP COLUMN b",
+    ] {
+        db.execute(sql).unwrap();
+        // The names go on belonging to the same columns.
+        assert_eq!(texts(&mut db, "SELECT * FROM v"), [["3"]]);
+        let sql = db.views().unwrap().remove(0).sql;
+        db.execute(&sql.replace("VIEW v", "VIEW x")).unwrap();
+        assert_eq!(texts(&mut db, "SELECT * FROM x"), [["3"]], "{sql}");
+        db.execute("DROP VIEW x").unwrap();
+    }
+    // A condition, a join and a sort also need their columns.
+    for query in [
+        "SELECT 1 AS x FROM t WHERE c > 0",
+        "SELECT 1 AS x FROM t ORDER BY c",
+        "SELECT count(*) AS x FROM t GROUP BY c",
+        "SELECT 1 AS x FROM t JOIN (SELECT 3 AS c) AS u USING (c)",
+        "SELECT 1 AS x FROM (SELECT * FROM t) AS u",
+        "SELECT 1 AS x WHERE EXISTS (SELECT 1 FROM t WHERE c = 1)",
+        "SELECT 1 AS x FROM t UNION SELECT c FROM t",
+    ] {
+        db.execute(&format!("CREATE VIEW x AS {query}")).unwrap();
+        db.execute("DROP VIEW v").unwrap();
+        assert_eq!(
+            error_of(&mut db, "ALTER TABLE t DROP COLUMN c"),
+            "column 'c' can't be dropped, because the view 'x' uses it",
+            "{query}"
+        );
+        db.execute("CREATE VIEW v AS SELECT c FROM t").unwrap();
+        db.execute("DROP VIEW x").unwrap();
+    }
+}
+
+#[test]
+fn views_get_the_time_and_have_limits() {
+    let file = TempFile::new("views-limits");
+    let mut db = file.open();
+    db.execute_script(
+        "CREATE TABLE t (a INTEGER);
+         INSERT INTO t VALUES (1);
+         CREATE VIEW now AS SELECT CURRENT_TIMESTAMP AS x;",
+    )
+    .unwrap();
+    // It is the same everywhere in a statement.
+    for _ in 0..100 {
+        let sql =
+            "SELECT count(*) FROM now, now AS n WHERE now.x = CURRENT_TIMESTAMP AND n.x = now.x";
+        assert_eq!(texts(&mut db, sql), [["1"]]);
+    }
+    let first = texts(&mut db, "SELECT x FROM now");
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    assert_ne!(texts(&mut db, "SELECT x FROM now"), first);
+
+    // Its SQL still fits after the table has changed.
+    let tables: Vec<_> = (0..62).map(|i| format!("t AS t{i}")).collect();
+    let tables = tables.join(", ");
+    let sql = format!("CREATE VIEW wide AS SELECT 1 AS a FROM (SELECT * FROM {tables}) AS x");
+    db.execute(&sql).unwrap();
+    db.execute("ALTER TABLE t ADD b INTEGER").unwrap();
+    let sql = db.views().unwrap().remove(1).sql;
+    assert!(sql.contains("(SELECT a FROM t) AS t61"), "{sql}");
+    db.execute("DROP VIEW wide").unwrap();
+    db.execute(&sql).unwrap();
+    assert_eq!(texts(&mut db, "SELECT * FROM wide"), [["1"]]);
+
+    // Only a plain query can go beyond the limit in `FROM`.
+    let nested = |inner: &str| {
+        (0..11).fold(inner.to_string(), |sql, _| {
+            format!("SELECT 1 FROM ({sql}) AS x")
+        })
+    };
+    db.execute(&nested("SELECT a, 1 FROM t")).unwrap();
+    for inner in [
+        "SELECT a + 1 FROM t".to_string(),
+        format!("SELECT {} TRUE FROM t", "NOT ".repeat(200_000)),
+        format!(
+            "SELECT {}1{} FROM t",
+            "(".repeat(200_000),
+            ")".repeat(200_000)
+        ),
+    ] {
+        let error = error_of(&mut db, &nested(&inner));
+        assert!(error.contains("nested"), "{error}");
+    }
+
+    // Subqueries of the result don't count with the joins.
+    db.execute("CREATE VIEW one AS SELECT a FROM t").unwrap();
+    let sql = format!("SELECT (SELECT count(*) FROM t) FROM one, t AS u, {tables}");
+    assert_eq!(texts(&mut db, &sql), [["1"]]);
+
+    // Each one joins the one before with itself.
+    db.execute("CREATE VIEW v0 AS SELECT a FROM t").unwrap();
+    let error = (1..).find_map(|i| {
+        let before = i - 1;
+        let sql =
+            format!("CREATE VIEW v{i} AS SELECT x.a FROM v{before} x JOIN v{before} y USING (a)");
+        db.execute(&sql).err().map(|error| (error, before))
+    });
+    let error = error.unwrap().0.to_string();
+    assert!(
+        error.contains("a query can join up to 64 tables"),
+        "{error}"
+    );
+    assert_eq!(texts(&mut db, "SELECT * FROM v4"), [["1"]]);
+
+    db.execute("CREATE VIEW w0 AS SELECT a FROM t").unwrap();
+    let error = (1..).find_map(|i| {
+        let before = i - 1;
+        let sql = format!("CREATE VIEW w{i} AS SELECT a FROM w{before} LIMIT 5");
+        db.execute(&sql).err().map(|error| (error, before))
+    });
+    let (error, last) = error.unwrap();
+    assert!(error.to_string().contains("nested too deeply"), "{error}");
+    assert!(last > 5);
+    let sql = format!("SELECT * FROM w{last}");
+    assert_eq!(texts(&mut db, &sql), [["1"]]);
+
+    // What they are like after a change of the table can also be created.
+    db.execute("ALTER TABLE t ADD c INTEGER").unwrap();
+    let views = db.views().unwrap();
+    for view in views.iter().filter(|view| view.name.starts_with('w')) {
+        let sql = view
+            .sql
+            .replace("VIEW w", "VIEW x")
+            .replace("FROM w", "FROM x");
+        db.execute(&sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    assert_eq!(texts(&mut db, &format!("SELECT * FROM x{last}")), [["1"]]);
+
+    db.execute("CREATE VIEW u0 AS SELECT a FROM t UNION SELECT a + 1 FROM t")
+        .unwrap();
+    let error = (1..).find_map(|i| {
+        let before = i - 1;
+        let sql = format!(
+            "CREATE VIEW u{i} AS SELECT a FROM u{before} UNION SELECT a + 1 FROM u{before}"
+        );
+        db.execute(&sql).err().map(|error| (error, before))
+    });
+    let (error, last) = error.unwrap();
+    let (error, sql) = (error.to_string(), format!("SELECT count(*) FROM u{last}"));
+    assert_eq!(texts(&mut db, &sql), [[(last + 2).to_string()]]);
+    assert!(
+        error.contains("there are more than 1000") || error.contains("nested too deeply"),
+        "{error}"
+    );
+}

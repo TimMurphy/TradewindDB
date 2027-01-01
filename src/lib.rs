@@ -53,6 +53,7 @@ mod storage;
 mod testing;
 mod time;
 mod value;
+mod views;
 
 use std::path::Path;
 use std::time::Duration;
@@ -129,6 +130,16 @@ pub struct TableInfo {
 pub struct IndexInfo {
     pub name: String,
     /// A statement that creates the same index.
+    pub sql: String,
+}
+
+/// A view, as [`Database::views`] lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ViewInfo {
+    pub name: String,
+    /// A statement that creates the same view. It can differ from the one that was used
+    /// if something has been renamed since.
     pub sql: String,
 }
 
@@ -359,6 +370,10 @@ impl Database {
         if self.transaction == Transaction::None {
             self.begin()?;
         }
+        let select = prepared::insert_views(Statement::Select(select), &self.catalog)?;
+        let Statement::Select(select) = select else {
+            unreachable!("it stays what it is");
+        };
         let mut source = Source {
             pager: &mut self.pager,
             changes: &self.changes,
@@ -533,16 +548,7 @@ impl Database {
     /// The tables and their indexes as the next statement would see them, in the
     /// order of their names. Indexes that are still being built aren't included.
     pub fn tables(&mut self) -> Result<Vec<TableInfo>> {
-        self.prepare_to_run()?;
-        match self.transaction {
-            Transaction::None => {
-                let result = self.begin();
-                self.pager.end();
-                result?;
-            }
-            Transaction::Open => {}
-            Transaction::Aborted => return Err(Error::Aborted),
-        }
+        self.refresh_catalog()?;
         let tables = self.catalog.tables().map(|table| {
             let indexes = table.indexes.iter().filter(|index| index.is_usable());
             let indexes = indexes.filter_map(|index| {
@@ -562,6 +568,31 @@ impl Database {
         let mut tables: Vec<_> = tables.collect();
         tables.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(tables)
+    }
+
+    /// The views as the next statement would see them. Each one comes after those that
+    /// it uses itself.
+    pub fn views(&mut self) -> Result<Vec<ViewInfo>> {
+        self.refresh_catalog()?;
+        let views = self.catalog.views().into_iter().map(|view| ViewInfo {
+            name: view.name.clone(),
+            sql: view.sql(&self.catalog),
+        });
+        Ok(views.collect())
+    }
+
+    /// Makes the catalog what the next statement would see.
+    fn refresh_catalog(&mut self) -> Result<()> {
+        self.prepare_to_run()?;
+        match self.transaction {
+            Transaction::None => {
+                let result = self.begin();
+                self.pager.end();
+                result
+            }
+            Transaction::Open => Ok(()),
+            Transaction::Aborted => Err(Error::Aborted),
+        }
     }
 
     /// Whether a transaction has been started and not ended. One that was

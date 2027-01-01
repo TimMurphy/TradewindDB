@@ -104,8 +104,9 @@ Each open `Database` uses about a dozen files, which counts towards the system's
 - `CREATE [UNIQUE] INDEX name ON t (column, ...)`, also for a table that has rows. Others can read and change the table meanwhile. This can't be part of a transaction. With `UNIQUE`, it fails if two rows have the same values, unless one of these is `NULL`.
 - `ALTER TABLE t RENAME TO name`, `ALTER TABLE t RENAME COLUMN a TO b`, `ALTER TABLE t ADD COLUMN a TYPE ...`, `ALTER TABLE t DROP COLUMN a` and `ALTER INDEX name RENAME TO name`. These take no time, however large the table is. Rows that are there get the default of a new column. If it is `NOT NULL` without one, or a key, the table mustn't have rows. A column of a key, a foreign key or an index can't be dropped.
 - `ALTER TABLE t ADD [CONSTRAINT name] CHECK (condition)` or `FOREIGN KEY ...`, and `ALTER TABLE t DROP CONSTRAINT name` for either. Adding one reads the whole table, and fails if a row breaks it. If others commit anything meanwhile, it reads the table again when it commits, and they can't commit until that is done. The same goes for a new column with a `CHECK` that uses other columns.
-- `DROP TABLE t` and `DROP INDEX name`. The indexes of keys have no name, and only go with their table.
-- `IF NOT EXISTS` after `CREATE TABLE` or `CREATE INDEX`, and `IF EXISTS` after `DROP TABLE` or `DROP INDEX`, which then do nothing if there is nothing to do.
+- `CREATE VIEW name AS SELECT ...`, which can then be used like a table in a query, but not to change rows. It goes on meaning the same if a table or column is renamed, and `SELECT *` doesn't get columns that are added later. What a view uses can't be dropped before it.
+- `DROP TABLE t`, `DROP INDEX name` and `DROP VIEW name`. The indexes of keys have no name, and only go with their table.
+- `IF NOT EXISTS` after `CREATE TABLE`, `CREATE INDEX` or `CREATE VIEW`, and `IF EXISTS` after `DROP TABLE`, `DROP INDEX` or `DROP VIEW`, which then do nothing if there is nothing to do.
 - `INSERT INTO t [(columns)] [OVERRIDING SYSTEM VALUE] VALUES (...), (...) [RETURNING expression, ...]`, or with a `SELECT` in place of `VALUES`. A value can also be `DEFAULT`, and so can the new value in an `UPDATE`. Columns that are left out get their default too, or `NULL`
 - `INSERT ... ON CONFLICT [(columns)] DO NOTHING` leaves out the rows whose key is there already, and `INSERT ... ON CONFLICT (columns) DO UPDATE SET column = value, ... [WHERE condition]` changes the rows that are there. `excluded` stands for the new row, as in `SET count = t.count + excluded.count`.
 - `SELECT [DISTINCT] expression [[AS] name], ... [FROM tables] [WHERE condition] [GROUP BY expression, ...] [HAVING condition] [ORDER BY expression [DESC], ...] [LIMIT number] [OFFSET number]`, where `*` stands for all columns. The tables can be `t [AS] name`, `t JOIN u ON condition`, `t LEFT JOIN u ON condition`, `t CROSS JOIN u` and `t, u`, or have `USING (column, ...)` in place of `ON` for columns that have to be the same in both. `(SELECT ...) name` can take the place of a table.
@@ -164,7 +165,7 @@ To back up a database, copy it while no program has it open and there are no log
 - `src/lib.rs`: the library's API, and running statements and transactions
 - `src/sql/`: turns SQL text into a syntax tree
 - `src/prepared.rs`, `rows.rs` and `interrupt.rs`: prepared statements and parameters, rows of a result, and stopping statements
-- `src/exec.rs`, `query.rs`, `expr.rs`, `lookup.rs`, `build.rs`, `catalog.rs` and `changes.rs`: run statements, evaluate conditions, choose and build indexes, and keep track of tables and of what a transaction has changed
+- `src/exec.rs`, `query.rs`, `expr.rs`, `lookup.rs`, `build.rs`, `views.rs`, `catalog.rs` and `changes.rs`: run statements, evaluate conditions, choose and build indexes, and keep track of tables and of what a transaction has changed
 - `src/storage/`: pages, B+trees, the write-ahead logs, and the locks that sessions share
 - `src/bin/tradewind.rs`: the shell
 - `src/testing/`: a simulated disk, and tests in which programs crash or run at the same time

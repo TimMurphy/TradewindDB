@@ -2,16 +2,19 @@
 
 use std::sync::Arc;
 
+use crate::catalog::Catalog;
 use crate::error::{Error, Result};
 use crate::expr::ExprType;
 use crate::nested::Nested;
 use crate::sql;
 use crate::sql::ast::{
-    Assignments, Cast, Command, Expr, Insert, NewRows, OnConflict, Select, Statement, Subquery,
-    map_items, map_list,
+    Assignments, Cast, Command, Expr, From, Insert, JoinCondition, Joined, NewRows, OnConflict,
+    Select, Statement, Subquery, map_items, map_list,
 };
+use crate::sql::{MAX_DEPTH, MAX_QUERIES, MAX_TABLES, QUERY_DEPTH, TOO_DEEP};
 use crate::time::Timestamp;
 use crate::value::{DataType, Exact, Value};
+use crate::views::View;
 
 /// An SQL statement that has been parsed, to be run any number of times with
 /// [`Database::execute_with`](crate::Database::execute_with).
@@ -81,7 +84,9 @@ pub(crate) fn has_rows(command: &Command) -> bool {
         | Statement::AlterTable { .. }
         | Statement::AlterIndex { .. }
         | Statement::DropTable { .. }
-        | Statement::DropIndex { .. } => false,
+        | Statement::DropIndex { .. }
+        | Statement::CreateView { .. }
+        | Statement::DropView { .. } => false,
     }
 }
 
@@ -179,9 +184,8 @@ pub(crate) fn insert_into_query(
     Inserter {
         values,
         types,
-        now: Timestamp::EPOCH,
-        count: 0,
         keep: true,
+        ..Inserter::new(Timestamp::EPOCH)
     }
     .query(select)
 }
@@ -189,13 +193,37 @@ pub(crate) fn insert_into_query(
 /// Puts this time where the value for a column uses the current one.
 pub(crate) fn insert_now(expr: Expr, now: Timestamp) -> Result<Expr> {
     Inserter {
-        values: &[],
-        types: &[],
-        now,
-        count: 0,
         keep: true,
+        ..Inserter::new(now)
     }
     .expr(expr)
+}
+
+/// Puts the queries of views in the place of their names. To be called for every run of
+/// a statement, right before it.
+pub(crate) fn insert_views(statement: Statement, catalog: &Catalog) -> Result<Statement> {
+    if !catalog.has_views() {
+        return Ok(statement);
+    }
+    insert_all(
+        statement,
+        Inserter {
+            catalog: Some(catalog),
+            ..Inserter::new(Timestamp::now())
+        },
+    )
+}
+
+/// The query of a view that isn't in the catalog yet. This fails if it goes beyond a
+/// limit as soon as another query reads it.
+pub(crate) fn query_of_view(view: &View, catalog: &Catalog) -> Result<Select> {
+    Inserter {
+        catalog: Some(catalog),
+        // The view itself.
+        tables: 1,
+        ..Inserter::new(Timestamp::now())
+    }
+    .view(view)
 }
 
 struct Inserter<'v> {
@@ -208,6 +236,14 @@ struct Inserter<'v> {
     count: usize,
     /// Whether subqueries without parameters stay the same, rather than start again.
     keep: bool,
+    /// Where to look for views, if they are to be replaced.
+    catalog: Option<&'v Catalog>,
+    /// How deep in expressions and queries this is, as the parser counts it.
+    depth: usize,
+    /// How many queries were added by views.
+    queries: usize,
+    /// How many tables there are so far in the queries that this is in.
+    tables: usize,
 }
 
 fn map_changes(
@@ -220,7 +256,21 @@ fn map_changes(
         .collect()
 }
 
-impl Inserter<'_> {
+impl<'v> Inserter<'v> {
+    fn new(now: Timestamp) -> Inserter<'v> {
+        Inserter {
+            values: &[],
+            types: &[],
+            now,
+            count: 0,
+            keep: false,
+            catalog: None,
+            depth: 0,
+            queries: 0,
+            tables: 0,
+        }
+    }
+
     fn conflict(&mut self, conflict: OnConflict) -> Result<OnConflict> {
         let update = conflict.update.map(|Assignments { changes, filter }| {
             Result::Ok(Assignments {
@@ -235,8 +285,105 @@ impl Inserter<'_> {
     }
 
     fn query(&mut self, select: Select) -> Result<Select> {
-        let select = select.map_queries(&mut |query, _| self.query(query))?;
-        select.map(&mut |expr| self.expr(expr))
+        // The parser doesn't add the tables of `FROM` to those in these either.
+        let items = map_items(select.items, &mut |expr| self.expr(expr))?;
+        let order = select.order.into_iter().map(|mut order| {
+            order.expr = self.expr(order.expr)?;
+            Ok(order)
+        });
+        let order = order.collect::<Result<_>>()?;
+        let limit = select.limit.map(|limit| self.expr(limit)).transpose()?;
+        let offset = select.offset.map(|offset| self.expr(offset)).transpose()?;
+        let mut tables = select.tables;
+        for joined in &mut tables {
+            self.table(joined)?;
+            if let JoinCondition::On(condition) = &mut joined.condition {
+                let expr = std::mem::replace(condition, Expr::Literal(Exact(Value::Null)));
+                *condition = self.expr(expr)?;
+            }
+        }
+        let mut map = |expr| self.expr(expr);
+        Ok(Select {
+            distinct: select.distinct,
+            items,
+            tables,
+            filter: select.filter.map(&mut map).transpose()?,
+            group: map_list(select.group, &mut map)?,
+            group_filter: select.group_filter.map(&mut map).transpose()?,
+            order,
+            limit,
+            offset,
+        })
+    }
+
+    fn nested_query(&mut self, select: Select) -> Result<Select> {
+        self.depth += QUERY_DEPTH;
+        let select = self.query(select)?;
+        self.depth -= QUERY_DEPTH;
+        Ok(select)
+    }
+
+    fn table(&mut self, joined: &mut Joined) -> Result<()> {
+        let table = std::mem::replace(&mut joined.table, From::Table(String::new()));
+        let before = self.tables;
+        joined.table = match table {
+            From::Table(name) => match self.catalog.and_then(|catalog| catalog.view(&name)) {
+                Some(view) => {
+                    self.now = joined.now.unwrap_or(self.now);
+                    joined.is_named = true;
+                    From::Query(Box::new(self.view(view)?))
+                }
+                None => {
+                    if !self.keep && self.catalog.is_none() {
+                        joined.now = Some(self.now);
+                    }
+                    From::Table(name)
+                }
+            },
+            From::Listed(listed) => From::Listed(listed),
+            From::Query(query) => From::Query(Box::new(self.nested_query(*query)?)),
+            From::Combined(operator, queries) => {
+                let mut most = before;
+                let queries = queries.into_iter().map(|query| {
+                    self.tables = before;
+                    let query = self.nested_query(query);
+                    most = most.max(self.tables);
+                    query
+                });
+                let queries = queries.collect::<Result<_>>()?;
+                // What combines them isn't a join.
+                self.tables = most;
+                joined.table = From::Combined(operator, queries);
+                return Ok(());
+            }
+        };
+        if !joined.table.is_single() {
+            self.tables += 1;
+        }
+        // Without views, the parser has counted them.
+        if self.queries > 0 && self.tables > MAX_TABLES {
+            return Err(Error::Limit(format!(
+                "with its views, a query can join up to {MAX_TABLES} tables"
+            )));
+        }
+        Ok(())
+    }
+
+    /// The query of a view.
+    fn view(&mut self, view: &View) -> Result<Select> {
+        if self.depth + QUERY_DEPTH + view.size.depth > MAX_DEPTH {
+            return Err(Error::Limit(format!(
+                "with view '{}', {TOO_DEEP}",
+                view.name
+            )));
+        }
+        self.queries += view.size.queries;
+        if self.queries > MAX_QUERIES {
+            return Err(Error::Limit(format!(
+                "with the queries of views in their places, there are more than {MAX_QUERIES}"
+            )));
+        }
+        self.nested_query(view.select.clone())
     }
 
     fn expr(&mut self, expr: Expr) -> Result<Expr> {
@@ -259,13 +406,20 @@ impl Inserter<'_> {
                 _ => Value::Timestamp(self.now),
             }))),
             Expr::Subquery(subquery) => self.subquery(subquery),
-            expr => expr.map_children(&mut Ok, &mut |operand| self.expr(operand)),
+            expr => {
+                self.depth += 1;
+                let expr = expr.map_children(&mut Ok, &mut |operand| self.expr(operand));
+                self.depth -= 1;
+                expr
+            }
         }
     }
 
     fn subquery(&mut self, mut subquery: Box<Subquery>) -> Result<Expr> {
         let before = self.count;
-        let select = self.query(subquery.query.select.clone())?;
+        let tables = self.tables;
+        let select = self.nested_query(subquery.query.select.clone())?;
+        self.tables = tables;
         if !self.keep || self.count > before {
             subquery.query = Arc::new(Nested::new(select));
         }
@@ -278,13 +432,22 @@ impl Inserter<'_> {
 }
 
 fn insert_into_statement(statement: Statement, values: &[Value]) -> Result<Statement> {
-    let mut inserter = Inserter {
-        values,
-        types: &[],
-        now: Timestamp::now(),
-        count: 0,
-        keep: false,
-    };
+    let now = Timestamp::now();
+    insert_all(
+        statement,
+        Inserter {
+            values,
+            ..Inserter::new(now)
+        },
+    )
+}
+
+fn insert_all(statement: Statement, mut inserter: Inserter) -> Result<Statement> {
+    if let Statement::Insert(Insert { now: Some(now), .. })
+    | Statement::Update { now: Some(now), .. } = &statement
+    {
+        inserter.now = *now;
+    }
     if let Statement::Select(select) = statement {
         return Ok(Statement::Select(Box::new(inserter.query(*select)?)));
     }
@@ -296,7 +459,9 @@ fn insert_into_statement(statement: Statement, values: &[Value]) -> Result<State
         | Statement::AlterTable { .. }
         | Statement::AlterIndex { .. }
         | Statement::DropTable { .. }
-        | Statement::DropIndex { .. } => statement,
+        | Statement::DropIndex { .. }
+        | Statement::CreateView { .. }
+        | Statement::DropView { .. } => statement,
         Statement::Insert(statement) => {
             let Insert {
                 rows,
@@ -311,7 +476,11 @@ fn insert_into_statement(statement: Statement, values: &[Value]) -> Result<State
                         let rows = rows.into_iter().map(|row| map_list(row, &mut map));
                         NewRows::Values(rows.collect::<Result<_>>()?)
                     }
-                    NewRows::Query(query) => NewRows::Query(Box::new(inserter.query(*query)?)),
+                    NewRows::Query(query) => {
+                        let query = inserter.query(*query)?;
+                        inserter.tables = 0;
+                        NewRows::Query(Box::new(query))
+                    }
                 },
                 conflict: match conflict {
                     Some(conflict) => Some(Box::new(inserter.conflict(*conflict)?)),
@@ -345,7 +514,7 @@ fn insert_into_statement(statement: Statement, values: &[Value]) -> Result<State
             returning: map_items(returning, &mut map)?,
         },
         Statement::Explain(statement) => {
-            Statement::Explain(Box::new(insert_into_statement(*statement, values)?))
+            Statement::Explain(Box::new(insert_all(*statement, inserter)?))
         }
     })
 }
