@@ -17,6 +17,15 @@ pub enum Statement {
         columns: Vec<Column>,
         keys: Vec<UniqueKey>,
     },
+    CreateIndex {
+        name: String,
+        table: String,
+        columns: Vec<String>,
+        unique: bool,
+    },
+    DropIndex {
+        name: String,
+    },
     Insert {
         table: String,
         /// `None` if the statement has no column list.

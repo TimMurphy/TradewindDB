@@ -115,7 +115,7 @@ Many readers and writers can use a database at once, from threads of one program
 
 ## Milestone 5
 
-So far, tables can have primary keys and unique keys, which refuse duplicates and help to find rows. Indexes can't be created by themselves yet.
+Tables can have primary keys and unique keys, and indexes can be created and dropped. What is left are more tests of crashes, damage and large tables.
 
 Tables can have primary keys and indexes, so that finding a few rows doesn't mean reading the whole table.
 
@@ -139,15 +139,15 @@ Tables can have primary keys and indexes, so that finding a few rows doesn't mea
 
 - A snapshot includes the indexes, because they are made of pages like the tables. Rows that the transaction itself has changed are in memory, and are compared with the condition one by one.
 - A transaction claims each value that it adds to a unique index or takes out of it, in the same way as the name of a new table. Another that needs the same value waits. It then fails with `Conflict` if the value was added and committed since its snapshot, and with `Constraint` once it is run again. Inserted rows can therefore conflict in tables that have a primary key or a unique index, but still not in others. A change that leaves a row's value as it was doesn't claim it.
-- Entries in indexes are written at commit, when the rows are replayed. This uses the newest definitions, so that a transaction that began before an index was created still adds its rows to it. Uniqueness is checked again then. If that fails, because the index is new, the error is `Conflict`.
+- Entries in indexes are written at commit, when the rows are replayed. This uses the newest definitions, so that a transaction that began before an index was created still adds its rows to it. Uniqueness is checked again then. If that fails, because the index is new, the error is `Conflict`. The same goes for a value that is too long for a new index.
 
 ### Building an index
 
-- Others can go on reading and committing while `CREATE INDEX` runs. It first commits an entry in the catalog for an unfinished index. Then it goes through the table in the order of the row ids, and adds a limited number of rows in each commit, so that nobody has to wait for long.
+- Others can go on reading and committing while `CREATE INDEX` runs. It first commits an entry in the catalog for an unfinished index. Then it goes through the table in the order of the row ids, and adds a limited number of rows in each commit, so that nobody has to wait for long. That is 4,000 rows, with a pause of a millisecond in between, without which the build would often get the lock for commits again before those who wait for it.
 - Each of these commits also saves how far the index goes. Other commits keep the part up to there up to date, and leave later rows to the build. Nothing is missed, because only one session commits at a time, and each uses the newest version.
 - Statements don't use an unfinished index. The last commit of the build marks it as finished, and snapshots from then on can use it.
-- If the rows turn out to break the uniqueness of the index, `CREATE INDEX` fails with `Constraint`, and the index is removed. Changes by others don't fail because of an unfinished index. One that breaks its uniqueness makes the build fail instead.
-- The session that builds an index claims its name. If that session was closed or killed, the unfinished index is of no use. It is removed by the next session to open the database while nobody else has it open, or by a `CREATE INDEX` or `DROP INDEX` with its name.
+- If the rows turn out to break the uniqueness of the index, `CREATE INDEX` fails with `Constraint`, and the index is removed. Changes by others don't fail because of an unfinished index. One that breaks its uniqueness, or has a value that is too long for the index, makes the build fail instead, even if it is undone before the build gets to it.
+- The session that builds an index claims its name. If that session was closed or killed, the unfinished index is of no use. It is removed by the next session to open the database, even if others have it open, because the free name shows that nobody is building the index any more. A `CREATE INDEX` or `DROP INDEX` with its name also removes it.
 - `DROP INDEX` frees all pages of the index in one commit, which others have to wait for.
 
 ### Storage
@@ -167,7 +167,7 @@ Tables can have primary keys and indexes, so that finding a few rows doesn't mea
 2. The file format, the catalog's entries, and refusing other versions in the lock folder. Done.
 3. `PRIMARY KEY` and `UNIQUE` in `CREATE TABLE`, with indexes that are kept up to date, and claims. Done.
 4. Finding rows through indexes. Done.
-5. `CREATE INDEX`, built while others commit, and `DROP INDEX`.
+5. `CREATE INDEX`, built while others commit, and `DROP INDEX`. Done.
 6. Crash, damage and stress tests with indexes, including builds that are interrupted, and measurements on large tables.
 
 ### Deferred
@@ -217,7 +217,7 @@ Tables can have primary keys and indexes, so that finding a few rows doesn't mea
 - A session that changes rows gets a number, and two files: one that it keeps locked, and one with its transaction's claims, which are the rows that it has changed. Rows are claimed before they are changed, and stay claimed until the transaction has ended and others can see what it committed. If the lock is free, the session was closed or killed, and its claims don't count.
 - A statement that changes several rows claims those that are free at once, and waits for the rest. If it is run again because of a conflict, it keeps its claims, so that small changes can't hold up a large one for ever.
 - A transaction that has to wait says for which others. Each time that it looks, it follows these entries, and gives up if they lead back to itself. The session then claims nothing for a tenth of a second, so that the others can go on. It looks again whether the rows are free after 1 millisecond, and then at growing intervals of up to 50.
-- Once a transaction has claimed a row, it compares it with the newest version, and fails if that is different from what its snapshot has. A new table claims its name in the same way, and a value in a unique index is claimed under the index's root page. Both are claimed by a 64-bit hash, so two that share one may wait for each other for no reason. The newest version includes commits that haven't been synced, because a session may have been killed before it did that. They are synced before the transaction fails, so that it can be run again.
+- Once a transaction has claimed a row, it compares it with the newest version, and fails if that is different from what its snapshot has. New tables, and indexes that are created or dropped, claim their names in the same way, and a value in a unique index is claimed under the index's root page. Both are claimed by a 64-bit hash, so two that share one may wait for each other for no reason. The newest version includes commits that haven't been synced, because a session may have been killed before it did that. They are synced before the transaction fails, so that it can be run again.
 - If a sync fails, all sessions have to close the database before it can be used again.
 
 ## Recovery
@@ -269,3 +269,4 @@ Tables can have primary keys and indexes, so that finding a few rows doesn't mea
 | 2027-01-01 | Format version 5, with entries for indexes in the catalog. The lock folder has a version number, and sessions of versions that differ in it can't have a database open at the same time. |
 | 2027-01-01 | Added `PRIMARY KEY` and `UNIQUE` in `CREATE TABLE`. Transactions that use the same key wait for each other. |
 | 2027-01-01 | `SELECT`, `UPDATE` and `DELETE` find rows through the indexes of keys. |
+| 2027-01-01 | Added `CREATE INDEX` and `DROP INDEX`. Any session that opens the database removes abandoned builds, not only one that has it to itself. |

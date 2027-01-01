@@ -135,7 +135,20 @@ impl Parser<'_> {
 
     fn statement(&mut self) -> Result<Statement> {
         if self.accept_word("create") {
-            self.create_table()
+            if self.accept_word("table") {
+                self.create_table()
+            } else if self.accept_word("unique") {
+                self.expect_word("index")?;
+                self.create_index(true)
+            } else if self.accept_word("index") {
+                self.create_index(false)
+            } else {
+                Err(self.expected("TABLE or INDEX"))
+            }
+        } else if self.accept_word("drop") {
+            self.expect_word("index")?;
+            let name = self.identifier("an index name")?;
+            Ok(Statement::DropIndex { name })
         } else if self.accept_word("insert") {
             self.insert()
         } else if self.accept_word("select") {
@@ -149,8 +162,20 @@ impl Parser<'_> {
         }
     }
 
+    fn create_index(&mut self, unique: bool) -> Result<Statement> {
+        let name = self.identifier("an index name")?;
+        self.expect_word("on")?;
+        let table = self.identifier("a table name")?;
+        let columns = self.parenthesized_list(|p| p.identifier("a column name"))?;
+        Ok(Statement::CreateIndex {
+            name,
+            table,
+            columns,
+            unique,
+        })
+    }
+
     fn create_table(&mut self) -> Result<Statement> {
-        self.expect_word("table")?;
         let name = self.identifier("a table name")?;
         let (mut columns, mut keys) = (Vec::new(), Vec::new());
         self.parenthesized_list(|p| {
@@ -551,6 +576,34 @@ mod tests {
             ),
         ] {
             assert_eq!(error(&format!("CREATE TABLE t ({definition})")).0, expected);
+        }
+    }
+
+    #[test]
+    fn create_and_drop_index() {
+        for (sql, unique) in [
+            ("CREATE INDEX i ON t (a, b)", false),
+            ("create unique index I on T (A, B);", true),
+        ] {
+            let expected = Statement::CreateIndex {
+                name: "i".into(),
+                table: "t".into(),
+                columns: vec!["a".into(), "b".into()],
+                unique,
+            };
+            assert_eq!(parse(sql).unwrap(), expected);
+        }
+        let expected = Statement::DropIndex { name: "i".into() };
+        assert_eq!(parse("DROP INDEX i").unwrap(), expected);
+        // These words can still be names.
+        parse("CREATE INDEX index ON on (drop)").unwrap();
+        for (sql, expected) in [
+            ("CREATE i", "expected TABLE or INDEX, found 'i'"),
+            ("CREATE UNIQUE TABLE t", "expected INDEX, found 'table'"),
+            ("CREATE INDEX i (a)", "expected ON, found '('"),
+            ("DROP TABLE t", "expected INDEX, found 'table'"),
+        ] {
+            assert_eq!(error(sql).0, expected);
         }
     }
 

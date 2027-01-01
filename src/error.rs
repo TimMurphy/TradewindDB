@@ -14,12 +14,13 @@ pub enum Error {
     /// Another version of TradewindDB, which can't share it with this one, has
     /// the file open.
     Locked,
-    /// Another transaction changed the same row or one with the same key, or
-    /// created a table with the same name, so this one was undone. It has to
-    /// be run again from its `BEGIN`.
+    /// Another transaction changed the same row or one with the same key,
+    /// created or dropped something with the same name, or created an index
+    /// that a row doesn't fit, so this one was undone. It has to be run again
+    /// from its `BEGIN`.
     Conflict(String),
-    /// Other transactions had the rows that this one needed for longer than
-    /// it was to wait, so it was undone.
+    /// Other transactions had the rows, keys or names that this one needed for
+    /// longer than it was to wait, so it was undone.
     Timeout,
     /// The file is not a database, or its contents are damaged.
     Corrupt(String),
@@ -65,8 +66,7 @@ impl fmt::Display for Error {
             Error::Conflict(m) => write!(f, "{m}; run the transaction again"),
             Error::Timeout => write!(
                 f,
-                "another transaction has changed the same row, or one with the same key, \
-                 and didn't end in time"
+                "another transaction is using the same row, key or name, and didn't end in time"
             ),
             Error::Corrupt(m) => write!(f, "invalid database file: {m}"),
             Error::Syntax {

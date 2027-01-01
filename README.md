@@ -2,7 +2,7 @@
 
 A SQL database engine written from scratch in Rust: storage, indexes, transactions and an SQL parser. It is a library that you embed in a program, and it uses no third-party crates.
 
-This project is at an early stage. It can create tables, and insert, change, delete and query rows, and it keeps them in a single file. It supports transactions, and what has been committed survives a crash. Keys have indexes, but other indexes can't be created yet. [SPEC.md](SPEC.md) describes what it should do.
+This project is at an early stage. It can create tables and indexes, and insert, change, delete and query rows, and it keeps them in a single file. It supports transactions, and what has been committed survives a crash. [SPEC.md](SPEC.md) describes what it should do.
 
 ## Try it
 
@@ -50,14 +50,17 @@ Any number of programs can have a database open at once. So can threads of one p
 - A transaction that changes a row waits while another open transaction has changed it, for up to 10 seconds. `Database::set_wait_limit` changes that. After it, the error is `Error::Timeout`.
 - If a row has been changed and committed by another since the `BEGIN`, changing it fails with `Error::Conflict`. So does one of the transactions that wait for each other in a circle. Use `ROLLBACK`, and run the whole transaction again.
 - A statement outside a transaction is run again automatically, so it doesn't fail with `Error::Conflict`.
-- The same goes for two transactions that insert, change or delete rows with the same value in a `PRIMARY KEY` or `UNIQUE`. If the first is committed, the second fails with `Error::Conflict`, and with `Error::Constraint` if it is run again and the value is taken.
-- Conflicts are only about changing the same row or key. If a transaction decides something by reading rows that it doesn't change, others may change those meanwhile.
+- The same goes for two transactions that insert, change or delete rows with the same value in a `PRIMARY KEY`, a `UNIQUE` or a unique index. If the first is committed, the second fails with `Error::Conflict`, and with `Error::Constraint` if it is run again and the value is taken.
+- A transaction also fails with `Error::Conflict` if an index was created since its `BEGIN` that its rows don't fit.
+- Otherwise, conflicts are only about changing the same row or key, or creating or dropping something with the same name. If a transaction decides something by reading rows that it doesn't change, others may change those meanwhile.
 
 Each open `Database` uses about a dozen files, which counts towards the system's limit for a program. Don't share a database on a network drive, because file locks are unreliable there.
 
 ## Supported SQL
 
 - `CREATE TABLE t (column TYPE [NOT NULL] [PRIMARY KEY | UNIQUE], ...)`, with the types `INTEGER`, `TEXT` and `BOOLEAN`. Keys of several columns go after the columns, as `PRIMARY KEY (column, ...)` and `UNIQUE (column, ...)`. They keep duplicates out, and make it fast to find rows by their values: see [Finding rows](#finding-rows).
+- `CREATE [UNIQUE] INDEX name ON t (column, ...)`, also for a table that has rows. Others can read and change the table meanwhile. This can't be part of a transaction. With `UNIQUE`, it fails if two rows have the same values, unless one of these is `NULL`.
+- `DROP INDEX name`. The indexes of keys have no name, and stay.
 - `INSERT INTO t [(columns)] VALUES (...), (...)`
 - `SELECT * | columns FROM t [WHERE condition]`
 - `UPDATE t SET column = value, ... [WHERE condition]`
@@ -68,7 +71,7 @@ Values and conditions can use column names, but there is no arithmetic yet. Cond
 
 ### Finding rows
 
-`SELECT`, `UPDATE` and `DELETE` only read the rows that they need if the condition compares the first columns of a key with constants. With `UNIQUE (port, berth)`, that is the case for `port = 'Lisbon'`, and for `port = 'Lisbon' AND berth > 3`, but not for `berth > 3`. Comparisons can be joined by `AND` with any other conditions, but not by `OR`. Otherwise, the whole table is read.
+`SELECT`, `UPDATE` and `DELETE` only read the rows that they need if the condition compares the first columns of a key or an index with constants. With an index on `(port, berth)`, that is the case for `port = 'Lisbon'`, and for `port = 'Lisbon' AND berth > 3`, but not for `berth > 3`. Comparisons can be joined by `AND` with any other conditions, but not by `OR`. Otherwise, the whole table is read.
 
 The order of the rows in a result isn't specified.
 
@@ -93,7 +96,7 @@ To back up a database, copy it while no program has it open and there are no log
 
 - `src/lib.rs`: the library's API, and running statements and transactions
 - `src/sql/`: turns SQL text into a syntax tree
-- `src/exec.rs`, `expr.rs`, `lookup.rs`, `catalog.rs` and `changes.rs`: run statements, evaluate conditions, choose indexes, and keep track of tables and of what a transaction has changed
+- `src/exec.rs`, `expr.rs`, `lookup.rs`, `build.rs`, `catalog.rs` and `changes.rs`: run statements, evaluate conditions, choose and build indexes, and keep track of tables and of what a transaction has changed
 - `src/storage/`: pages, B+trees, the write-ahead logs, and the locks that sessions share
 - `src/bin/tradewind.rs`: the shell
 - `src/testing/`: a simulated disk, and tests in which programs crash or run at the same time

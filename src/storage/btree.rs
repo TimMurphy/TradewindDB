@@ -183,6 +183,28 @@ fn find<K: Key>(
     Ok((leaf, index, found))
 }
 
+/// Frees all pages of a tree, the root included.
+pub fn destroy<K: Key>(pager: &mut Pager, root: PageNo) -> Result<()> {
+    let mut left = vec![(root, 0)];
+    while let Some((no, depth)) = left.pop() {
+        let page = pager.page(no)?;
+        let kind = node::kind(page)?;
+        if kind == K::INTERIOR {
+            if depth == MAX_DEPTH {
+                return Err(Error::corrupt("a tree is too deep"));
+            }
+            for index in 0..=node::count(page)? {
+                left.push((node::child::<K>(page, index)?, depth + 1));
+            }
+        } else if kind != K::LEAF {
+            // This is also how a page that is in the tree twice is noticed.
+            return Err(wrong_kind());
+        }
+        pager.free(no)?;
+    }
+    Ok(())
+}
+
 /// Makes sure that a row is small enough for a table's tree.
 pub fn check_size(row: &[u8]) -> Result<()> {
     0u64.check_size(row)
