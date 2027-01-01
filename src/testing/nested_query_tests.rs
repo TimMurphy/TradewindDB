@@ -722,6 +722,7 @@ fn run(db: &mut Database, sql: &str) -> crate::Result<Vec<Row>> {
     let number = |value| match value {
         Value::Integer(number) => Some(number),
         Value::Real(number) if number.fract() == 0.0 => Some(number as i64),
+        Value::Decimal(number) if number.is_whole() => number.to_integer(),
         Value::Null => None,
         other => panic!("{other:?} in {sql}"),
     };
@@ -757,7 +758,8 @@ fn compare_with_model(seed: u64, counts: &mut Counts) {
     let mut types = Vec::new();
     for (table, has_key) in keys.into_iter().enumerate() {
         let key = if has_key { " PRIMARY KEY" } else { "" };
-        let [id, a, b] = [(); 3].map(|()| ["INTEGER", "INTEGER", "REAL"][maker.below(3)]);
+        let [id, a, b] =
+            [(); 3].map(|()| ["INTEGER", "INTEGER", "REAL", "DECIMAL(14, 1)"][maker.below(4)]);
         db.execute(&format!(
             "CREATE TABLE t{table} (id {id}{key}, a {a}, b {b})"
         ))

@@ -1,4 +1,4 @@
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 use std::sync::Arc;
 
 use super::ast::{
@@ -7,10 +7,11 @@ use super::ast::{
     UniqueKey,
 };
 use super::lexer::{MAX_PARAMETERS, Token, syntax_error, tokenize};
+use crate::decimal::{Decimal, MAX_DIGITS};
 use crate::error::Result;
 use crate::nested::Nested;
 use crate::number;
-use crate::value::{DataType, Value};
+use crate::value::{DataType, Digits, Exact, Value};
 
 /// How deeply expressions can nest. Parsing, evaluating and dropping an
 /// expression all recurse, so this keeps them from exhausting the stack.
@@ -419,7 +420,40 @@ impl<'a> Parser<'a> {
                 return Ok(data_type);
             }
         }
-        Err(self.expected("INTEGER, REAL, TEXT or BOOLEAN"))
+        if self.accept_word("decimal") || self.accept_word("numeric") {
+            return self.digits().map(|digits| DataType::Decimal(Some(digits)));
+        }
+        Err(self.expected("INTEGER, REAL, DECIMAL, TEXT or BOOLEAN"))
+    }
+
+    /// The limits of a `DECIMAL`, as in `(10, 2)`.
+    fn digits(&mut self) -> Result<Digits> {
+        let mut digits = Digits {
+            precision: MAX_DIGITS,
+            scale: 0,
+        };
+        if self.accept(&Token::LeftParen) {
+            digits.precision = self.digit_count(1..=MAX_DIGITS, "the number of digits")?;
+            if self.accept(&Token::Comma) {
+                let range = 0..=digits.precision;
+                digits.scale = self.digit_count(range, "the number of digits after the point")?;
+            }
+            self.expect(&Token::RightParen)?;
+        }
+        Ok(digits)
+    }
+
+    fn digit_count(&mut self, range: RangeInclusive<u8>, what: &str) -> Result<u8> {
+        let count = match self.peek() {
+            Token::Integer(count) => u8::try_from(*count).ok(),
+            _ => None,
+        };
+        let count = count.filter(|count| range.contains(count)).ok_or_else(|| {
+            let (least, most) = (range.start(), range.end());
+            self.expected(&format!("{what}, from {least} to {most}"))
+        })?;
+        self.advance();
+        Ok(count)
     }
 
     fn insert(&mut self) -> Result<Statement> {
@@ -632,6 +666,7 @@ impl<'a> Parser<'a> {
             operand,
             query: Arc::new(Nested::new(select)),
             outer: Vec::new(),
+            as_real: false,
         })))
     }
 
@@ -1091,7 +1126,7 @@ impl<'a> Parser<'a> {
                 return Err(self.error(format!("integer -{magnitude} is out of range")));
             };
             self.advance();
-            return Ok(Expr::Literal(Value::Integer(value)));
+            return Ok(Expr::Literal(Exact(Value::Integer(value))));
         }
         Ok(Expr::Negate(Box::new(self.nested(Self::unary)?)))
     }
@@ -1134,13 +1169,16 @@ impl<'a> Parser<'a> {
             _ => return self.column_name().map(Expr::Column),
         };
         self.advance();
-        Ok(Expr::Literal(value))
+        Ok(Expr::Literal(Exact(value)))
     }
 
     /// The value of a number that isn't an integer.
     fn number(&self, number: &str) -> Result<Value> {
         if !number.contains(['e', 'E']) {
-            return Err(self.error("a number with a point also needs an exponent, as in 1.5e0"));
+            return match Decimal::parse(number) {
+                Some((decimal, true)) => Ok(Value::Decimal(decimal)),
+                _ => Err(self.error(format!("number {number} has more than 38 digits"))),
+            };
         }
         let value = number::parse_real(number);
         value.ok_or_else(|| self.error(format!("number {number} is out of range")))
@@ -1269,7 +1307,7 @@ mod tests {
     }
 
     fn int(i: i64) -> Expr {
-        Expr::Literal(Value::Integer(i))
+        Expr::Literal(Exact(Value::Integer(i)))
     }
 
     fn col(name: &str) -> Expr {
@@ -1414,7 +1452,7 @@ mod tests {
             ("a TEXT, UNIQUE ()", "expected a column name, found ')'"),
             (
                 "PRIMARY KEY (a)",
-                "expected INTEGER, REAL, TEXT or BOOLEAN, found 'key'",
+                "expected INTEGER, REAL, DECIMAL, TEXT or BOOLEAN, found 'key'",
             ),
         ] {
             assert_eq!(error(&format!("CREATE TABLE t ({definition})")).0, expected);
@@ -1458,10 +1496,10 @@ mod tests {
                 columns: Some(vec!["a".into(), "b".into()]),
                 returning: Vec::new(),
                 rows: NewRows::Values(vec![
-                    vec![int(1), Expr::Literal(Value::Text("it's".into()))],
+                    vec![int(1), Expr::Literal(Exact(Value::Text("it's".into())))],
                     vec![
-                        Expr::Literal(Value::Null),
-                        Expr::Literal(Value::Text(String::new()))
+                        Expr::Literal(Exact(Value::Null)),
+                        Expr::Literal(Exact(Value::Text(String::new())))
                     ],
                 ]),
             }

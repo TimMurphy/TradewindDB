@@ -1,7 +1,8 @@
 //! Encodes rows as bytes.
 //!
 //! Each value is a tag byte followed by its content: 8 bytes for an integer or a
-//! real number, a `u32` length and UTF-8 bytes for text, and nothing for the rest.
+//! real number, its scale, a length, and the lowest bytes of all digits for a
+//! decimal, a `u32` length and UTF-8 bytes for text, and nothing for the rest.
 //!
 //! In a table, a large value isn't in the row itself. Its tag is followed by a
 //! [`Reference`] instead. Large values are also compressed if that helps, whether
@@ -9,6 +10,7 @@
 //! tree has is a tag and where to find the row.
 
 use super::lz;
+use crate::decimal::Decimal;
 use crate::error::{Error, Result};
 use crate::value::Value;
 
@@ -21,6 +23,7 @@ const MOVED_TEXT: u8 = 5;
 const COMPRESSED_TEXT: u8 = 6;
 const MOVED_COMPRESSED_TEXT: u8 = 7;
 const REAL: u8 = 8;
+const DECIMAL: u8 = 9;
 /// Is only at the start of a row.
 const MOVED_ROW: u8 = 255;
 
@@ -121,6 +124,17 @@ pub fn encode_small(value: &Value, bytes: &mut Vec<u8>) {
             bytes.push(REAL);
             bytes.extend((r + 0.0).to_le_bytes());
         }
+        Value::Decimal(d) => {
+            let digits = d.digits().to_le_bytes();
+            // The sign bit of what stays stands for the bytes that don't.
+            let rest = if d.digits() < 0 { 255 } else { 0 };
+            let mut length = digits.len();
+            while length > 1 && digits[length - 1] == rest && (digits[length - 2] ^ rest) < 128 {
+                length -= 1;
+            }
+            bytes.extend([DECIMAL, d.scale(), length as u8]);
+            bytes.extend(&digits[..length]);
+        }
         Value::Boolean(false) => bytes.push(FALSE),
         Value::Boolean(true) => bytes.push(TRUE),
         Value::Text(_) => unreachable!("texts are encoded by themselves"),
@@ -180,6 +194,17 @@ pub fn moved_row(bytes: &[u8]) -> Result<Option<Reference>> {
     }
 }
 
+fn take_decimal(bytes: &mut &[u8]) -> Result<Decimal> {
+    let [scale, length] = take(bytes)?;
+    let (taken, rest) = bytes.split_at_checked(length.into()).ok_or_else(damaged)?;
+    *bytes = rest;
+    let last = taken.last().filter(|_| taken.len() <= 16);
+    let is_negative = *last.ok_or_else(damaged)? >= 128;
+    let mut digits = [if is_negative { 255 } else { 0 }; 16];
+    digits[..taken.len()].copy_from_slice(taken);
+    Decimal::new(i128::from_le_bytes(digits), scale).ok_or_else(damaged)
+}
+
 /// Takes the first value from the rest of an encoded row, which isn't empty.
 pub fn take_field<'b>(bytes: &mut &'b [u8]) -> Result<Field<'b>> {
     let (&tag, rest) = bytes.split_first().ok_or_else(damaged)?;
@@ -191,6 +216,7 @@ pub fn take_field<'b>(bytes: &mut &'b [u8]) -> Result<Field<'b>> {
             real if real.is_finite() => Value::Real(real),
             _ => return Err(damaged()),
         }),
+        DECIMAL => Field::Small(Value::Decimal(take_decimal(bytes)?)),
         TEXT => {
             let length = u32::from_le_bytes(take(bytes)?) as usize;
             let (text, rest) = bytes.split_at_checked(length).ok_or_else(damaged)?;
@@ -299,6 +325,10 @@ mod tests {
             Value::Null,
             Value::Integer(i64::MIN),
             Value::Real(-1.5e-300),
+            Value::Decimal("-1.27".parse().unwrap()),
+            Value::Decimal("1.28".parse().unwrap()),
+            Value::Decimal("0.00".parse().unwrap()),
+            Value::Decimal("-99999999999999999999.999999999999999999".parse().unwrap()),
             Value::Boolean(true),
             Value::Boolean(false),
             Value::Text("héllo".into()),

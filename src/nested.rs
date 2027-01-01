@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use crate::catalog::Table;
+use crate::decimal::Decimal;
 use crate::error::{Error, Result};
 use crate::expr::{self, ExprType, Runner};
 use crate::lookup;
@@ -19,7 +20,7 @@ use crate::query::{self, Plan, Query, Row, Source};
 use crate::runs;
 use crate::scope::Scope;
 use crate::sql::ast::{Expr, From, Item, Kind, Name, OrderBy, Select, Subquery};
-use crate::value::{DataType, Value};
+use crate::value::{DataType, Exact, Value};
 
 /// A query in an expression, and what it has found so far.
 pub struct Nested {
@@ -96,6 +97,7 @@ pub fn sample(data_type: ExprType) -> Value {
         Some(DataType::Boolean) => Value::Boolean(false),
         Some(DataType::Integer) => Value::Integer(0),
         Some(DataType::Real) => Value::Real(0.0),
+        Some(DataType::Decimal(_)) => Value::Decimal(Decimal::from_integer(0)),
         None => Value::Null,
     }
 }
@@ -135,6 +137,7 @@ fn prepare_subquery(source: &mut Source, subquery: Subquery, scope: &Scope) -> R
         return Ok(Subquery {
             kind,
             operand,
+            as_real: false,
             query: prepared.clone(),
             outer: Vec::new(),
         });
@@ -171,6 +174,7 @@ fn prepare_subquery(source: &mut Source, subquery: Subquery, scope: &Scope) -> R
     Ok(Subquery {
         kind,
         operand,
+        as_real: false,
         query: nested,
         outer: names.into_iter().map(Expr::Column).collect(),
     })
@@ -205,7 +209,10 @@ fn capture(
             // A number would mean a column of the result.
             Expr::Parameter(index) => Expr::Case {
                 operand: None,
-                branches: vec![(Expr::Literal(Value::Boolean(true)), Expr::Parameter(index))],
+                branches: vec![(
+                    Expr::Literal(Exact(Value::Boolean(true))),
+                    Expr::Parameter(index),
+                )],
                 otherwise: None,
             },
             expr => expr,
@@ -330,7 +337,14 @@ impl Runner for Source<'_> {
 }
 
 /// What a subquery gives with these values for its parameters.
-fn find(source: &mut Source, subquery: &Subquery<usize>, values: Row) -> Result<Arc<Found>> {
+fn find(source: &mut Source, subquery: &Subquery<usize>, mut values: Row) -> Result<Arc<Found>> {
+    // Equal decimals can be written differently, and then give different texts. No
+    // parameter uses what comes after the values.
+    let scales = values.iter().filter_map(|value| match value {
+        Value::Decimal(decimal) => Some(Value::Integer(decimal.scale().into())),
+        _ => None,
+    });
+    values.extend(scales.collect::<Vec<_>>());
     // A query never contains itself, so this can't be locked already. Nothing can
     // go wrong in the cache when there is a panic.
     let cache = subquery.query.found.lock();
@@ -361,7 +375,10 @@ fn find(source: &mut Source, subquery: &Subquery<usize>, values: Row) -> Result<
             while let Some(mut row) = step.next(source)? {
                 match row.pop() {
                     None | Some(Value::Null) => has_null = true,
-                    Some(value) => {
+                    Some(mut value) => {
+                        if subquery.as_real {
+                            value = number::widen(value, DataType::Real)?;
+                        }
                         let value = number::normalize(&value).into_owned();
                         let size = runs::size(std::slice::from_ref(&value));
                         if found.insert(value) {
@@ -437,9 +454,9 @@ fn insert_value(
     };
     let list = match (&*found, subquery.kind) {
         (Found::Value(value), Kind::Value | Kind::Exists) => {
-            return Ok(Expr::Literal(value.clone()));
+            return Ok(Expr::Literal(Exact(value.clone())));
         }
-        (Found::Value(value), Kind::In) => vec![Expr::Literal(value.clone())],
+        (Found::Value(value), Kind::In) => vec![Expr::Literal(Exact(value.clone()))],
         (Found::Values(values, _), _) if values.len() > MOST_VALUES => {
             return Ok(Expr::Subquery(subquery));
         }
@@ -448,7 +465,7 @@ fn insert_value(
                 .iter()
                 .cloned()
                 .chain(has_null.then_some(Value::Null));
-            values.map(Expr::Literal).collect()
+            values.map(|value| Expr::Literal(Exact(value))).collect()
         }
     };
     Ok(match subquery.operand.take() {
@@ -457,7 +474,7 @@ fn insert_value(
             list,
             negated: false,
         },
-        _ => Expr::Literal(Value::Boolean(false)),
+        _ => Expr::Literal(Exact(Value::Boolean(false))),
     })
 }
 
@@ -516,7 +533,7 @@ pub fn estimate_rows(source: &mut Source, select: &Select) -> Result<f64> {
     if !select.group.is_empty() || select.distinct {
         rows /= 10.0;
     }
-    if let Some(Expr::Literal(Value::Integer(limit))) = select.limit {
+    if let Some(Expr::Literal(Exact(Value::Integer(limit)))) = select.limit {
         rows = rows.min(limit as f64);
     }
     Ok(rows.max(1.0))

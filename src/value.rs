@@ -2,6 +2,7 @@ use std::cmp::Ordering;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 
+use crate::decimal::Decimal;
 use crate::error::{Error, Result};
 use crate::number;
 
@@ -11,8 +12,20 @@ pub enum DataType {
     Integer,
     /// A floating-point number with 64 bits.
     Real,
+    /// An exact number. A column always has limits for the digits. Calculations
+    /// don't, other than that no number can have more than 38.
+    Decimal(Option<Digits>),
     Text,
     Boolean,
+}
+
+/// How many digits a `DECIMAL` can have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Digits {
+    /// In all, from 1 to 38.
+    pub precision: u8,
+    /// How many of these are after the point.
+    pub scale: u8,
 }
 
 impl fmt::Display for DataType {
@@ -20,6 +33,10 @@ impl fmt::Display for DataType {
         f.write_str(match self {
             DataType::Integer => "INTEGER",
             DataType::Real => "REAL",
+            DataType::Decimal(None) => "DECIMAL",
+            DataType::Decimal(Some(Digits { precision, scale })) => {
+                return write!(f, "DECIMAL({precision}, {scale})");
+            }
             DataType::Text => "TEXT",
             DataType::Boolean => "BOOLEAN",
         })
@@ -37,6 +54,7 @@ pub enum Value {
     Integer(i64),
     /// Is never infinite or `NaN`. Statements refuse such a value.
     Real(f64),
+    Decimal(Decimal),
     Text(String),
     Boolean(bool),
 }
@@ -47,6 +65,7 @@ impl PartialEq for Value {
             (Value::Null, Value::Null) => true,
             (Value::Integer(a), Value::Integer(b)) => a == b,
             (Value::Real(a), Value::Real(b)) => a.total_cmp(b).is_eq() || a == b,
+            (Value::Decimal(a), Value::Decimal(b)) => a == b,
             (Value::Text(a), Value::Text(b)) => a == b,
             (Value::Boolean(a), Value::Boolean(b)) => a == b,
             _ => false,
@@ -64,9 +83,34 @@ impl Hash for Value {
             Value::Integer(i) => i.hash(state),
             // Both zeros are the same.
             Value::Real(r) => (r + 0.0).to_bits().hash(state),
+            Value::Decimal(d) => d.hash(state),
             Value::Text(s) => s.hash(state),
             Value::Boolean(b) => b.hash(state),
         }
+    }
+}
+
+fn compare_decimal(a: &Decimal, b: &Value) -> Option<Ordering> {
+    match b {
+        Value::Decimal(b) => Some(a.cmp(b)),
+        Value::Integer(b) => Some(a.cmp(&Decimal::from_integer(*b))),
+        Value::Real(b) => a.to_real().partial_cmp(b),
+        _ => None,
+    }
+}
+
+/// Is only equal to a value that is also written the same, which matters for
+/// decimals: `1.5` and `1.50` are different expressions.
+#[derive(Debug, Clone)]
+pub struct Exact(pub Value);
+
+impl PartialEq for Exact {
+    fn eq(&self, other: &Exact) -> bool {
+        let same_scale = match (&self.0, &other.0) {
+            (Value::Decimal(a), Value::Decimal(b)) => a.scale() == b.scale(),
+            _ => true,
+        };
+        same_scale && self.0 == other.0
     }
 }
 
@@ -77,19 +121,23 @@ impl Value {
             Value::Null => None,
             Value::Integer(_) => Some(DataType::Integer),
             Value::Real(_) => Some(DataType::Real),
+            Value::Decimal(_) => Some(DataType::Decimal(None)),
             Value::Text(_) => Some(DataType::Text),
             Value::Boolean(_) => Some(DataType::Boolean),
         }
     }
 
     /// Compares two values as SQL does. The result is `None` (unknown) if
-    /// either is `NULL`, or if their types differ and aren't both numbers.
+    /// either is `NULL`, or if their types differ and aren't both numbers. To be
+    /// compared with a `REAL`, a `DECIMAL` is rounded to one.
     pub fn sql_cmp(&self, other: &Value) -> Option<Ordering> {
         match (self, other) {
             (Value::Integer(a), Value::Integer(b)) => Some(a.cmp(b)),
             (Value::Real(a), Value::Real(b)) => a.partial_cmp(b),
             (Value::Integer(a), Value::Real(b)) => Some(number::compare(*a, *b)),
             (Value::Real(a), Value::Integer(b)) => Some(number::compare(*b, *a).reverse()),
+            (Value::Decimal(a), b) => compare_decimal(a, b),
+            (a, Value::Decimal(b)) => compare_decimal(b, a).map(Ordering::reverse),
             (Value::Text(a), Value::Text(b)) => Some(a.cmp(b)),
             (Value::Boolean(a), Value::Boolean(b)) => Some(a.cmp(b)),
             _ => None,
@@ -118,6 +166,7 @@ impl fmt::Display for Value {
             // Always has a point or an exponent, and as many digits as it takes to
             // tell it from all others.
             Value::Real(r) => write!(f, "{r:?}"),
+            Value::Decimal(d) => write!(f, "{d}"),
             Value::Text(s) => f.write_str(s),
             Value::Boolean(true) => f.write_str("TRUE"),
             Value::Boolean(false) => f.write_str("FALSE"),
@@ -194,6 +243,23 @@ macro_rules! from_integers {
 }
 
 from_integers!(i8 i16 i32 i64 u8 u16 u32);
+
+impl From<Decimal> for Value {
+    fn from(value: Decimal) -> Value {
+        Value::Decimal(value)
+    }
+}
+
+/// Also takes an `INTEGER`.
+impl FromValue<'_> for Decimal {
+    fn from_value(value: &Value) -> Result<Decimal> {
+        match value {
+            Value::Decimal(decimal) => Ok(decimal.clone()),
+            Value::Integer(i) => Ok(Decimal::from_integer(*i)),
+            _ => Err(wrong_type(value, "an exact number")),
+        }
+    }
+}
 
 impl From<f64> for Value {
     fn from(value: f64) -> Value {
@@ -286,5 +352,11 @@ mod tests {
         );
         assert_eq!(Value::Null.sql_cmp(&Value::Null), None);
         assert_eq!(Value::Integer(1).sql_cmp(&text("1")), None);
+    }
+
+    /// Queries copy and move many values.
+    #[test]
+    fn values_are_small() {
+        assert!(size_of::<Value>() <= 24);
     }
 }

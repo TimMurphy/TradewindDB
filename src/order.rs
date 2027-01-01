@@ -381,9 +381,12 @@ fn bind_condition(
         JoinCondition::Using(names) => {
             let mut terms = Vec::with_capacity(names.len());
             for (left, right) in scope.join_using(&names)? {
-                expr::check_comparable(scope.data_type(left), scope.data_type(right))?;
+                let types = [left, right].map(|place| scope.data_type(place));
+                expr::check_comparable(types[0], types[1])?;
                 let [left, right] = [left, right].map(|place| Box::new(Expr::Column(place)));
-                terms.push(Expr::Compare(CompareOp::Eq, left, right));
+                let mut term = Expr::Compare(CompareOp::Eq, left, right);
+                expr::convert_operands(&mut term, &types);
+                terms.push(term);
             }
             Some(Expr::And(terms))
         }
@@ -607,7 +610,9 @@ fn tables_of(expr: &Expr<usize>, parts: &[Part]) -> Tables {
 pub fn can_fail<C>(expr: &Expr<C>) -> bool {
     let mut can_fail = match expr {
         Expr::Calculate(..) | Expr::Negate(_) | Expr::Cast(_) | Expr::Subquery(_) => true,
-        Expr::Call(function, _) => matches!(function, Function::Abs | Function::Substr),
+        Expr::Call(function, _) => {
+            matches!(function, Function::Abs | Function::Round | Function::Substr)
+        }
         Expr::Like { escape, .. } => escape.is_some(),
         _ => false,
     };
@@ -876,7 +881,8 @@ mod tests {
             let mut types = Vec::new();
             for table in 0..3 {
                 let key = ["", " PRIMARY KEY"][random.below(2) as usize];
-                let [a, b] = [(); 2].map(|()| ["INTEGER", "REAL"][random.below(2) as usize]);
+                let [a, b] = [(); 2]
+                    .map(|()| ["INTEGER", "REAL", "DECIMAL(5, 1)"][random.below(3) as usize]);
                 let sql = format!("CREATE TABLE t{table} (id INTEGER{key}, a {a}, b {b})");
                 types.push([a, b]);
                 db.execute(&sql).unwrap();
@@ -906,6 +912,7 @@ mod tests {
                             [(a, types[0]), (b, types[1])].map(
                                 |(value, data_type)| match data_type {
                                     "REAL" => format!("{value} + {id} % 2 / 2e0"),
+                                    "DECIMAL(5, 1)" => format!("{value} + {id} % 2 / 2.0"),
                                     _ => value,
                                 },
                             );

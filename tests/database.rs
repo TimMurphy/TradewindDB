@@ -3252,7 +3252,6 @@ fn real_numbers() {
         ("1e0 = '1'", "REAL can't be compared with TEXT"),
         ("1e0 || '1'", "'||' needs TEXT, but was given REAL"),
         ("1e999", "number 1e999 is out of range"),
-        ("1.5", "a number with a point also needs an exponent"),
         ("1e", "invalid number '1e'"),
         ("1.5e0x", "invalid number '1.5e0x'"),
     ] {
@@ -3343,4 +3342,244 @@ fn real_numbers() {
     };
     let read = |place: usize| <f64 as tradewinddb::FromValue>::from_value(&rows[0][place]);
     assert_eq!((read(0).unwrap(), read(1).unwrap()), (1.5, 2.0));
+}
+
+fn decimal(number: &str) -> Value {
+    Value::Decimal(number.parse().unwrap())
+}
+
+#[test]
+fn exact_numbers() {
+    let file = TempFile::new("decimal");
+    let mut db = file.open();
+    // As texts, because 1.5 and 1.50 are equal.
+    for (expr, expected) in [
+        ("12.50", "12.50"),
+        ("-.5", "-0.5"),
+        ("0.1 + 0.2", "0.3"),
+        ("1.50 + 1", "2.50"),
+        ("1 - 0.001", "0.999"),
+        ("-(1.5) * 2.00", "-3.000"),
+        ("10 / 4.0", "2.5"),
+        ("2 / 3.0", "0.6666666666666667"),
+        ("7.5 % 2", "1.5"),
+        ("1 / 2 + 0.5", "0.5"),
+        ("1.5 + 1e0", "2.5"),
+        ("ABS(-1.50)", "1.50"),
+        ("ROUND(2.345, 2)", "2.35"),
+        ("ROUND(-2.5)", "-3"),
+        ("ROUND(1234.5, -2)", "1200"),
+        ("ROUND(2.5, 3)", "2.5"),
+        ("ROUND(1250, -2)", "1300"),
+        ("ROUND(7, 2)", "7"),
+        ("ROUND(2.675e0, 2)", "2.68"),
+        ("ROUND(25e-1)", "3.0"),
+        ("ROUND(1e300, 2)", "1e300"),
+        ("ROUND(155e298, -299)", "1.6e300"),
+        ("ROUND(1e-300, 2)", "0.0"),
+        ("COALESCE(ROUND(1.5, NULL), 1)", "1"),
+        ("COALESCE(NULL, 1, 2.50)", "1"),
+        ("COALESCE(1.5, 2e0)", "1.5"),
+        ("CASE WHEN TRUE THEN 1.10 ELSE 2e0 END", "1.1"),
+        ("CAST(2.5 AS INTEGER)", "3"),
+        ("CAST(-2.45 AS DECIMAL(3, 1))", "-2.5"),
+        ("CAST(1 AS DECIMAL(3, 2))", "1.00"),
+        ("CAST(12.5 AS DECIMAL)", "13"),
+        ("CAST(0.1 AS REAL)", "0.1"),
+        ("CAST(1e-1 AS DECIMAL(20, 19))", "0.1000000000000000000"),
+        ("CAST(' 1.005 ' AS NUMERIC(3, 2))", "1.01"),
+        ("CAST('1e3' AS DECIMAL(4))", "1000"),
+        ("CAST(1e-300 AS DECIMAL(3, 2))", "0.00"),
+        (
+            "CAST('0.4999999999999999999999999999999999999999' AS DECIMAL)",
+            "0",
+        ),
+        (
+            "CAST(49e-39 AS DECIMAL(38, 37))",
+            "0.0000000000000000000000000000000000000",
+        ),
+    ] {
+        let found = rows(&mut db, &format!("SELECT CAST({expr} AS TEXT)"));
+        assert_eq!(found, [[text(expected)]], "{expr}");
+    }
+    for condition in [
+        "1.5 = 1.50",
+        "1 = 1.000 AND 1.1 > 1",
+        "0.1 = 1e-1",
+        "0.1 + 0.2 <> 1e-1 + 2e-1",
+        "3e0 IN (1, 3.0)",
+        "0.5 BETWEEN 1e-1 AND 5e-1",
+        "0.1 IN (SELECT 1e-1)",
+        "1e-1 IN (SELECT 0.1)",
+        "1e-1 NOT IN (SELECT 0.2 UNION SELECT 1)",
+        "CASE 0.1 WHEN 1e-1 THEN TRUE END",
+        "9223372036854775807 < 9223372036854775807.1",
+        "9007199254740993 IN (1e0, 9007199254740993.0)",
+        "0.1 NOT IN (0.10000000000000000001, 5e0)",
+        "0.1 IN (1e-1, 0.2)",
+        "0.1 NOT BETWEEN 0.10000000000000000001 AND 5e0",
+        "CASE 0.1 WHEN 5e0 THEN FALSE WHEN 0.10000000000000000001 THEN FALSE ELSE TRUE END",
+    ] {
+        let found = rows(&mut db, &format!("SELECT {condition}"));
+        assert_eq!(found, [[Value::Boolean(true)]], "{condition}");
+    }
+    for (expr, expected) in [
+        ("1.5 / 0", "1.5 can't be divided by zero"),
+        ("1 % 0.0", "1 can't be divided by zero"),
+        (
+            "99999999999999999999999999999999999999.5",
+            "has more than 38 digits",
+        ),
+        (
+            "1000000000000000000.1 * 1000000000000000000.1",
+            "has more than 38 digits",
+        ),
+        (
+            "CAST(99.95 AS DECIMAL(3, 1))",
+            "99.95 is out of range for DECIMAL(3, 1)",
+        ),
+        (
+            "CAST(1e40 AS DECIMAL(38))",
+            "1e40 is out of range for DECIMAL(38, 0)",
+        ),
+        (
+            "CAST('1,5' AS DECIMAL(3, 1))",
+            "'1,5' can't be converted to DECIMAL(3, 1)",
+        ),
+        (
+            "CAST(TRUE AS DECIMAL)",
+            "BOOLEAN can't be converted to DECIMAL(38, 0)",
+        ),
+        (
+            "CAST(1 AS DECIMAL(39))",
+            "expected the number of digits, from 1 to 38",
+        ),
+        (
+            "CAST(1 AS DECIMAL(3, 4))",
+            "expected the number of digits after the point, from 0 to 3",
+        ),
+        (
+            "SUBSTR('abc', 1.0)",
+            "SUBSTR needs INTEGER, but was given DECIMAL",
+        ),
+        (
+            "ROUND(1, 2, 3)",
+            "ROUND needs one or two numbers, but was given 3",
+        ),
+        (
+            "ROUND(9223372036854775807, -1)",
+            "ROUND(9223372036854775807, -1) is out of range",
+        ),
+    ] {
+        let error = db.execute(&format!("SELECT {expr}")).unwrap_err();
+        assert!(error.to_string().contains(expected), "{expr}: {error}");
+    }
+
+    db.execute_script(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, price DECIMAL(6, 2), r REAL);
+         CREATE INDEX i ON t (price);
+         INSERT INTO t VALUES (1, 1, 1e-1), (2, -15.255, 2), (3, 9999.994, 3), (4, NULL, 4.25),
+             (5, 0.1, 0.1)",
+    )
+    .unwrap();
+    for bad in ["9999.995", "10000", "1e0", "'1'"] {
+        let sql = format!("INSERT INTO t (id, price) VALUES (6, {bad})");
+        assert!(db.execute(&sql).is_err(), "{bad}");
+    }
+    db.execute("UPDATE t SET price = price / 3 WHERE id = 1")
+        .unwrap();
+    drop(db);
+    let mut db = file.open();
+    let sql = "SELECT CAST(price AS TEXT) FROM t WHERE price IS NOT NULL ORDER BY price";
+    let expected = ["-15.26", "0.10", "0.33", "9999.99"].map(|price| [text(price)]);
+    assert_eq!(rows(&mut db, sql), expected);
+    for (condition, ids) in [
+        ("price = 0.330", vec![1]),
+        ("price = 0.331", vec![]),
+        ("price < 0.331 AND price > -15.261", vec![2, 5, 1]),
+        ("price > 1e0", vec![3]),
+        ("price IN (1e-1, 0.33)", vec![5, 1]),
+        ("price IN (1, 2e0)", vec![]),
+        ("price BETWEEN 1e-1 AND 0.33", vec![5, 1]),
+        ("price BETWEEN 0 AND 33e-2", vec![5, 1]),
+        ("r IN (0.1, 2, 7.5)", vec![2, 5, 1]),
+        ("price >= 9999.991 OR price < 0", vec![2]),
+        ("price < 123456789", vec![2, 5, 1, 3]),
+        ("price > -123456789 AND price <= 0.10", vec![2, 5]),
+        ("price = r", vec![5]),
+        ("price IN (SELECT r FROM t)", vec![5]),
+        ("id IN (1.0, 2.5)", vec![1]),
+    ] {
+        let found = rows(
+            &mut db,
+            &format!("SELECT id FROM t WHERE {condition} ORDER BY price"),
+        );
+        let ids: Vec<_> = ids.into_iter().map(|id| vec![int(id)]).collect();
+        assert_eq!(found, ids, "{condition}");
+    }
+    let joined = rows(
+        &mut db,
+        "SELECT a.id, b.id FROM t a JOIN t b ON a.price = b.r",
+    );
+    assert_eq!(joined, [[int(5), int(1)], [int(5), int(5)]]);
+    let sql = "SELECT a.id FROM t a JOIN (SELECT r AS price FROM t) b USING (price)";
+    assert_eq!(rows(&mut db, sql).len(), 2);
+    let sql = "SELECT SUM(price), AVG(price), AVG(id), AVG(r), AVG(DISTINCT id / 2), MAX(price)
+        FROM t WHERE id <> 3 AND id <> 4";
+    let expected = [
+        decimal("-14.83"),
+        decimal("-4.943333333333333"),
+        real(8.0 / 3.0),
+        real(2.2 / 3.0),
+        real(1.0),
+        decimal("0.33"),
+    ];
+    assert_eq!(rows(&mut db, sql), [expected]);
+    assert_eq!(
+        rows(&mut db, "SELECT AVG(id) FROM t WHERE id > 9"),
+        [[Value::Null]]
+    );
+    let found = rows(
+        &mut db,
+        "SELECT 1 UNION SELECT 1.0 UNION SELECT 1.50 ORDER BY 1",
+    );
+    assert_eq!(found, [[decimal("1")], [decimal("1.5")]]);
+    // Numbers that are equal can be written differently.
+    let sql = "SELECT (SELECT CAST(t.x AS TEXT)) FROM (SELECT 1.5 AS x UNION ALL SELECT 1.50) t";
+    assert_eq!(rows(&mut db, sql), [[text("1.5")], [text("1.50")]]);
+    let sql = "SELECT CAST(1.50 AS TEXT) FROM t WHERE id = 1 GROUP BY CAST(1.5 AS TEXT)";
+    assert_eq!(rows(&mut db, sql), [[text("1.50")]]);
+    // What is left out of a sum can be too large for one.
+    db.execute_script(
+        "CREATE TABLE large (id INTEGER, d DECIMAL(38), r REAL);
+         INSERT INTO large VALUES (1, CAST('99999999999999999999999999999999999999' AS DECIMAL), 1e308),
+             (2, 1, 1e308), (3, -1, 0), (4, -5, 0)",
+    )
+    .unwrap();
+    let sql = "SELECT COUNT(d), COUNT(r), CAST(SUM(d) AS TEXT), CAST(AVG(d) AS TEXT) FROM large";
+    let expected = [
+        int(4),
+        int(4),
+        text("99999999999999999999999999999999999994"),
+        text("24999999999999999999999999999999999999"),
+    ];
+    assert_eq!(rows(&mut db, sql), [expected]);
+    for sql in ["SUM(d) FROM large WHERE id < 3", "SUM(r) FROM large"] {
+        let error = db.execute(&format!("SELECT {sql}")).unwrap_err();
+        assert!(matches!(error, Error::Arithmetic(_)), "{error}");
+    }
+
+    let tables: Vec<_> = db.tables().unwrap().into_iter().map(|t| t.sql).collect();
+    assert!(
+        tables.iter().any(|sql| sql.contains("price DECIMAL(6, 2)")),
+        "{tables:?}"
+    );
+
+    let price = tradewinddb::Decimal::new(125, 1).unwrap();
+    db.execute_with("INSERT INTO t (id, price) VALUES (7, ?)", &[price.into()])
+        .unwrap();
+    assert_eq!(
+        rows(&mut db, "SELECT price FROM t WHERE id = 7"),
+        [[decimal("12.50")]]
+    );
 }

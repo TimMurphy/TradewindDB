@@ -9,7 +9,7 @@ use crate::sql;
 use crate::sql::ast::{
     Cast, Command, Expr, NewRows, Select, Statement, Subquery, map_items, map_list,
 };
-use crate::value::Value;
+use crate::value::{Exact, Value};
 
 /// An SQL statement that has been parsed, to be run any number of times with
 /// [`Database::execute_with`](crate::Database::execute_with).
@@ -191,13 +191,13 @@ impl Inserter<'_> {
                 self.count += 1;
                 Ok(match (&self.values[index], self.types.get(index)) {
                     (Value::Null, Some(Some(data_type))) => Expr::Cast(Box::new(Cast {
-                        operand: Expr::Literal(Value::Null),
+                        operand: Expr::Literal(Exact(Value::Null)),
                         data_type: *data_type,
                         is_explicit: true,
                     })),
                     // There is only one zero.
-                    (Value::Real(real), _) => Expr::Literal(Value::Real(real + 0.0)),
-                    (value, _) => Expr::Literal(value.clone()),
+                    (Value::Real(real), _) => Expr::Literal(Exact(Value::Real(real + 0.0))),
+                    (value, _) => Expr::Literal(Exact(value.clone())),
                 })
             }
             Expr::Subquery(subquery) => self.subquery(subquery),

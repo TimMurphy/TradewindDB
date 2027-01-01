@@ -185,8 +185,8 @@ Queries on one table can calculate, sort, limit and summarize.
 - Arithmetic on integers: `+`, `-`, `*`, `/` and `%`. Division drops the remainder. A result that doesn't fit in 64 bits and a division by zero fail with an error of their own, `Arithmetic`. Arithmetic with `NULL` gives `NULL`.
 - `||` joins texts. `LENGTH`, `LOWER`, `UPPER`, `SUBSTR`, `ABS` and `COALESCE` are the first functions. `LOWER` and `UPPER` only change ASCII letters. Lengths and places in a text count characters, and the first has the number 1.
 - `[NOT] IN (expr, ...)`, `[NOT] BETWEEN`, `[NOT] LIKE` with `%` and `_`, and `CASE`. `LIKE` is case-sensitive. `ESCAPE` names a character that makes the next one in the pattern stand for itself. There is none by default.
-- Aggregates: `COUNT(*)`, and `COUNT`, `SUM`, `MIN` and `MAX` of an expression, each optionally with `DISTINCT`. They leave out `NULL`. Without `GROUP BY`, they give one row, even for no rows at all. Then `COUNT` is 0 and the others are `NULL`. `AVG` comes with the types of milestone 9.
-- The sum of a `SUM` fails with `Arithmetic` only if the whole of it doesn't fit, whatever the order of the rows.
+- Aggregates: `COUNT(*)`, and `COUNT`, `SUM`, `MIN` and `MAX` of an expression, each optionally with `DISTINCT`. They leave out `NULL`. Without `GROUP BY`, they give one row, even for no rows at all. Then `COUNT` is 0 and the others are `NULL`. `AVG` is described with the types of [milestone 9](#milestone-9).
+- The sum of a `SUM` fails with `Arithmetic` only if the whole of it doesn't fit, whatever the order of the rows. For a `REAL`, the order can matter, because each step is rounded.
 - `GROUP BY` can use names and numbers of result columns too. Unlike in `ORDER BY`, a name means the column of the table first, as in PostgreSQL.
 - A column outside an aggregate has to be in the `GROUP BY`. `NULL`s make one group, and count as the same for `DISTINCT`.
 - `ORDER BY` can use names and numbers of result columns, and columns that aren't in the result. A name by itself means the column of the result, if there is one. With `GROUP BY`, the same rule applies to these as to the result, and with `DISTINCT`, only expressions of the result can be used. `NULL` comes first, or last with `DESC`, which is the order of the indexes.
@@ -324,22 +324,22 @@ The limits, and how large rows are handled, are the same as in PostgreSQL, which
 ### Types
 
 - `REAL`, a 64-bit floating-point number. `NaN` can't be stored, and a calculation that gives `NaN` or infinity is an error. `-0.0` and `0.0` are the same value. As a text, it has as many digits as it takes to tell it from all others, and always a point or an exponent.
-- `DECIMAL(precision, scale)`, an exact number with up to 38 digits, of which `scale` are after the point. `NUMERIC` means the same. Without a scale, it is 0. A number with a point, such as `12.50`, is a `DECIMAL`, and one with an exponent, such as `1e3`, a `REAL`.
-- Calculations with `DECIMAL` are exact, except that a division and a value with more digits than its column has are rounded, with halves away from zero. A result with more than 38 digits is an error.
+- `DECIMAL(precision, scale)`, an exact number with up to 38 digits, of which `scale` are after the point. `NUMERIC` means the same. Without a scale, it is 0, and without a precision, that is 38. The scale is only a matter of how a value is written: `1.50` and `1.5` are equal, also as a key and in groups. A number with a point, such as `12.50`, is a `DECIMAL`, and one with an exponent, such as `1e3`, a `REAL`.
+- Calculations with `DECIMAL` are exact, except that a division and a value with more digits than its column has are rounded, with halves away from zero. A value that then still has too many digits before the point for its column is an error, and so is a result with more than 38 digits. The result of a division has 16 digits, or as many after the point as one of the operands if that is more and they fit, and no further zeros at the end.
 - `BLOB`, any bytes, written as `X'00FF'`.
 - `DATE`, and `TIMESTAMP` in UTC with microseconds, written as `DATE '2027-01-01'` and `TIMESTAMP '2027-01-01 12:00:00'`, with functions for the current time and for the parts of a date. Time zones aren't supported: programs convert to local time themselves.
-- `CAST(expr AS type)` converts between types. Typing stays strict otherwise, with one exception: an `INTEGER` can be used where a `DECIMAL` is needed, and either of them where a `REAL` is. An `INTEGER` that a `REAL` can't represent exactly is an error. Comparing an `INTEGER` with a `REAL` is always exact, and never an error.
+- `CAST(expr AS type)` converts between types. Typing stays strict otherwise, with one exception: an `INTEGER` can be used where a `DECIMAL` is needed, and either of them where a `REAL` is. An `INTEGER` that a `REAL` can't represent exactly is an error. Comparing an `INTEGER` with a `REAL` is always exact, and never an error. A `DECIMAL` that is used as a `REAL` is rounded, also to be compared with one, so `0.1 = 1e-1` is true.
 - A `CAST` from any number to an `INTEGER` rounds halves away from zero. One from an `INTEGER` to a `REAL` gives the nearest one. Any type can become a `TEXT`, and a `TEXT` that is written like a value of a type can become that. `INTEGER` and `BOOLEAN` can become each other, where 1 is `TRUE`.
 - An index can also be used for a comparison with a number of another type. That number is rounded to the type of the column, and the comparison changed to one that is true for the same rows.
-- `AVG`, which gives a `DECIMAL` for a `DECIMAL` and a `REAL` for anything else, and `ROUND`.
+- `AVG` gives a `DECIMAL` for a `DECIMAL`, and a `REAL` for anything else. `ROUND(number, places)` keeps the type, rounds halves away from zero, and never adds digits. Without `places`, it rounds to a whole number, and if that is negative, to tens, hundreds and so on. A `REAL` is rounded as it is written, so `ROUND(1.005e0, 2)` is `1.01`.
 - All types can be in indexes, whose order is that of the values.
 
 ### Steps
 
 1. Format version 6, upgrading, and the trees for large values. Done.
 2. Compression. Done. It takes about 4 seconds for a gigabyte, and source code gets half as large.
-3. `REAL` and `CAST`. Done. Until there is `DECIMAL`, a number with a point needs an exponent too.
-4. `DECIMAL` and `AVG`.
+3. `REAL` and `CAST`. Done.
+4. `DECIMAL`, `AVG` and `ROUND`. Done.
 5. `BLOB`, `DATE` and `TIMESTAMP`.
 6. Crash, damage and stress tests with large rows, and measurements.
 
@@ -531,3 +531,4 @@ None at the moment.
 | 2027-01-01 | Format version 6. Texts can have up to 1 GB, rows 8,160 bytes without their large values, and tables 1,600 columns. |
 | 2027-01-01 | Large values are compressed. |
 | 2027-01-01 | Added `REAL` and `CAST`. Numbers of different types can be compared and calculated with. |
+| 2027-01-01 | Added `DECIMAL`, `AVG` and `ROUND`. A number with a point is a `DECIMAL`. |

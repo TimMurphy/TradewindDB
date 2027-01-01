@@ -27,6 +27,7 @@ mod build;
 mod catalog;
 mod changes;
 mod combine;
+mod decimal;
 mod error;
 mod exec;
 mod expr;
@@ -51,12 +52,13 @@ mod value;
 use std::path::Path;
 use std::time::Duration;
 
+pub use decimal::Decimal;
 pub use error::{Error, Result};
 pub use exec::QueryResult;
 pub use interrupt::Interrupter;
 pub use prepared::{Prepared, Sql};
 pub use rows::{Column, Row, Rows};
-pub use value::{DataType, FromValue, Value};
+pub use value::{DataType, Digits, FromValue, Value};
 
 use catalog::Catalog;
 use changes::Changes;

@@ -16,6 +16,7 @@ use crate::group::{Distinct, Groups};
 use crate::join::Input;
 use crate::lookup::{self, Lookup, Ordered};
 use crate::nested;
+use crate::number;
 use crate::order::{self, Part};
 use crate::runs::{Queue, SortKey, Sorted, Sorter};
 use crate::scope::Scope;
@@ -23,7 +24,7 @@ use crate::sql::ast::{Aggregate, Expr, Item, Name, OrderBy, Select, Summary};
 use crate::storage::btree;
 use crate::storage::large::Piece;
 use crate::storage::pager::Pager;
-use crate::value::{DataType, Value};
+use crate::value::{DataType, Exact, Value};
 
 /// What a query reads from.
 pub struct Source<'a> {
@@ -206,7 +207,7 @@ pub fn plan(source: &mut Source, mut select: Select) -> Result<Query> {
             let descending = match aggregate.function {
                 Summary::Min => false,
                 Summary::Max => true,
-                Summary::Count | Summary::Sum => return None,
+                Summary::Avg | Summary::Count | Summary::Sum => return None,
             };
             Some(vec![(column_of(aggregate.operand.as_ref()?)?, descending)])
         });
@@ -328,7 +329,7 @@ fn plan_keys(
     let mut keys = Vec::with_capacity(group.len());
     for expr in group {
         let place = match &expr {
-            Expr::Literal(Value::Integer(number)) => {
+            Expr::Literal(Exact(Value::Integer(number))) => {
                 Some(place_of_number(*number, columns.len(), "GROUP BY")?)
             }
             Expr::Column(Name {
@@ -445,7 +446,7 @@ fn plan_order(
     for OrderBy { expr, descending } in order {
         // A number or a name by itself means a column of the result first.
         let place = match &expr {
-            Expr::Literal(Value::Integer(number)) => {
+            Expr::Literal(Exact(Value::Integer(number))) => {
                 Some(place_of_number(*number, columns.len(), "ORDER BY")?)
             }
             Expr::Column(Name {
@@ -766,9 +767,9 @@ impl Read {
     fn check(&self, row: &[Value], first: &[bool]) -> Result<()> {
         let mut columns = self.table.columns.iter().zip(row).zip(first);
         let fits = row.len() == self.table.columns.len()
-            && columns.all(|((column, value), is_there)| match value.data_type() {
-                Some(data_type) => data_type == column.data_type,
-                None => !is_there || !column.not_null,
+            && columns.all(|((column, value), is_there)| match value {
+                Value::Null => !is_there || !column.not_null,
+                value => number::fits(value, column.data_type),
             });
         if fits {
             Ok(())
