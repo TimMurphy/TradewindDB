@@ -1,6 +1,6 @@
 //! Table definitions.
 //!
-//! Every table and index has a number that is never used again, unlike the root
+//! Every table, index and foreign key has a number that is never used again, unlike the root
 //! page, which something else can have once it is dropped. They are given by
 //! counting from 1, and 0 stands for the catalog itself.
 //!
@@ -19,7 +19,8 @@
 //! The rules of the table are next: for each `CHECK`, there is a row with `TRUE`, its
 //! name and the SQL of its condition. If that is long, it goes on in rows that have
 //! `NULL` in place of the name. Then, for each foreign key, there is a row with
-//! `FALSE`, its name and the number of the table that it refers to, and one for each
+//! `FALSE`, its name, its number, that of the table that it refers to, and what it does when
+//! a row there is deleted or changed, as places in [`Action::ALL`], and one for each
 //! of its columns with `FALSE`, its position, and the position of the column that it
 //! refers to.
 //!
@@ -41,7 +42,7 @@ use crate::changes::{self, TableId};
 use crate::error::{Error, Result};
 use crate::rules::Checks;
 use crate::sql::ast::{
-    Column, ColumnDefault, Condition, Identity, NewCheck, NewForeignKey, Rules, UniqueKey,
+    Action, Column, ColumnDefault, Condition, Identity, NewCheck, NewForeignKey, Rules, UniqueKey,
 };
 use crate::sql::{Renamed, parse_condition, parse_default, quoted, rename_in_condition};
 use crate::storage::btree::{self, Cursor};
@@ -77,6 +78,8 @@ pub struct Table {
 pub struct Check {
     pub name: String,
     pub condition: Condition,
+    /// Whether the current transaction has added it.
+    is_new: bool,
 }
 
 impl Check {
@@ -93,6 +96,8 @@ impl Check {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForeignKey {
     pub name: String,
+    /// Tells it from another that had the same name, and is 0 until it is committed.
+    number: u32,
     /// The positions of the columns.
     pub columns: Vec<usize>,
     /// The table that it refers to.
@@ -101,6 +106,8 @@ pub struct ForeignKey {
     /// ascending order, so that all keys for the same columns are alike. There
     /// always is a unique index for them.
     pub others: Vec<usize>,
+    pub on_delete: Action,
+    pub on_update: Action,
 }
 
 impl ForeignKey {
@@ -111,7 +118,13 @@ impl ForeignKey {
             None => Default::default(),
         };
         let columns = table.names_of(&self.columns);
-        format!("FOREIGN KEY ({columns}) REFERENCES {name} ({others})")
+        let mut sql = format!("FOREIGN KEY ({columns}) REFERENCES {name} ({others})");
+        for (event, action) in [("DELETE", self.on_delete), ("UPDATE", self.on_update)] {
+            if action != Action::None {
+                sql += &format!(" ON {event} {}", Action::ALL[action as usize].1);
+            }
+        }
+        sql
     }
 }
 
@@ -280,6 +293,20 @@ impl Table {
             && self.foreign_keys == other.foreign_keys
     }
 
+    fn has_new_rules(&self) -> bool {
+        self.new_checks().next().is_some() || self.new_foreign_keys().next().is_some()
+    }
+
+    /// Those that the transaction has added.
+    pub fn new_checks(&self) -> impl Iterator<Item = &Check> {
+        self.checks.iter().filter(|check| check.is_new)
+    }
+
+    /// Those that the transaction has added.
+    pub fn new_foreign_keys(&self) -> impl Iterator<Item = &ForeignKey> {
+        self.foreign_keys.iter().filter(|key| key.number == 0)
+    }
+
     /// The place of an index that keeps the values of exactly these columns unique.
     pub fn unique_index(&self, columns: &[usize]) -> Option<usize> {
         self.indexes.iter().position(|index| {
@@ -416,6 +443,7 @@ impl Table {
             self.checks.push(Check {
                 name,
                 condition: check.condition,
+                is_new: true,
             });
         }
         // This finds mistakes in them.
@@ -613,14 +641,20 @@ impl Catalog {
                 [
                     Value::Boolean(false),
                     Value::Text(name),
+                    Value::Integer(number),
                     Value::Integer(other),
+                    Value::Integer(on_delete),
+                    Value::Integer(on_update),
                 ] if key == end => {
                     let other = u32::try_from(*other).map_err(|_| damaged())?;
                     let key = ForeignKey {
                         name: name.clone(),
+                        number: u32::try_from(*number).map_err(|_| damaged())?,
                         columns: Vec::new(),
                         table: TableId::Stored(other),
                         others: Vec::new(),
+                        on_delete: decode_action(*on_delete)?,
+                        on_update: decode_action(*on_update)?,
                     };
                     let table = tables.len().checked_sub(1).ok_or_else(damaged)?;
                     foreign_keys.push((table, key));
@@ -684,7 +718,11 @@ impl Catalog {
         }
         for (table, name, sql) in checks {
             let condition = parse_condition(&sql).map_err(|_| damaged())?;
-            tables[table].checks.push(Check { name, condition });
+            tables[table].checks.push(Check {
+                name,
+                condition,
+                is_new: false,
+            });
         }
         let (mut names, mut numbers) = (HashSet::new(), HashSet::new());
         for (id, index) in indexes {
@@ -706,7 +744,12 @@ impl Catalog {
             let other = other.ok_or_else(damaged)?;
             let count = tables[table].columns.len();
             let fits = key.columns.iter().all(|&column| column < count);
-            if !fits || key.columns.is_empty() || other.unique_index(&key.others).is_none() {
+            let is_new = numbers.insert(key.number) && key.number != 0;
+            if !fits
+                || !is_new
+                || key.columns.is_empty()
+                || other.unique_index(&key.others).is_none()
+            {
                 return Err(damaged());
             }
             tables[table].foreign_keys.push(key);
@@ -855,8 +898,7 @@ impl Catalog {
         Ok(())
     }
 
-    /// Gives the tables that the transaction has created their numbers, which foreign
-    /// keys need. They keep their ids until [`Catalog::commit`].
+    /// Gives the tables and foreign keys that the transaction has created their numbers. They keep their ids until [`Catalog::commit`].
     fn number_tables(&mut self, pager: &mut Pager) -> Result<()> {
         let new = self.tables().filter(|table| table.number == 0);
         let mut new: Vec<_> = new.map(|table| (table.id, table.name.clone())).collect();
@@ -868,10 +910,11 @@ impl Catalog {
             table.number = new_number(pager)?;
             numbers.insert(id, TableId::Stored(table.number));
         }
-        let is_new = |key: &ForeignKey| matches!(key.table, TableId::New(_));
         for table in self.tables.values_mut() {
-            if table.foreign_keys.iter().any(is_new) {
-                for key in &mut Arc::make_mut(table).foreign_keys {
+            if table.new_foreign_keys().next().is_some() {
+                let keys = Arc::make_mut(table).foreign_keys.iter_mut();
+                for key in keys.filter(|key| key.number == 0) {
+                    key.number = new_number(pager)?;
                     key.table = *numbers.get(&key.table).unwrap_or(&key.table);
                 }
             }
@@ -884,19 +927,15 @@ impl Catalog {
         references(&self.tables, table)
     }
 
-    /// The foreign keys that the transaction has added, each with its table.
-    pub fn new_foreign_keys(&self) -> Vec<(&Table, &ForeignKey)> {
-        let Some(before) = &self.before else {
-            return Vec::new();
-        };
-        let keys = self.tables().flat_map(|table| {
-            let old = before.values().find(|old| old.id == table.id);
-            let keys = table.foreign_keys.iter();
-            let keys =
-                keys.filter(move |key| old.is_none_or(|old| !old.foreign_keys.contains(key)));
-            keys.map(move |key| (table, key))
-        });
-        keys.collect()
+    /// The tables to which the transaction has added rules, and how many columns each
+    /// had before.
+    pub fn with_new_rules(&self) -> impl Iterator<Item = (&Table, usize)> {
+        let tables = self.tables().filter(|table| table.has_new_rules());
+        tables.map(|table| {
+            let mut before = self.snapshot().values();
+            let before = before.find(|before| before.id == table.id);
+            (table, before.map_or(0, |before| before.columns.len()))
+        })
     }
 
     /// Whether a newer version has foreign keys that refer to a table, and that the
@@ -926,10 +965,16 @@ impl Catalog {
         self.version = version;
         if self.before.take().is_some() {
             for table in self.tables.values_mut() {
-                if matches!(table.id, TableId::New(_)) || table.indexes.iter().any(|i| i.dropped) {
+                if matches!(table.id, TableId::New(_))
+                    || table.has_new_rules()
+                    || table.indexes.iter().any(|i| i.dropped)
+                {
                     let table = Arc::make_mut(table);
                     table.id = TableId::Stored(table.number);
                     table.indexes.retain(|index| !index.dropped);
+                    for check in &mut table.checks {
+                        check.is_new = false;
+                    }
                 }
             }
         }
@@ -1085,9 +1130,12 @@ impl Catalog {
             let (others, columns) = places.into_iter().unzip();
             table.foreign_keys.push(ForeignKey {
                 name,
+                number: 0,
                 columns,
                 table: id,
                 others,
+                on_delete: key.on_delete,
+                on_update: key.on_update,
             });
         }
         Ok(())
@@ -1406,6 +1454,31 @@ impl Catalog {
         self.add_foreign_keys(&mut altered, foreign_keys)?;
         self.claim_to_alter(pager, table)?;
         self.claim_referred(pager, &altered, count)?;
+        self.replace(altered)
+    }
+
+    /// Adds rules to a table. The caller has to check its rows.
+    pub fn add_rules(&mut self, pager: &mut Pager, table: &str, rules: Rules) -> Result<()> {
+        let mut altered = Table::clone(self.table(table)?);
+        let count = altered.foreign_keys.len();
+        altered.add_checks(rules.checks)?;
+        self.add_foreign_keys(&mut altered, rules.foreign_keys)?;
+        self.claim_to_alter(pager, table)?;
+        self.claim_referred(pager, &altered, count)?;
+        self.replace(altered)
+    }
+
+    /// Drops a `CHECK` or foreign key of a table.
+    pub fn drop_rule(&mut self, pager: &mut Pager, table: &str, name: &str) -> Result<()> {
+        let mut altered = Table::clone(self.table(table)?);
+        altered.checks.retain(|check| check.name != name);
+        altered.foreign_keys.retain(|key| key.name != name);
+        if altered.is_same(self.table(table)?) {
+            return Err(Error::Semantic(format!(
+                "table '{table}' has no rule '{name}'"
+            )));
+        }
+        self.claim_to_alter(pager, table)?;
         self.replace(altered)
     }
 
@@ -1728,7 +1801,10 @@ fn encode_table(table: &Table, last: i64) -> Result<Vec<Vec<u8>>> {
         entries.push(row::encode(&[
             Value::Boolean(false),
             Value::Text(key.name.clone()),
+            Value::Integer(i64::from(key.number)),
             Value::Integer(i64::from(other)),
+            Value::Integer(key.on_delete as i64),
+            Value::Integer(key.on_update as i64),
         ])?);
         for (&column, &other) in key.columns.iter().zip(&key.others) {
             entries.push(row::encode(&[
@@ -1918,6 +1994,13 @@ fn decode_default(values: &[Value]) -> Result<Defaults> {
         _ => return Err(damaged()),
     };
     Ok((default, None, added))
+}
+
+fn decode_action(place: i64) -> Result<Action> {
+    let action = usize::try_from(place)
+        .ok()
+        .and_then(|place| Action::ALL.get(place));
+    action.map(|(action, _)| *action).ok_or_else(damaged)
 }
 
 fn encode_type(data_type: DataType) -> i64 {
@@ -2207,9 +2290,12 @@ mod tests {
         };
         let key = |table: u32, columns: &[usize], others: &[usize]| ForeignKey {
             name: "k".into(),
+            number: 92,
             columns: columns.to_vec(),
             table: TableId::Stored(table),
             others: others.to_vec(),
+            on_delete: Action::None,
+            on_update: Action::SetDefault,
         };
         let fine = || table(vec![key(p, &[0, 0], &[0, 1])]);
         let mut without_name = fine();

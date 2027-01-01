@@ -4522,8 +4522,14 @@ fn checks_that_make_no_sense_are_refused() {
     db.execute("CREATE TABLE t (a INTEGER)").unwrap();
     db.execute("INSERT INTO t VALUES (1)").unwrap();
     for (sql, expected) in [
-        ("b INTEGER DEFAULT 1 CHECK (b > 1)", "its default breaks"),
-        ("b INTEGER CHECK (b > a)", "a CHECK with other columns"),
+        (
+            "b INTEGER DEFAULT 1 CHECK (b > 1)",
+            "breaks the rule 't_b_check'",
+        ),
+        (
+            "b INTEGER DEFAULT 0 CHECK (b > a)",
+            "breaks the rule 't_b_check'",
+        ),
     ] {
         let error = error_of(&mut db, &format!("ALTER TABLE t ADD {sql}"));
         assert!(error.contains(expected), "{error}");
@@ -4989,13 +4995,332 @@ fn foreign_keys_that_make_no_sense_are_refused() {
         &mut db,
         "ALTER TABLE t ADD e INTEGER DEFAULT 1 REFERENCES p",
     );
-    assert!(
-        error.contains("it has a default that refers to another row"),
-        "{error}"
-    );
+    assert!(error.contains("breaks the rule 't_e_fkey'"), "{error}");
     db.execute("DELETE FROM t").unwrap();
     db.execute("ALTER TABLE t ADD e INTEGER DEFAULT 1 REFERENCES p")
         .unwrap();
     let error = error_of(&mut db, "INSERT INTO t (key) VALUES ('c')");
     assert!(error.contains("t_e_fkey"), "{error}");
+}
+
+#[test]
+fn foreign_keys_can_change_what_refers_to_a_row() {
+    let file = TempFile::new("actions");
+    let mut db = file.open();
+    db.execute_script(
+        "CREATE TABLE p (id INTEGER PRIMARY KEY, n INTEGER);
+         INSERT INTO p VALUES (0, 0), (1, 1), (2, 2), (3, 3);",
+    )
+    .unwrap();
+    let integers = |db: &mut Database, sql: &str| -> Vec<Vec<Option<i64>>> {
+        let value = |value: &Value| match value {
+            Value::Integer(i) => Some(*i),
+            Value::Null => None,
+            other => panic!("{other:?}"),
+        };
+        let rows = rows(db, sql);
+        rows.iter()
+            .map(|row| row.iter().map(value).collect())
+            .collect()
+    };
+    // What becomes of (1, 1), (2, 2), (3, 2) and (4, NULL) in `c (id, p)`, or
+    // `None` if it isn't allowed.
+    let delete = "DELETE FROM p WHERE id = 2";
+    let swap = "UPDATE p SET id = 3 - id WHERE id = 1 OR id = 2";
+    let change = "UPDATE p SET id = id + 10 WHERE id = 2";
+    for (rule, sql, expected) in [
+        ("", delete, None),
+        ("", change, None),
+        ("", swap, Some("1 2 2 -")),
+        ("ON DELETE RESTRICT", delete, None),
+        ("ON DELETE RESTRICT ON UPDATE RESTRICT", swap, None),
+        (
+            "ON DELETE CASCADE ON UPDATE NO ACTION",
+            delete,
+            Some("1 x x -"),
+        ),
+        ("ON DELETE CASCADE", change, None),
+        ("ON UPDATE CASCADE", change, Some("1 12 12 -")),
+        ("ON UPDATE CASCADE", swap, Some("2 1 1 -")),
+        ("ON UPDATE CASCADE", delete, None),
+        ("ON DELETE SET NULL", delete, Some("1 - - -")),
+        ("ON UPDATE SET NULL", swap, Some("- - - -")),
+        (
+            "ON UPDATE SET NULL ON DELETE SET DEFAULT",
+            delete,
+            Some("1 0 0 -"),
+        ),
+        ("ON UPDATE SET DEFAULT", change, Some("1 0 0 -")),
+        ("ON DELETE SET DEFAULT", "DELETE FROM p WHERE id <> 1", None),
+        // The default itself goes, and is what it was before.
+        ("DEFAULT 2 ON DELETE SET DEFAULT", delete, None),
+        ("DEFAULT 2 ON UPDATE SET DEFAULT", change, None),
+        (
+            "ON DELETE SET DEFAULT",
+            "DELETE FROM p WHERE id = 3",
+            Some("1 2 2 -"),
+        ),
+        (
+            "ON UPDATE CASCADE",
+            "INSERT INTO p VALUES (2, 5) ON CONFLICT (id) DO UPDATE SET id = 20",
+            Some("1 20 20 -"),
+        ),
+    ] {
+        for index in ["", "CREATE INDEX i ON c (p)"] {
+            db.execute(&format!(
+                "CREATE TABLE c (id INTEGER PRIMARY KEY, p INTEGER {} REFERENCES p {})",
+                if rule.starts_with("DEFAULT") {
+                    "DEFAULT 2"
+                } else {
+                    "DEFAULT 0"
+                },
+                rule.trim_start_matches("DEFAULT 2 ")
+            ))
+            .unwrap();
+            if !index.is_empty() {
+                db.execute(index).unwrap();
+            }
+            db.execute("INSERT INTO c VALUES (1, 1), (2, 2), (3, 2), (4, NULL)")
+                .unwrap();
+            db.execute("BEGIN").unwrap();
+            let result = db.execute(sql);
+            match expected {
+                None => assert!(
+                    matches!(result, Err(Error::Constraint(_))),
+                    "{rule}: {result:?}"
+                ),
+                Some(expected) => {
+                    result.unwrap_or_else(|e| panic!("{rule}: {sql}: {e}"));
+                    let found = integers(&mut db, "SELECT id, p FROM c ORDER BY id");
+                    let expected = expected.split(' ').zip(1..).filter(|(p, _)| *p != "x");
+                    let expected: Vec<_> = expected
+                        .map(|(p, id)| vec![Some(id), p.parse().ok()])
+                        .collect();
+                    assert_eq!(found, expected, "{rule}: {sql}");
+                }
+            }
+            db.execute("ROLLBACK").unwrap();
+            db.execute("DROP TABLE c").unwrap();
+        }
+    }
+
+    // Through several tables, and back to the first. Only the rows that the statement
+    // is about are counted and returned.
+    db.execute_script(
+        "CREATE TABLE tree (id INTEGER PRIMARY KEY, up INTEGER REFERENCES tree ON DELETE CASCADE ON UPDATE CASCADE);
+         CREATE TABLE leaves (tree INTEGER REFERENCES tree ON DELETE CASCADE ON UPDATE CASCADE CHECK (tree < 50), n INTEGER UNIQUE);
+         CREATE TABLE notes (leaf INTEGER REFERENCES leaves (n) ON DELETE SET NULL);
+         INSERT INTO tree VALUES (1, NULL), (2, 1), (3, 2), (4, 3), (5, 1), (6, 6);
+         INSERT INTO leaves VALUES (1, 10), (4, 40), (5, 50), (6, 60);
+         INSERT INTO notes VALUES (10), (40), (50), (60)",
+    )
+    .unwrap();
+    let result = db.execute("UPDATE tree SET id = id + 20 WHERE id <> 5 RETURNING id");
+    assert!(matches!(result, Ok(QueryResult::Rows { rows, .. }) if rows.len() == 5));
+    let tree = "SELECT id, up FROM tree ORDER BY id";
+    let row = |id, up| vec![Some(id), up];
+    assert_eq!(
+        integers(&mut db, tree),
+        [
+            row(5, Some(21)),
+            row(21, None),
+            row(22, Some(21)),
+            row(23, Some(22)),
+            row(24, Some(23)),
+            row(26, Some(26))
+        ]
+    );
+    // A row that the statement itself lets refer to something else stays like that.
+    db.execute("UPDATE tree SET id = id + 1, up = up + 1 WHERE id > 20")
+        .unwrap();
+    assert_eq!(
+        integers(&mut db, tree),
+        [
+            row(5, Some(22)),
+            row(22, None),
+            row(23, Some(22)),
+            row(24, Some(23)),
+            row(25, Some(24)),
+            row(27, Some(27))
+        ]
+    );
+    let error = error_of(&mut db, "UPDATE tree SET id = 50 WHERE id = 5");
+    assert!(error.contains("leaves_tree_check"), "{error}");
+    assert_eq!(
+        db.execute("DELETE FROM tree WHERE id = 23 OR id = 27")
+            .unwrap(),
+        QueryResult::Deleted(2)
+    );
+    assert_eq!(integers(&mut db, tree), [row(5, Some(22)), row(22, None)]);
+    assert_eq!(
+        integers(&mut db, "SELECT * FROM leaves ORDER BY n"),
+        [row(22, Some(10)), row(5, Some(50))]
+    );
+    assert_eq!(
+        integers(&mut db, "SELECT leaf FROM notes ORDER BY leaf"),
+        [[None], [None], [Some(10)], [Some(50)]]
+    );
+
+    // Tables whose keys follow each other.
+    db.execute_script(
+        "CREATE TABLE a (n INTEGER PRIMARY KEY);
+         CREATE TABLE b (n INTEGER PRIMARY KEY REFERENCES a ON UPDATE CASCADE);
+         INSERT INTO a VALUES (1), (2); INSERT INTO b VALUES (1), (2);
+         ALTER TABLE a ADD CONSTRAINT back FOREIGN KEY (n) REFERENCES b ON UPDATE CASCADE;
+         UPDATE a SET n = 3 - n; UPDATE a SET n = n + 5; UPDATE b SET n = n + 1",
+    )
+    .unwrap();
+    for table in ["a", "b"] {
+        let sql = format!("SELECT n FROM {table} ORDER BY n");
+        assert_eq!(integers(&mut db, &sql), [[Some(7)], [Some(8)]]);
+    }
+    // What a statement says itself counts, also if it was the same before.
+    db.execute_script(
+        "DROP TABLE notes; DROP TABLE leaves; DELETE FROM tree;
+         INSERT INTO tree VALUES (1, NULL), (2, 1), (3, 2);
+         UPDATE tree SET id = id + 1, up = 2",
+    )
+    .unwrap();
+    assert_eq!(
+        integers(&mut db, tree),
+        [row(2, Some(2)), row(3, Some(2)), row(4, Some(2))]
+    );
+    db.execute("INSERT INTO tree VALUES (2, NULL), (2, 2) ON CONFLICT (id) DO UPDATE SET id = 20")
+        .unwrap();
+    assert_eq!(
+        integers(&mut db, tree),
+        [
+            row(2, Some(2)),
+            row(3, Some(20)),
+            row(4, Some(20)),
+            row(20, Some(20))
+        ]
+    );
+    // A key that changes in two steps, and with others that follow the same one.
+    db.execute_script(
+        "CREATE TABLE x (id INTEGER PRIMARY KEY);
+         CREATE TABLE y (a INTEGER REFERENCES x ON UPDATE CASCADE, b INTEGER REFERENCES x ON UPDATE CASCADE, UNIQUE (a, b));
+         CREATE TABLE z (a INTEGER, b INTEGER, FOREIGN KEY (a, b) REFERENCES y (a, b) ON UPDATE CASCADE);
+         CREATE TABLE w (a INTEGER REFERENCES x ON UPDATE CASCADE, b INTEGER, FOREIGN KEY (a, b) REFERENCES y (a, b) ON UPDATE CASCADE);
+         INSERT INTO x VALUES (1), (2); INSERT INTO y VALUES (1, 1), (2, 1), (2, 2);
+         INSERT INTO z VALUES (1, 1), (2, 1); INSERT INTO w SELECT * FROM y; UPDATE x SET id = 3 - id",
+    )
+    .unwrap();
+    for (table, expected) in [
+        ("y", &[[1, 1], [1, 2], [2, 2]][..]),
+        ("z", &[[1, 2], [2, 2]]),
+        ("w", &[[1, 1], [1, 2], [2, 2]]),
+    ] {
+        let found = integers(&mut db, &format!("SELECT a, b FROM {table} ORDER BY a, b"));
+        assert_eq!(
+            found,
+            expected.iter().map(|row| row.map(Some)).collect::<Vec<_>>()
+        );
+    }
+    // Parts of a key, large values, and numbers that are assigned automatically.
+    db.execute_script(&format!(
+        "CREATE TABLE k (a INTEGER, b TEXT, UNIQUE (b, a));
+         CREATE TABLE l (x TEXT, big TEXT, y INTEGER, id INTEGER GENERATED BY DEFAULT AS IDENTITY,
+                         FOREIGN KEY (x, y) REFERENCES k (b, a) ON UPDATE CASCADE ON DELETE SET NULL);
+         INSERT INTO k VALUES (1, 'a'), (1, 'b'), (2, 'a');
+         INSERT INTO l VALUES ('a', '{}', 1, 7), ('b', NULL, 1, 8), ('a', NULL, 2, 9);
+         UPDATE k SET a = a + 1, b = 'c' WHERE b = 'a'; UPDATE k SET a = NULL WHERE b = 'b';
+         DELETE FROM k WHERE a = 3",
+        "large ".repeat(3000)
+    ))
+    .unwrap();
+    let found = rows(&mut db, "SELECT x, y, LENGTH(big), id FROM l ORDER BY id");
+    let text = |text: &str| Value::Text(text.into());
+    let number = |number| Value::Integer(number);
+    assert_eq!(
+        found,
+        [
+            [text("c"), number(2), number(18000), number(7)],
+            [text("b"), Value::Null, Value::Null, number(8)],
+            [Value::Null, Value::Null, Value::Null, number(9)],
+        ]
+    );
+}
+
+#[test]
+fn rules_come_and_go() {
+    let file = TempFile::new("rules");
+    let mut db = file.open();
+    db.execute_script(
+        "CREATE TABLE p (id INTEGER PRIMARY KEY); INSERT INTO p VALUES (1), (2);
+         CREATE TABLE t (a INTEGER, b INTEGER); INSERT INTO t VALUES (1, 5), (2, 6), (NULL, 7)",
+    )
+    .unwrap();
+    for (rule, expected) in [
+        (
+            "CHECK (b > 5)",
+            "a row of table 't' breaks the rule 't_check': CHECK (b > 5)",
+        ),
+        (
+            "FOREIGN KEY (b) REFERENCES p",
+            "a row of table 't' breaks the rule 't_b_fkey': FOREIGN",
+        ),
+        ("CONSTRAINT x CHECK (z > 5)", "table 't' has no column 'z'"),
+        ("FOREIGN KEY (a) REFERENCES t", "has no primary key"),
+        ("CONSTRAINT x UNIQUE (a)", "expected"),
+    ] {
+        let error = error_of(&mut db, &format!("ALTER TABLE t ADD {rule}"));
+        assert!(error.contains(expected), "{rule}: {error}");
+    }
+    db.execute_script(
+        "ALTER TABLE t ADD CHECK (a < b); ALTER TABLE t ADD CONSTRAINT x FOREIGN KEY (a) REFERENCES p ON DELETE CASCADE",
+    )
+    .unwrap();
+    let error = error_of(&mut db, "ALTER TABLE t ADD CONSTRAINT x CHECK (a > 0)");
+    assert!(error.contains("already has a rule 'x'"), "{error}");
+    db.close().unwrap();
+    let mut db = file.open();
+    let sql = "CREATE TABLE t (\n  a INTEGER,\n  b INTEGER,\n  CONSTRAINT t_check CHECK (a < b),\n  \
+               CONSTRAINT x FOREIGN KEY (a) REFERENCES p (id) ON DELETE CASCADE\n)";
+    assert_eq!(db.tables().unwrap()[1].sql, sql);
+    error_of(&mut db, "INSERT INTO t VALUES (2, 1)");
+    error_of(&mut db, "INSERT INTO t VALUES (3, 4)");
+    error_of(&mut db, "DROP TABLE p");
+    error_of(&mut db, "ALTER TABLE t DROP a");
+    db.execute("DELETE FROM p WHERE id = 1").unwrap();
+    assert_eq!(rows(&mut db, "SELECT * FROM t").len(), 2);
+
+    // In the same transaction, and as columns with these names.
+    db.execute_script(
+        "BEGIN; ALTER TABLE t DROP CONSTRAINT x; ALTER TABLE t DROP CONSTRAINT t_check;
+         INSERT INTO t VALUES (9, 0); DROP TABLE p; COMMIT;
+         ALTER TABLE t ADD check INTEGER; ALTER TABLE t ADD constraint TEXT;
+         ALTER TABLE t DROP constraint; ALTER TABLE t DROP COLUMN check",
+    )
+    .unwrap();
+    let error = error_of(&mut db, "ALTER TABLE t DROP CONSTRAINT x");
+    assert!(error.contains("table 't' has no rule 'x'"), "{error}");
+    db.execute_script(
+        "BEGIN; CREATE TABLE u (a INTEGER PRIMARY KEY); INSERT INTO u VALUES (1), (2);
+         ALTER TABLE u ADD CONSTRAINT few CHECK (a < 3)",
+    )
+    .unwrap();
+    error_of(&mut db, "ALTER TABLE u ADD CONSTRAINT fewer CHECK (a < 2)");
+    db.execute_script(
+        "ROLLBACK; BEGIN; CREATE TABLE u (a INTEGER PRIMARY KEY); INSERT INTO u VALUES (1), (2)",
+    )
+    .unwrap();
+    let error = error_of(
+        &mut db,
+        "ALTER TABLE u ADD b INTEGER DEFAULT 3 REFERENCES u",
+    );
+    assert!(error.contains("u_b_fkey"), "{error}");
+    db.execute_script(
+        "ROLLBACK; BEGIN; CREATE TABLE u (a INTEGER PRIMARY KEY); INSERT INTO u VALUES (1), (2);
+         ALTER TABLE u ADD b INTEGER DEFAULT 2 REFERENCES u CHECK (b >= a); COMMIT",
+    )
+    .unwrap();
+    error_of(&mut db, "INSERT INTO u (a) VALUES (3)");
+    error_of(&mut db, "DELETE FROM u WHERE a = 2");
+    // A default that doesn't fit is only a problem for rows.
+    db.execute("CREATE TABLE v (a INTEGER)").unwrap();
+    db.execute("ALTER TABLE v ADD b INTEGER DEFAULT 9 REFERENCES u")
+        .unwrap();
+    error_of(&mut db, "INSERT INTO v (a) VALUES (1)");
+    db.execute("INSERT INTO v VALUES (1, 2)").unwrap();
 }

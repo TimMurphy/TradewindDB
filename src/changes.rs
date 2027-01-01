@@ -60,7 +60,7 @@ struct TableChanges {
 pub struct KeyChanges<'c> {
     /// For each of the table's indexes.
     indexes: Vec<IndexKeys>,
-    references: References<'c>,
+    pub references: References<'c>,
 }
 
 #[derive(Default)]
@@ -82,9 +82,11 @@ impl KeyChanges<'_> {
 
     /// Adds a row that is inserted, changed or deleted. `old` is what it was
     /// before, and `new` is what it will be. Fails if that has too large a key.
+    /// An inserted row has no id yet.
     pub fn add(
         &mut self,
         table: &Table,
+        id: Option<RowId>,
         old: Option<&[Value]>,
         new: Option<&[Value]>,
     ) -> Result<()> {
@@ -106,7 +108,7 @@ impl KeyChanges<'_> {
                 keys.added.extend(new);
             }
         }
-        self.references.add(old, new)
+        self.references.add(id, old, new)
     }
 }
 
@@ -117,12 +119,14 @@ pub struct Changes {
 }
 
 impl Changes {
-    /// Adds a row.
-    pub fn insert(&mut self, table: TableId, row: NewRow) {
+    /// Adds a row, and returns its id.
+    pub fn insert(&mut self, table: TableId, row: NewRow) -> RowId {
         let changes = self.tables.entry(table).or_default();
         let row = row.add_to(&mut changes.large, &mut changes.next_large);
-        changes.new.insert(changes.next, row);
+        let number = changes.next;
+        changes.new.insert(number, row);
         changes.next += 1;
+        RowId::New(number)
     }
 
     /// Changes the content of a row that a [`Scan`] found.
@@ -384,26 +388,6 @@ fn same_key() -> Error {
     )
 }
 
-/// Checks the keys of a table once a statement has added its changes of rows to
-/// `changes`. If this fails, they have to be forgotten, with all others of the
-/// transaction.
-pub fn check_keys(
-    pager: &mut Pager,
-    changes: &mut Changes,
-    catalog: &Catalog,
-    table: &Table,
-    keys: &KeyChanges,
-) -> Result<()> {
-    check_unique(pager, changes, catalog, table, keys)?;
-    let source = &mut Source {
-        pager,
-        changes,
-        catalog,
-        is_sample: false,
-    };
-    keys.references.check(source)
-}
-
 /// Makes sure that no two rows have the same key in a unique index, once a
 /// statement has added its changes of rows to `changes`. If this fails, they
 /// have to be forgotten, with all others of the transaction.
@@ -411,7 +395,7 @@ pub fn check_keys(
 /// Claims the keys that the statement adds and removes. Waits if another
 /// transaction has done the same with one of them, and fails if it was
 /// committed since the snapshot.
-fn check_unique(
+pub fn check_unique(
     pager: &mut Pager,
     changes: &mut Changes,
     catalog: &Catalog,
@@ -492,6 +476,11 @@ impl KeyFinder<'_> {
         let changes = source.changes.tables.get(&self.table.id);
         let own = changes.and_then(|changes| changes.keys.get(self.number));
         own.is_some_and(|own| own.contains(key))
+    }
+
+    /// Whether there is a row with this key.
+    pub fn is_there(&self, source: &mut Source, key: &Vec<u8>) -> Result<bool> {
+        Ok(self.is_own(source, key) || self.find_stored(source, key)?.is_some())
     }
 
     pub fn find(&mut self, source: &mut Source, key: &Vec<u8>) -> Result<Option<RowId>> {

@@ -3,10 +3,10 @@ use std::ops::{Range, RangeInclusive};
 use std::sync::Arc;
 
 use super::ast::{
-    Aggregate, Alteration, Assignments, Cast, Column, ColumnDefault, Command, CompareOp, Condition,
-    Expr, From, Function, Identity, Insert, Item, JoinCondition, Joined, Kind, Name, NewCheck,
-    NewForeignKey, NewRows, OnConflict, Operator, OrderBy, Rules, Select, SetOperator, Statement,
-    Subquery, Summary, UniqueKey,
+    Action, Aggregate, Alteration, Assignments, Cast, Column, ColumnDefault, Command, CompareOp,
+    Condition, Expr, From, Function, Identity, Insert, Item, JoinCondition, Joined, Kind, Name,
+    NewCheck, NewForeignKey, NewRows, OnConflict, Operator, OrderBy, Rules, Select, SetOperator,
+    Statement, Subquery, Summary, UniqueKey,
 };
 use super::lexer::{MAX_PARAMETERS, Token, is_word_byte, syntax_error, tokenize};
 use crate::decimal::{Decimal, MAX_DIGITS};
@@ -528,17 +528,6 @@ impl<'a> Parser<'a> {
             // These words can also be names of columns, but then a type follows.
             let next = p.tokens.get(p.pos + 1).map(|(token, _)| token);
             let primary = p.next_is_word("key");
-            let after = p.tokens.get(p.pos + 2).map(|(token, _)| token);
-            let is_rule = match p.peek() {
-                Token::Word(w) if w == "check" => next == Some(&Token::LeftParen),
-                Token::Word(w) if w == "foreign" => primary,
-                // Before a type, it is the name of a column.
-                Token::Word(w) if w == "constraint" => {
-                    matches!(after, Some(Token::Word(w)) if w == "check" || w == "foreign")
-                        && !matches!(next, Some(Token::Word(w)) if TYPES.contains(&&w[..]))
-                }
-                _ => false,
-            };
             let is_key = match p.peek() {
                 Token::Word(w) if w == "primary" => primary,
                 Token::Word(w) if w == "unique" => next == Some(&Token::LeftParen),
@@ -551,7 +540,7 @@ impl<'a> Parser<'a> {
                 }
                 let columns = p.parenthesized_list(|p| p.identifier("a column name"))?;
                 rules.keys.push(UniqueKey { columns, primary });
-            } else if is_rule && !columns.is_empty() {
+            } else if p.is_rule() && !columns.is_empty() {
                 p.rule(None, &mut rules)?;
             } else {
                 columns.push(p.column(&mut rules)?);
@@ -566,6 +555,22 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// Whether this is a `CHECK` or foreign key of a table, rather than a column with
+    /// such a name, which has a type after it.
+    fn is_rule(&self) -> bool {
+        let next = self.tokens.get(self.pos + 1).map(|(token, _)| token);
+        let after = self.tokens.get(self.pos + 2).map(|(token, _)| token);
+        match self.peek() {
+            Token::Word(w) if w == "check" => next == Some(&Token::LeftParen),
+            Token::Word(w) if w == "foreign" => self.next_is_word("key"),
+            Token::Word(w) if w == "constraint" => {
+                matches!(after, Some(Token::Word(w)) if w == "check" || w == "foreign")
+                    && !matches!(next, Some(Token::Word(w)) if TYPES.contains(&&w[..]))
+            }
+            _ => false,
+        }
+    }
+
     fn alter_table(&mut self) -> Result<Statement> {
         let name = self.identifier("a table name")?;
         let change = if self.accept_word("rename") {
@@ -578,12 +583,23 @@ impl<'a> Parser<'a> {
                 Alteration::RenameColumn(column, self.identifier("a column name")?)
             }
         } else if self.accept_word("add") {
-            self.accept_word("column");
             let mut rules = Rules::default();
-            Alteration::AddColumn(self.column(&mut rules)?, rules)
+            if self.is_rule() {
+                self.rule(None, &mut rules)?;
+                Alteration::AddRule(rules)
+            } else {
+                self.accept_word("column");
+                Alteration::AddColumn(self.column(&mut rules)?, rules)
+            }
         } else if self.accept_word("drop") {
-            self.accept_word("column");
-            Alteration::DropColumn(self.identifier("a column name")?)
+            let next = self.tokens.get(self.pos + 1).map(|(token, _)| token);
+            let has_name = matches!(next, Some(Token::Word(_) | Token::Name(_)));
+            if has_name && self.accept_word("constraint") {
+                Alteration::DropRule(self.identifier("the name of a rule")?)
+            } else {
+                self.accept_word("column");
+                Alteration::DropColumn(self.identifier("a column name")?)
+            }
         } else {
             return Err(self.expected("RENAME, ADD or DROP"));
         };
@@ -624,13 +640,44 @@ impl<'a> Parser<'a> {
             true => Some(self.parenthesized_list(|p| p.identifier("a column name"))?),
             false => None,
         };
+        let (mut on_delete, mut on_update) = (None, None);
+        while self.accept_word("on") {
+            if on_delete.is_none() && self.accept_word("delete") {
+                on_delete = Some(self.action()?);
+            } else if on_update.is_none() && self.accept_word("update") {
+                on_update = Some(self.action()?);
+            } else {
+                return Err(self.expected("DELETE or UPDATE, each once"));
+            }
+        }
         rules.foreign_keys.push(NewForeignKey {
             name,
             columns,
             table,
             others,
+            on_delete: on_delete.unwrap_or_default(),
+            on_update: on_update.unwrap_or_default(),
         });
         Ok(())
+    }
+
+    /// Parses what a foreign key does when what it refers to goes.
+    fn action(&mut self) -> Result<Action> {
+        for (action, name) in Action::ALL {
+            let name = name.to_ascii_lowercase();
+            let (first, second) = match name.split_once(' ') {
+                Some((first, second)) => (first, Some(second)),
+                None => (&name[..], None),
+            };
+            if self.is_word(&[first]) && second.is_none_or(|second| self.next_is_word(second)) {
+                self.advance();
+                if second.is_some() {
+                    self.advance();
+                }
+                return Ok(action);
+            }
+        }
+        Err(self.expected("NO ACTION, RESTRICT, CASCADE, SET NULL or SET DEFAULT"))
     }
 
     fn condition(&mut self) -> Result<Condition> {

@@ -336,6 +336,10 @@ pub enum Alteration {
     /// With the key that it is, if any.
     AddColumn(Column, Rules),
     DropColumn(String),
+    /// With a single one.
+    AddRule(Rules),
+    /// A `CHECK` or foreign key, by its name.
+    DropRule(String),
 }
 
 /// Whether a column whose numbers are assigned automatically can also be given one.
@@ -370,6 +374,34 @@ pub struct NewForeignKey {
     pub table: String,
     /// The columns of that, or `None` for its primary key.
     pub others: Option<Vec<String>>,
+    pub on_delete: Action,
+    pub on_update: Action,
+}
+
+/// What happens to rows that refer to one that is deleted, or whose key is changed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Action {
+    /// The statement fails, unless nothing refers to the key at its end, or another
+    /// row has it.
+    #[default]
+    None,
+    /// The same, but it doesn't matter whether another row has the key.
+    Restrict,
+    /// They are deleted too, or refer to the new key.
+    Cascade,
+    SetNull,
+    SetDefault,
+}
+
+impl Action {
+    /// In the order of their numbers in the file.
+    pub const ALL: [(Action, &str); 5] = [
+        (Action::None, "NO ACTION"),
+        (Action::Restrict, "RESTRICT"),
+        (Action::Cascade, "CASCADE"),
+        (Action::SetNull, "SET NULL"),
+        (Action::SetDefault, "SET DEFAULT"),
+    ];
 }
 
 /// A `CHECK` in a statement.
