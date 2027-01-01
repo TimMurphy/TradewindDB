@@ -1,6 +1,6 @@
 # TradewindDB specification
 
-This is the record of what TradewindDB should do. It describes intent; work is delivered in milestones, and the current one is described under "Milestone 5".
+This is the record of what TradewindDB should do. It describes intent; work is delivered in milestones. Milestones 1 to 5 are done. Milestones 6 to 12 are drafts of what is left until version 1.0, in the order in which they are planned, and each is settled before work on it starts.
 
 ## Overview
 
@@ -16,7 +16,7 @@ TradewindDB is a database engine that supports SQL. It is written from scratch i
   - If the database can't be closed properly, the shell says so and exits with an error, because the log then has to be kept.
   - Control characters in values, and characters that change the direction of text, are shown escaped.
   - An argument that starts with a dash is an option, unless it follows `--`. `--help` is the only option.
-- A server may be added on top of the library later. It is not planned in detail.
+- A server may be added on top of the library after version 1.0. It is not planned in detail.
 
 ## Dependencies
 
@@ -89,7 +89,7 @@ Many readers and writers can use a database at once, from threads of one program
 
 - Each thread or program opens the database for itself, and each open `Database` is one session with its own page cache. The same mechanism coordinates threads and programs.
 - A transaction sees a snapshot of the database from its `BEGIN`, plus its own changes. A statement outside a transaction has a snapshot of its own.
-- Transactions only conflict when they change the same row, or create tables with the same name. Two transactions can therefore each read what the other changes, and both commit. Inserted rows never conflict, except over the keys of milestone 5.
+- Transactions only conflict when they change the same row, or create tables with the same name. Two transactions can therefore each read what the other changes, and both commit. A stronger level of isolation isn't planned before version 1.0. Inserted rows never conflict, except over the keys of milestone 5.
 - A transaction that changes a row that another open one has changed waits until that one ends. If it was committed, the waiting transaction fails with an error of its own, `Conflict`, and has to be run again. So does one that changes a row that was changed and committed since its snapshot.
 - Waiting has a time limit of 10 seconds for each statement, which a program can change or turn off. After it, the transaction fails with another error, `Timeout`. When transactions wait for each other in a circle, one of them fails at once.
 - A statement outside a transaction that conflicts is run again by the engine on a new snapshot. The time limit is for all of its waiting together.
@@ -115,9 +115,7 @@ Many readers and writers can use a database at once, from threads of one program
 
 ## Milestone 5
 
-Tables can have primary keys and unique keys, and indexes can be created and dropped. The milestone is done.
-
-Tables can have primary keys and indexes, so that finding a few rows doesn't mean reading the whole table.
+Tables can have primary keys and indexes, so that finding a few rows doesn't mean reading the whole table. This is done.
 
 ### SQL
 
@@ -174,7 +172,196 @@ Measured on one Linux computer with an NVMe disk, with 3 million rows in a file 
 
 ### Deferred
 
-`DROP TABLE`, `ALTER TABLE`, `EXPLAIN`, foreign keys, numbers that are assigned automatically, and indexes for `OR`, `IS NULL` and sorting.
+`DROP TABLE`, `ALTER TABLE`, `EXPLAIN`, foreign keys, numbers that are assigned automatically, and indexes for `OR`, `IS NULL` and sorting. The milestones below take these up.
+
+## Milestone 6
+
+Draft. Queries on one table can calculate, sort, limit and summarize.
+
+### SQL
+
+- `SELECT [DISTINCT] expr [[AS] name], ... FROM t [WHERE expr] [GROUP BY expr, ...] [HAVING expr] [ORDER BY expr [ASC | DESC], ...] [LIMIT n [OFFSET n]]`. A column of the result without a name of its own is called by its expression.
+- Arithmetic on integers: `+`, `-`, `*`, `/` and `%`. Division drops the remainder. A result that doesn't fit in 64 bits and a division by zero fail with an error of their own. Arithmetic with `NULL` gives `NULL`.
+- `||` joins texts. `LENGTH`, `LOWER`, `UPPER`, `SUBSTR`, `ABS` and `COALESCE` are the first functions. `LOWER` and `UPPER` only change ASCII letters.
+- `[NOT] IN (expr, ...)`, `[NOT] BETWEEN`, `[NOT] LIKE` with `%` and `_`, and `CASE`. `LIKE` is case-sensitive.
+- Aggregates: `COUNT(*)`, and `COUNT`, `SUM`, `MIN` and `MAX` of an expression, each optionally with `DISTINCT`. They leave out `NULL`. Without `GROUP BY`, they give one row, even for no rows at all. Then `COUNT` is 0 and the others are `NULL`. `AVG` comes with the types of milestone 9.
+- A column outside an aggregate has to be in the `GROUP BY`. `NULL`s make one group, and count as the same for `DISTINCT`.
+- `ORDER BY` can use names and numbers of result columns, and columns that aren't in the result. With `GROUP BY`, the same rule applies to these as to the result, and with `DISTINCT`, only expressions of the result can be used. `NULL` comes first, or last with `DESC`, which is the order of the indexes.
+- These expressions also work in `UPDATE`, `DELETE` and the values of an `INSERT`, except for aggregates.
+- As few new words as possible are reserved, because that breaks tables that use them as names.
+
+### Running queries
+
+- A query becomes a chain of steps that hand on one row at a time: reading, filtering, grouping, sorting and limiting. Later milestones add steps to it.
+- `ORDER BY` with a small `LIMIT` only keeps the rows that can still be in the result, and doesn't sort all others.
+- Rows are read in the order of an index if that saves sorting, and there is a `LIMIT` or the rows are found through that index anyway. Otherwise sorting is faster, because reading rows in another order than the table's is slow. Rows that the transaction has changed are merged in.
+- Sorting, grouping and `DISTINCT` use memory up to a limit, and temporary files for what doesn't fit. Sorted parts are written to files and then merged, and groups are made by sorting. A result can therefore be larger than memory once rows can be read one at a time, in milestone 7.
+- Temporary files are in the lock folder, so they are as private as the database, and need space on the same disk. They are removed when the statement ends. What a killed program leaves could fill the disk, so it doesn't stay until the last session closes: whoever opens the database next removes the temporary files of sessions that are gone.
+- `MIN` and `MAX` of the first column of an index only read its ends. `IN` and `IS NULL` use indexes, and so does `OR` if an index fits each side.
+
+### Steps
+
+1. The chain of steps, arithmetic, functions and names for result columns.
+2. `ORDER BY`, `LIMIT`, `OFFSET` and `DISTINCT`.
+3. Aggregates, `GROUP BY` and `HAVING`.
+4. Temporary files.
+5. Indexes for sorting, `IN`, `IS NULL` and `OR`.
+6. Tests that compare random queries with a simple model, disk errors and killed programs with temporary files, and measurements.
+
+## Milestone 7
+
+Draft. The library is safe and quick to use from a program.
+
+- **Parameters:** `?` and `?1` stand for values that the program passes along with the SQL, so that it never has to put them into the text itself. This is the protection against SQL injection.
+- **Prepared statements:** a statement is parsed once and run many times. It is prepared again by itself if the definitions of tables have changed.
+- **Reading rows one at a time:** a query doesn't have to hold its whole result in memory. Its snapshot lasts until the last row has been read or the query is dropped. `execute` stays for results that fit.
+- **Getting values out:** conversions between `Value` and Rust's own types, and access to a row's values by column name.
+- **Several statements at once:** a function runs a script, and stops at the first error.
+- **Transactions as a closure:** a function runs a closure in a transaction, commits it, and runs it again after a `Conflict`, up to a limit. It rolls back if the closure fails or panics.
+- **`RETURNING`:** `INSERT`, `UPDATE` and `DELETE` can give back values of the rows that they changed. Rows are only given out once the statement is done, and committed if it is outside a transaction, because it may be run again until then. Not reading them doesn't undo it.
+- **Stopping:** another thread can interrupt a statement, which then fails with an error of its own.
+- **`EXPLAIN`:** shows which indexes a statement uses, and where it reads a whole table or sorts. Its text is for people, and can change between versions.
+- **Shell:** lists tables and indexes, shows how a table was created, and prints results as a table or as CSV.
+
+### Steps
+
+1. Parameters and prepared statements.
+2. Rows one at a time, conversions, and interrupting.
+3. `RETURNING`, scripts, and transactions as a closure.
+4. `EXPLAIN` and the shell.
+
+## Milestone 8
+
+Draft. Queries can use several tables.
+
+### SQL
+
+- `[INNER] JOIN`, `LEFT JOIN` and `CROSS JOIN` with `ON` or `USING`, and a list of tables separated by commas. Tables can have other names in a query, and a table can be joined with itself. `t.col` and `t.*` name the columns of one of them. A name that fits several tables is an error.
+- Subqueries: `(SELECT ...)` as a value, `[NOT] IN (SELECT ...)` and `[NOT] EXISTS (SELECT ...)`, which can use columns of the query around them, and a query in place of a table. One that is used as a value and gives more than one row is an error.
+- `UNION [ALL]`, `INTERSECT` and `EXCEPT`.
+- `WITH name AS (SELECT ...)`, without recursion.
+- `INSERT INTO t SELECT ...`. It reads all rows before it inserts any.
+
+### Running joins
+
+- Tables are joined one after the other. If an index fits the condition, its rows are looked up for each row so far. If not, and the condition has an `=`, the smaller side goes into a hash table. If that doesn't fit in memory, both sides are first split into temporary files by their hash. Anything else compares all pairs.
+- There are still no statistics. The order of the tables goes by which conditions and indexes fit, as with the choice of an index, and by the number of rows if that is known. A `LEFT JOIN` keeps its order.
+- Conditions are checked as early as they can be without changing the result, so that fewer rows are joined. For a `LEFT JOIN`, a condition in `WHERE` on the right table is checked after the join, and one in `ON` on the left table never removes a row of it.
+
+### Steps
+
+1. Names of tables and columns, and joins that compare all pairs.
+2. Joins through indexes and hash tables, and the order of tables.
+3. Subqueries.
+4. `UNION`, `INTERSECT`, `EXCEPT`, `WITH` and `INSERT ... SELECT`.
+5. Random queries compared with a simple model, and measurements.
+
+## Milestone 9
+
+Draft. Rows can be large, and there are more types of values. This changes the file format, to version 6. Later milestones raise the version again if they need to, and older files are upgraded when they are opened, as before.
+
+### Large rows
+
+The limits, and how large rows are handled, are the same as in PostgreSQL, which calls this TOAST. This part is decided.
+
+- A value of `TEXT` or `BLOB` can be up to 1 GB, which is 2^30 - 1 bytes. A table can have up to 1,600 columns.
+- A row can be up to 8,160 bytes, not counting what has been moved out of it. A row that is still larger is refused with an error. There is no other limit for a whole row, so one with many large values can be far larger than 1 GB.
+- Nothing happens to a row of up to a quarter of a page. That is about 2,000 bytes in PostgreSQL, and 1,000 here, because pages are half as large. In a larger row, the largest `TEXT` or `BLOB` value is compressed, then the next largest, until the row is small enough. If that isn't enough, the largest values are moved out of the row, one after the other. A value that is larger than a quarter of a page even when it is compressed is moved out at once.
+- A compressed value is only kept if that saves at least a quarter of its size. The compression is a simple and fast one of the LZ family, written from scratch like everything else.
+- What is left of a moved value is a reference of 18 bytes or less, with the value's number, its length, its stored length, and whether it is compressed.
+- Each table with such values has another tree for them. They are cut into pieces, of which four fit in a page, and the key of a piece is the value's number and the position of the piece. The numbers are never used again in the same table.
+- Moved values are only read if a statement needs them. An `UPDATE` that doesn't change a moved value keeps it as it is, and doesn't write it again. One that changes it, and a `DELETE`, remove the old pieces in the same commit.
+- If a row is still larger than a quarter of a page, because it has many columns, it is cut into pieces in the same way, up to the 8,160 bytes. PostgreSQL keeps such a row in one page. Here that wouldn't fit, and a tree needs several rows in a page. The limit is the same, and only speed differs.
+- Keys of indexes stay limited to 1,000 bytes. The values in them are neither compressed nor moved out.
+- A transaction holds its changed rows in memory until it ends, so its large values need that much memory too.
+
+### Types
+
+- `REAL`, a 64-bit floating-point number. `NaN` can't be stored, and a calculation that gives `NaN` or infinity is an error. `-0.0` and `0.0` are the same value.
+- `DECIMAL(precision, scale)`, an exact number with up to 38 digits, of which `scale` are after the point. `NUMERIC` means the same. Without a scale, it is 0. A number with a point, such as `12.50`, is a `DECIMAL`, and one with an exponent, such as `1e3`, a `REAL`.
+- Calculations with `DECIMAL` are exact, except that a division and a value with more digits than its column has are rounded, with halves away from zero. A result with more than 38 digits is an error.
+- `BLOB`, any bytes, written as `X'00FF'`.
+- `DATE`, and `TIMESTAMP` in UTC with microseconds, written as `DATE '2027-01-01'` and `TIMESTAMP '2027-01-01 12:00:00'`, with functions for the current time and for the parts of a date. Time zones aren't supported: programs convert to local time themselves.
+- `CAST(expr AS type)` converts between types. Typing stays strict otherwise, with one exception: an `INTEGER` can be used where a `DECIMAL` is needed, and either of them where a `REAL` is. An `INTEGER` that a `REAL` can't represent exactly is an error.
+- `AVG`, which gives a `DECIMAL` for a `DECIMAL` and a `REAL` for anything else, and `ROUND`.
+- All types can be in indexes, whose order is that of the values.
+
+### Steps
+
+1. Format version 6, upgrading, and the trees for large values.
+2. Compression.
+3. `REAL` and `CAST`.
+4. `DECIMAL` and `AVG`.
+5. `BLOB`, `DATE` and `TIMESTAMP`.
+6. Crash, damage and stress tests with large rows, and measurements.
+
+## Milestone 10
+
+Draft. Tables can be changed and dropped, and can fill in values by themselves.
+
+- `DROP TABLE t`, which also drops its indexes and large values, and frees their pages in one commit.
+- `ALTER TABLE t RENAME TO name`, `RENAME COLUMN a TO b`, `ADD COLUMN ...` and `DROP COLUMN a`. Adding and dropping a column doesn't rewrite the rows. Rows from before have the new column's default, so a `NOT NULL` column needs one if the table has rows. A column that needs a different value in each row, because it is a key, unique or numbered automatically, can only be added to a table without rows. A column that is part of a key or an index can't be dropped. `ALTER INDEX name RENAME TO name` is there too.
+- `IF NOT EXISTS` and `IF EXISTS` for creating and dropping.
+- `DEFAULT value` for a column, and `DEFAULT` in place of a value in an `INSERT` or `UPDATE`.
+- Numbers that are assigned automatically, for one `INTEGER` column of a table: `id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY`, as in standard SQL. With `ALWAYS` in place of `BY DEFAULT`, an `INSERT` can't give a number of its own. Sessions that insert at the same time don't wait for each other or conflict because of them. They therefore have gaps, and aren't always in the order of the commits. `RETURNING` gives them to the program.
+- Names in double quotes can have any characters, and can be reserved words. They are still case-insensitive.
+- All of this can be part of a transaction, except for what `CREATE INDEX` rules out.
+- A transaction that has changed rows of a table conflicts with one that drops or alters it. Older snapshots go on seeing the table as it was.
+- A table is known by its root page so far, which another table can have after a `DROP TABLE`. Tables get numbers that are never used again, for claims and for transactions that are open meanwhile.
+
+### Steps
+
+1. Numbers for tables, and `DROP TABLE`.
+2. `ALTER TABLE`, defaults and quoted names.
+3. Numbers that are assigned automatically.
+4. Interleaved, crash and stress tests with definitions that change.
+
+## Milestone 11
+
+Draft. The database can keep more rules by itself.
+
+- `CHECK (expr)` for a column or a table. A row is refused if the condition is false, but not if it is `NULL`.
+- `FOREIGN KEY (col, ...) REFERENCES t (col, ...)`, and `REFERENCES` after a column. The columns referred to have to be a primary key or unique. A foreign key with a `NULL` isn't checked.
+- `ON DELETE` and `ON UPDATE` with `NO ACTION`, which is the default, `RESTRICT`, `CASCADE`, `SET NULL` or `SET DEFAULT`. Changes that these cause are part of the statement.
+- Foreign keys are checked at the end of each statement, like uniqueness.
+- Two transactions must not break a foreign key together, one by deleting a row and the other by referring to it. Whoever refers to a row claims its key. Several can do that at once, so claims get a second kind that can be shared. Whoever deletes or changes a key claims it alone. A claim ends with its transaction, so after claiming, both sides also look at the newest committed version: whether the key is still there, and whether any row refers to it. If that differs from the snapshot in a way that breaks the foreign key, the transaction fails with `Conflict`.
+- A table or column that a foreign key of another table, a view or a `CHECK` uses can't be dropped before that is. Renaming it changes them too.
+- Rules can be added to a table with rows by `ALTER TABLE ... ADD CONSTRAINT`, which checks them, and removed again by `DROP CONSTRAINT`.
+- `INSERT ... ON CONFLICT DO NOTHING` and `DO UPDATE SET ...`, for rows whose key is there already.
+- `CREATE VIEW name AS SELECT ...` and `DROP VIEW`. Rows can't be changed through a view.
+
+### Steps
+
+1. `CHECK`, and `ON CONFLICT`.
+2. Claims that can be shared, and foreign keys without actions.
+3. Actions, and adding and removing rules.
+4. Views.
+5. Interleaved and stress tests.
+
+## Milestone 12
+
+Draft. The engine can be looked after and relied on, and is released as version 1.0.
+
+- **Backup:** copies a database to a new file while others use it. The copy is one snapshot.
+- **Compacting:** writes the database to a new file without free and half-empty pages. This needs the database to itself at first.
+- **Checking:** goes through the whole file, and reports damage, lost pages, and indexes that don't agree with their tables. An index can be built again.
+- **Dump:** the shell writes a database as SQL, and as much as can be read of a damaged one.
+- **Settings:** the size of the page cache, the size at which a log is copied, how much memory a statement uses before it needs temporary files, and opening a database only for reading.
+- **Speed:** a set of repeatable measurements. Building an index sorts the rows first, because adding them in random order is the slowest part of it now. Dropping an index or a table no longer holds all of its pages in memory.
+- **Documentation:** a guide, all of the SQL, and the file format, with examples that are run as tests.
+- **Promises:** from 1.0 on, every later version can open the files, and the public API follows semantic versioning.
+- **Release:** published on crates.io as `tradewinddb`, for the current stable version of Rust, with the shell as ready-made programs for the three platforms.
+
+### Steps
+
+1. Checking, backup and compacting.
+2. Settings and speed.
+3. Documentation, and a review of the whole public API.
+4. Release.
+
+## After version 1.0
+
+These aren't planned in detail, and may never come: a server, recursive `WITH`, window functions, triggers, text search, JSON, time zones, a stronger level of isolation, statistics for choosing indexes, encryption, and choosing for each column whether its values are compressed or moved out, as PostgreSQL's `SET STORAGE` does.
 
 ## Storage format
 
@@ -188,7 +375,7 @@ Measured on one Linux computer with an NVMe disk, with 3 million rows in a file 
 - A tree's root page never moves.
 - A page that becomes empty is taken out of its tree, except for the root, and put on the list of free pages. New pages are taken from that list first. Pages that are only partly empty aren't merged, and the file never gets shorter.
 - The catalog, which holds the definitions of tables and indexes, is itself a B+tree. An index refers to its table by the table's root page, and to its columns by their positions.
-- An encoded row can be at most 1,000 bytes. A larger row is refused with an error.
+- An encoded row can be at most 1,000 bytes. A larger row is refused with an error. Milestone 9 raises this limit.
 - A damaged file never causes a panic. Damage produces an error when the page it is in is read. A scan also checks that the leaf links agree with the interior pages.
 
 ## Write-ahead log
@@ -241,7 +428,7 @@ Measured on one Linux computer with an NVMe disk, with 3 million rows in a file 
 
 ## Open questions
 
-- How are rows larger than the 1,000-byte limit stored?
+None at the moment. The drafts of milestones 6 to 12 are still to be confirmed, each before work on it starts.
 
 ## Change log
 
@@ -273,3 +460,6 @@ Measured on one Linux computer with an NVMe disk, with 3 million rows in a file 
 | 2027-01-01 | `SELECT`, `UPDATE` and `DELETE` find rows through the indexes of keys. |
 | 2027-01-01 | Added `CREATE INDEX` and `DROP INDEX`. Any session that opens the database removes abandoned builds, not only one that has it to itself. |
 | 2027-01-01 | Added crash, damage and stress tests with indexes. Milestone 5 is done. |
+| 2027-01-01 | Drafted milestones 6 to 12, which lead to version 1.0: queries on one table, the library's API, joins, large rows and types, changing tables, rules, and upkeep and release. |
+| 2027-01-01 | Decided that the largest row, and the handling of large rows, are the same as in PostgreSQL. |
+| 2027-01-01 | Settled the open questions: temporary files for large sorts, exact decimal numbers in milestone 9, UTC only, `GENERATED ... AS IDENTITY`, a new format version whenever one is needed, no stronger isolation before 1.0, and the release as `tradewinddb` for the current stable Rust. |
