@@ -2258,12 +2258,51 @@ read all of table 't', and check the condition
     read all of table 't'",
         ),
         (
-            "SELECT 1 FROM t JOIN (SELECT c FROM t) u ON u.c = a WHERE u.c > 1",
+            "SELECT 1 FROM t JOIN (SELECT c FROM t LIMIT 9) u ON u.c = a WHERE u.c > 1",
             "find what fits to each row, or, if that takes too long, use a hash table
   keep the rows that meet the condition
-    read all of table 't'
+    stop after 9
+      read all of table 't'
   find rows of table 't' through 1 part of the key (a)",
         ),
+        (
+            // A plain query in FROM is a part of the other one.
+            "SELECT 1 FROM t JOIN (SELECT c AS x FROM t) u ON x = a WHERE x > 1",
+            "find what fits to each row, or, if that takes too long, use a hash table
+  find rows of table 't' through 1 part of index 'j', and check the condition
+  find rows of table 't' through 1 part of the key (a)",
+        ),
+        (
+            // That isn't done if it would make the join slower.
+            "SELECT 1 FROM t JOIN (SELECT c FROM t WHERE a IN (SELECT 5)) u ON u.c = t.c",
+            "find what fits to each row, or, if that takes too long, use a hash table
+  find rows of table 't' through 1 part of the key (a), and check the condition
+    run a subquery once
+      calculate one row
+  find rows of table 't' through 1 part of index 'j'",
+        ),
+        (
+            "SELECT 1 FROM t JOIN (SELECT w.c FROM t v LEFT JOIN t w ON w.a = v.c) u ON u.c = t.a",
+            "join with a hash table
+  read all of table 't'
+  find what fits to each row, or, if that takes too long, use a hash table, and keep the rest of the first
+    read all of table 't'
+    find rows of table 't' through 1 part of the key (a)",
+        ),
+        ("SELECT 1 FROM t v JOIN (SELECT a, c + 1 AS x FROM t) u ON v.c > u.a AND v.c = x", "join with a hash table
+  read all of table 't'
+  read all of table 't'"),
+        ("SELECT 1 FROM (SELECT * FROM t WHERE EXISTS (SELECT 1 FROM t) AND c > 1) u WHERE b = 'x'", "find rows of table 't' through 1 part of index 'i', and check the condition
+  run a subquery once
+    read all of table 't'"),
+        ("SELECT * FROM (SELECT a + 1 AS x, a AS y FROM t WHERE c > 1) u WHERE y = 5", "find rows of table 't' through 1 part of the key (a), and check the condition"),
+        ("WITH u AS (SELECT * FROM t) SELECT COUNT(*) FROM t LEFT JOIN u USING (a)", "summarize all rows
+  find what fits to each row, or, if that takes too long, use a hash table, and keep the rest of the first
+    read all of table 't'
+    find rows of table 't' through 1 part of the key (a)"),
+        ("SELECT 1 FROM t v LEFT JOIN (SELECT a + 1 AS x FROM t) u ON x = v.a", "join with a hash table, and keep the rest of the first
+  read all of table 't'
+  read all of table 't'"),
     ] {
         let plan = read(&mut db, &format!("EXPLAIN {sql}"));
         let lines = plan.iter().map(|row| match &row[..] {
@@ -2806,12 +2845,19 @@ fn queries_can_be_combined() {
         ),
         ("SELECT ((SELECT 1) + 1) * 2, ((SELECT 1 UNION SELECT 1))", &["4 1"]),
         ("SELECT ((SELECT 3) UNION SELECT 3)", &["3"]),
+        ("SELECT (((SELECT 1) UNION SELECT ABS(2) WHERE FALSE) UNION SELECT 1)", &["1"]),
         ("SELECT 1 WHERE 5 IN ((SELECT id FROM ships))", &["1"]),
         (
             "SELECT p.id, (SELECT SUM(x) FROM (SELECT p.id AS x UNION ALL SELECT 10) u) FROM ports p",
             &["1 11", "2 12", "3 13"],
         ),
         ("SELECT b, a FROM (SELECT 1, 2) x (a, b)", &["2 1"]),
+        // A query keeps its own rows out before the others around it use them.
+        (
+            "SELECT y, s.id FROM (SELECT 10 / (id - 1) AS y FROM ports WHERE id IN (SELECT 2)) u
+                 LEFT JOIN ships s ON s.id = u.y WHERE s.name IS NULL",
+            &["10 NULL"],
+        ),
         ("SELECT p.n, name FROM ports p (n) WHERE n = 1", &["1 Lisbon"]),
         // WITH gives names to queries.
         ("WITH a AS (SELECT 1 AS x), b AS (SELECT x + 1 AS y FROM a) SELECT * FROM a, b", &["1 2"]),

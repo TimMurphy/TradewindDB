@@ -79,11 +79,12 @@ pub struct Query {
 /// Checks a query against the catalog, and decides how to run it.
 pub fn plan(source: &mut Source, mut select: Select) -> Result<Query> {
     let tables = std::mem::take(&mut select.tables);
-    let (scope, mut tables) = order::bind(source, tables)?;
+    let mut bound = order::bind(source, tables)?;
+    let scope = std::mem::take(&mut bound.scope);
     let select = select.map(&mut |expr| nested::prepare(source, expr, &scope))?;
     let resolve = |name: &Name| scope.resolve(name);
     // With only one table, more can be done while it is read.
-    let table = match &tables[..] {
+    let table = match &bound.parts[..] {
         [
             Part {
                 input: Input::Table(table),
@@ -92,9 +93,6 @@ pub fn plan(source: &mut Source, mut select: Select) -> Result<Query> {
         ] => Some(table.clone()),
         _ => None,
     };
-    if table.is_some() {
-        tables.clear();
-    }
 
     let (mut columns, mut exprs, mut types) = (Vec::new(), Vec::new(), Vec::new());
     for item in select.items {
@@ -117,7 +115,17 @@ pub fn plan(source: &mut Source, mut select: Select) -> Result<Query> {
 
     let filter = select.filter;
     let filter = filter.map(|f| expr::bind_as(f, DataType::Boolean, "WHERE", &resolve));
-    let filter = filter.transpose()?.map(order::cheap_first);
+    let mut filter = filter
+        .transpose()?
+        .map(|filter| bound.place(filter))
+        .transpose()?;
+    if table.is_some() {
+        let mut terms = bound.take_filters();
+        bound.parts.clear();
+        terms.extend(filter);
+        filter = order::all(terms);
+    }
+    let filter = filter.map(order::cheap_first);
     let width = exprs.len();
     let order = plan_order(
         select.order,
@@ -144,6 +152,10 @@ pub fn plan(source: &mut Source, mut select: Select) -> Result<Query> {
         || exprs
             .iter()
             .any(|expr| expr::find_aggregate(expr).is_some());
+    if !has_groups {
+        let placed = exprs.into_iter().map(|expr| bound.place(expr));
+        exprs = placed.collect::<Result<_>>()?;
+    }
     let mut read = table.map(|table| Read::new(&table, filter.clone()));
     if let Some(read) = &mut read
         && let Some(keep) = keep
@@ -173,6 +185,12 @@ pub fn plan(source: &mut Source, mut select: Select) -> Result<Query> {
         let filter = group_filter
             .map(|filter| regroup(filter, &keys, &mut aggregates, &names))
             .transpose()?;
+        let keys = keys.into_iter().map(|key| bound.place(key));
+        let keys: Vec<_> = keys.collect::<Result<_>>()?;
+        for aggregate in &mut aggregates {
+            let operand = aggregate.operand.take().map(|operand| bound.place(operand));
+            aggregate.operand = operand.transpose()?;
+        }
         // The smallest and largest values are at the ends of an index.
         let ends = aggregates.iter().map(|aggregate| {
             let descending = match aggregate.function {
@@ -193,11 +211,11 @@ pub fn plan(source: &mut Source, mut select: Select) -> Result<Query> {
 
     let mut step: Box<dyn Step> = match read {
         Some(read) => Box::new(read),
-        None if tables.is_empty() => Box::new(Once {
+        None if bound.parts.is_empty() => Box::new(Once {
             filter,
             done: false,
         }),
-        None => order::join(source, tables, filter, &scope.types())?,
+        None => order::join(source, bound.parts, filter, &bound.types)?,
     };
     if let Some((groups, filter)) = groups {
         step = Box::new(Group {
@@ -216,7 +234,7 @@ pub fn plan(source: &mut Source, mut select: Select) -> Result<Query> {
     // Often the result is just the rows as they are read.
     let mut places = exprs.iter().enumerate();
     let is_same = !has_groups
-        && exprs.len() == scope.width()
+        && exprs.len() == bound.types.len()
         && places.all(|(place, expr)| matches!(expr, Expr::Column(index) if *index == place));
     let has_more = exprs.len() > width;
     let mut step = match is_same {

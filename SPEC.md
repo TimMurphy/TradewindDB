@@ -290,6 +290,7 @@ Queries can use several tables.
 - If there are up to 1,000 of them, or a single value, an index is used for a subquery without parameters, as if the values were in the statement.
 - Conditions with subqueries are checked after those without, if these can't fail.
 - A query in place of a table runs as a part of the other query. Its rows aren't stored first, unless a join has to read them several times.
+- If such a query only joins tables, has a condition and calculates small expressions, its tables become tables of the query around it. They can then be joined in any order, and a condition on its result can use an index. Queries of `WITH` are treated the same. This isn't done where it could make the query slower: next to other tables, for a query with a condition or calculation that can fail, which includes subqueries, and after the first table, for one with a `LEFT JOIN`. To the right of a `LEFT JOIN`, it is done only for a query that reads one table and calculates nothing. What isn't used of its result isn't calculated, so it can't fail either.
 
 ### Steps
 
@@ -297,7 +298,9 @@ Queries can use several tables.
 2. Joins through indexes and hash tables, and the order of tables. Done. With 200,000 rows on each side, a join takes about 0.3 s with a hash table, and looking up 1,000 rows takes 6 ms.
 3. Subqueries. Done.
 4. `UNION`, `INTERSECT`, `EXCEPT`, `WITH` and `INSERT ... SELECT`. Done. They use the hash tables of `DISTINCT` and of groups, or ones like these, which need little memory.
-5. Random queries compared with a simple model, and measurements.
+5. Random queries compared with a simple model, and measurements. Done. The model covers joins, subqueries, `WITH`, combined queries and the changes that use them. 180,000 random queries gave the same results.
+
+Measured on one Linux computer with an NVMe disk, with 200,000 rows in each table. `UNION` of two tables took 0.16 seconds, and `INTERSECT` and `EXCEPT` with two columns 0.23 seconds. Joining a table with the groups of another took 0.36 seconds. 20,000 runs of a subquery that finds rows with an index took 0.17 seconds. Finding a row by its key through a query in `FROM` took less than 0.1 milliseconds.
 
 ## Milestone 9
 
@@ -521,3 +524,4 @@ None at the moment.
 | 2027-01-01 | Joins use indexes and hash tables, and tables are joined in the order that seems best. |
 | 2027-01-01 | Added subqueries, as values, in `IN` and `EXISTS`, and in place of a table. |
 | 2027-01-01 | Added `UNION`, `INTERSECT`, `EXCEPT`, `WITH` and `INSERT ... SELECT`. |
+| 2027-01-01 | Plain queries in `FROM` become a part of the query around them. Milestone 8 is done. |

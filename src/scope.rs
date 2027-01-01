@@ -178,11 +178,6 @@ impl Scope {
         self.columns[place].data_type
     }
 
-    /// The types of all columns.
-    pub fn types(&self) -> Vec<ExprType> {
-        self.columns.iter().map(|column| column.data_type).collect()
-    }
-
     /// The places and names of the columns that `*` stands for, or `t.*`.
     pub fn all(&self, table: Option<&str>) -> Result<Vec<(usize, &str)>> {
         let places: Vec<usize> = match table {

@@ -583,8 +583,8 @@ impl<'a> Parser<'a> {
         if count == 0 || !is_with && !is_word(first, &["select"]) {
             return false;
         }
-        // The places after the end of each of the inner parentheses.
-        let (mut open, mut pos) = (count, first);
+        // Looks at what is after the end of each of the inner parentheses.
+        let (mut open, mut pos, mut still_open) = (count, first, count);
         while open > 1 {
             match token(pos) {
                 Some(Token::LeftParen) => open += 1,
@@ -592,9 +592,10 @@ impl<'a> Parser<'a> {
                     open -= 1;
                     let goes_on =
                         token(pos + 1) == Some(&Token::RightParen) || is_word(pos + 1, AFTER_QUERY);
-                    if open < count && !goes_on {
+                    if open < still_open && !goes_on {
                         return false;
                     }
+                    still_open = still_open.min(open);
                 }
                 None | Some(Token::End) => return false,
                 _ => {}
