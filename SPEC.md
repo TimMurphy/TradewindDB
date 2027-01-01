@@ -83,7 +83,7 @@ Rows can be changed and deleted.
 
 ## Milestone 4
 
-Many readers and writers can use a database at once, from threads of one program and from separate programs. This is decided, but not finished: until it is, the sections after this one describe how the files work now, with one `Database` at a time.
+Many readers and writers can use a database at once, from threads of one program and from separate programs. This works. What is left is to make commits share a sync, and to test it more; until then, the sections after this one describe how the files work now.
 
 ### Behavior
 
@@ -91,7 +91,7 @@ Many readers and writers can use a database at once, from threads of one program
 - A transaction sees a snapshot of the database from its `BEGIN`, plus its own changes. A statement outside a transaction has a snapshot of its own.
 - Transactions only conflict when they change the same row, or create tables with the same name. Two transactions can therefore each read what the other changes, and both commit. Inserted rows never conflict.
 - A transaction that changes a row that another open one has changed waits until that one ends. If it was committed, the waiting transaction fails with an error of its own, `Conflict`, and has to be run again. So does one that changes a row that was changed and committed since its snapshot.
-- Waiting has a time limit of 10 seconds, which a program can change or turn off. When transactions wait for each other in a circle, one of them fails at once.
+- Waiting has a time limit of 10 seconds for each statement, which a program can change or turn off. After it, the transaction fails with another error, `Timeout`. When transactions wait for each other in a circle, one of them fails at once.
 - A statement outside a transaction that conflicts is run again by the engine on a new snapshot, within the same time limit.
 - Databases on network drives aren't supported, because file locks are unreliable there.
 
@@ -102,15 +102,14 @@ Many readers and writers can use a database at once, from threads of one program
 - A log is only copied to the main file once every snapshot from before its last commit has ended. A transaction that stays open makes the other log grow, but doesn't hold up others.
 - Programs coordinate through files and the standard library's file locks, not through shared memory, so there is still no `unsafe`. The locks are on separate small files, because a lock covers a whole file, and on Windows also prevents reading and writing it. See "Lock folder".
 - Waiting commits share a sync, so several commits can be unfinished after a crash. What each frame in the log says about the last synced commit still tells damage from an unfinished commit.
-- A second `Database` can only open a file once all of this is in place, because changes could be lost before then.
 
 ### Steps
 
 1. Transactions hold rows, and replay them at commit. Done.
-2. The new log format, with two logs, reading of earlier states, and recovery. Done. Nothing reads an earlier state yet, because nobody else can commit.
+2. The new log format, with two logs, reading of earlier states, and recovery. Done.
 3. A simulated disk with several programs, locks, kills and repeatable random interleaving. Done.
-4. The lock folder, and opening, closing and cleaning up after a killed program. Done, but only the tests open a database more than once so far.
-5. Waiting for rows, detecting circles, and `Conflict`. From here on, a database can be opened more than once.
+4. The lock folder, and opening, closing and cleaning up after a killed program. Done.
+5. Waiting for rows, detecting circles, and `Conflict`. Done. From here on, a database can be opened more than once.
 6. Commits that share a sync.
 7. Stress tests with real processes on every platform.
 
@@ -149,6 +148,9 @@ Many readers and writers can use a database at once, from threads of one program
 - Commits take turns too. A session marks the log as busy before it writes to it, and tells the others about the commit once it is synced. If the next session to commit finds the log busy, the one before was killed, and its unfinished commit is removed.
 - A snapshot holds a shared lock that belongs to the log that commits go to at the time. A log can be copied to the main file once nobody holds its lock. Commits go on during that.
 - A log that has been copied is emptied before commits go to it again, and before the other log can be copied.
+- A session that changes rows gets a number, and two files: one that it keeps locked, and one with its transaction's claims, which are the rows that it has changed. Rows are claimed before they are changed, all those of a statement or none, and stay claimed until the transaction has ended and others can see what it committed. If the lock is free, the session was closed or killed, and its claims don't count.
+- A transaction that has to wait says for which other one. Before it does, it follows these entries, and fails if they lead back to itself. It looks again whether the rows are free after 1 millisecond, and then at growing intervals of up to 50.
+- Once a transaction has claimed a row, it compares it with the newest version, and fails if that is different from what its snapshot has. A new table claims its name in the same way.
 - If a sync fails, all sessions have to close the database before it can be used again.
 
 ## Recovery
@@ -166,7 +168,7 @@ Many readers and writers can use a database at once, from threads of one program
 - This relies on the drive writing each 512-byte sector completely or not at all.
 - A new database is written straight to the main file, with the header last.
 - On Unix, a database file with more than one hard link is refused, because each name would have a log of its own.
-- One `Database` at a time can have a file open. This is enforced with an exclusive file lock.
+- Any number of sessions can have a file open. Versions before this kept the file itself locked, and can't share it. The first session to open a database refuses it with an error of its own, `Locked`, if one of those has it open. They refuse a file of format version 4, but not the unreleased builds that already had that version, which must not be used at the same time.
 
 ## Open questions
 
@@ -192,3 +194,4 @@ Many readers and writers can use a database at once, from threads of one program
 | 2027-01-01 | Two logs, used in turn. Format version 4 and log version 2, to which files are upgraded when they are opened. |
 | 2027-01-01 | Added the lock folder, through which sessions coordinate. Opening a database now needs a writable directory. |
 | 2027-01-01 | Something else in place of the lock folder or its files is refused and left alone. Opening a database needs a little free disk space. |
+| 2027-01-01 | A database can be opened more than once. Transactions claim the rows that they change in files in the lock folder, wait for each other, and fail with `Conflict` or `Timeout`. |

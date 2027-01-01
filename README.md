@@ -42,6 +42,18 @@ let mut db = Database::open("ports.tradewind")?;
 let result = db.execute("SELECT name FROM ports WHERE depth > 10")?;
 ```
 
+## Several programs and threads
+
+Any number of programs can have a database open at once. So can threads of one program, if each calls `Database::open` for itself.
+
+- A transaction sees the database as it was at its `BEGIN`, plus its own changes. Reading never waits for anybody.
+- A transaction that changes a row waits while another open transaction has changed it, for up to 10 seconds. `Database::set_wait_limit` changes that. After it, the error is `Error::Timeout`.
+- If a row has been changed and committed by another since the `BEGIN`, changing it fails with `Error::Conflict`. So does one of the transactions that wait for each other in a circle. Use `ROLLBACK`, and run the whole transaction again.
+- A statement outside a transaction is run again automatically, so it doesn't fail with `Error::Conflict`.
+- Conflicts are only about changing the same row. If a transaction decides something by reading rows that it doesn't change, others may change those meanwhile.
+
+Don't do this on a network drive, because file locks are unreliable there.
+
 ## Supported SQL
 
 - `CREATE TABLE t (column TYPE [NOT NULL], ...)`, with the types `INTEGER`, `TEXT` and `BOOLEAN`
@@ -67,7 +79,7 @@ To back up a database, copy it while no program has it open and there are no log
 - A row can take up at most 1,000 bytes.
 - The changes of a transaction are held in memory until it ends.
 - A database file never gets smaller. The space of deleted rows is used again once a whole page is empty, or for changes to rows on the same page.
-- Only one program at a time can open a database file.
+- Commits are made one at a time, and each waits for the disk.
 - The file format can still change. Databases made by the first version have to be recreated. Later ones are upgraded when they are opened, and older versions can't open them after that.
 
 ## License

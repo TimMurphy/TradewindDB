@@ -103,6 +103,42 @@ impl Changes {
     }
 }
 
+/// Claims rows that a [`scan`] found, before the transaction changes them.
+/// Waits if another transaction has changed one, and fails if it was committed
+/// since the snapshot.
+pub fn claim(pager: &mut Pager, table: TableId, ids: &[RowId]) -> Result<()> {
+    // Nobody else can see the rows and tables that the transaction created.
+    let TableId::Stored(root) = table else {
+        return Ok(());
+    };
+    let stored = ids.iter().filter_map(|id| match id {
+        RowId::Stored(key) => Some(*key),
+        RowId::New(_) => None,
+    });
+    let new = pager.claim(root, &stored.collect::<Vec<_>>())?;
+    if new.is_empty() || !pager.look_for_changes()? {
+        return Ok(());
+    }
+    // From now on nobody else can change them, so one look is enough.
+    let result = check_unchanged(pager, root, &new);
+    pager.show_snapshot();
+    result
+}
+
+fn check_unchanged(pager: &mut Pager, root: PageNo, keys: &[u64]) -> Result<()> {
+    for &key in keys {
+        pager.show_snapshot();
+        let before = btree::get(pager, root, key)?.map(<[u8]>::to_vec);
+        pager.show_newest();
+        if btree::get(pager, root, key)? != before.as_deref() {
+            return Err(Error::Conflict(
+                "another transaction has changed the same row".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Adds rows to the end of a tree, giving each the next unused key.
 pub fn append<'r>(
     pager: &mut Pager,

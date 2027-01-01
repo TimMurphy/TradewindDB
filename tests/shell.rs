@@ -288,3 +288,36 @@ fn a_killed_shell_loses_nothing() {
         confirmed = found;
     }
 }
+
+#[test]
+fn a_program_waits_for_the_transaction_of_another() {
+    let file = TempFile::new("waits");
+    shell(&file.0, &format!("{CREATE}{}", insert(2)));
+    let mut first = Command::new(env!("CARGO_BIN_EXE_tradewind"))
+        .arg(&file.0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = first.stdin.take().unwrap();
+    let mut output = BufReader::new(first.stdout.take().unwrap()).lines();
+    input
+        .write_all(b"BEGIN; UPDATE t SET name = 'first';\n")
+        .unwrap();
+    output.next().unwrap().unwrap();
+    assert_eq!(output.next().unwrap().unwrap(), "Updated 2 rows.");
+
+    std::thread::scope(|scope| {
+        let script = "UPDATE t SET id = 7 WHERE id = 1; SELECT * FROM t;";
+        let second = scope.spawn(|| shell(&file.0, script));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(!second.is_finished());
+        input.write_all(b"COMMIT;\n").unwrap();
+        // It was run again, so it has both changes.
+        let (output, errors, success) = second.join().unwrap();
+        assert!(output.contains("0  | first\n7  | first\n"), "{output}");
+        assert!(success, "{errors}");
+    });
+    drop(input);
+    assert!(first.wait().unwrap().success());
+}

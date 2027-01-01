@@ -11,8 +11,10 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{BuildHasher, Hasher, RandomState};
+use std::time::Duration;
 
 use super::checksum::crc32c;
+use super::claims::Claims;
 use super::disk::{Disk, FileId, LOGS, Lock, LockKind};
 use super::node;
 use super::state::{LogState, LogStatus, State};
@@ -160,12 +162,16 @@ fn offset(page: PageNo) -> u64 {
 ///
 /// Sessions coordinate through the locks and the state in the lock folder.
 /// They take locks in this order: [`Lock::Gate`], [`Lock::Checkpoint`],
-/// [`Lock::Commit`]. Nobody waits for any other lock while holding these, so
-/// they can't wait for each other.
+/// [`Lock::Commit`], [`Lock::Claims`]. Nobody waits for any other lock while
+/// holding these, so they can't wait for each other. Waiting for a row isn't
+/// waiting for a lock, and is done without any of them.
 pub struct Pager {
     disk: Box<dyn Disk>,
     wal: Wal,
     checkpoint_size: u64,
+    /// The commit whose state is being read.
+    view: u64,
+    /// The header in that state, with any changes since.
     header: Header,
     /// Unchanged pages, by number and version. A version is the commit that
     /// wrote the page, or 0 if it is from the main file.
@@ -180,10 +186,20 @@ pub struct Pager {
     gate: bool,
     /// Whether this holds [`Lock::Commit`].
     writing: bool,
-    /// Which of [`Lock::Snapshots`] this holds, if any.
-    snapshot: Option<usize>,
+    snapshot: Option<Snapshot>,
+    claims: Claims,
+    /// When to give up waiting for a row.
+    deadline: Option<Duration>,
     /// Whether there is nothing to do any more when this is dropped.
     closed: bool,
+}
+
+/// What a transaction sees.
+struct Snapshot {
+    /// Which of [`Lock::Snapshots`] this holds.
+    log: usize,
+    commit: u64,
+    header: Header,
 }
 
 impl Pager {
@@ -204,6 +220,7 @@ impl Pager {
             disk,
             wal: Wal::new(),
             checkpoint_size: CHECKPOINT_SIZE,
+            view: 0,
             header: Header::default(),
             clean: HashMap::new(),
             dirty: BTreeMap::new(),
@@ -212,13 +229,23 @@ impl Pager {
             gate: true,
             writing: false,
             snapshot: None,
+            claims: Claims::default(),
+            deadline: None,
             // Until the database has been recovered, or somebody else turns
             // out to have it open, the state file can't be trusted. Closing
             // the database would rely on it, and could lose commits.
             closed: true,
         };
         if pager.disk.try_lock(Lock::Open, LockKind::Exclusive)? {
-            if let Err(e) = pager.recover() {
+            // An older version may have it open. It doesn't know about the lock
+            // folder, and keeps the main file locked.
+            let result = match pager.disk.try_lock(Lock::Main, LockKind::Exclusive) {
+                Ok(true) => pager.recover(),
+                Ok(false) => Err(Error::Locked),
+                Err(e) => Err(e.into()),
+            };
+            pager.disk.unlock(Lock::Main);
+            if let Err(e) = result {
                 pager.disk.remove_folder();
                 return Err(e);
             }
@@ -307,12 +334,24 @@ impl Pager {
             // current at a moment when the lock is already held.
             let current = self.read_state()?.current;
             self.disk.lock(Lock::Snapshots(current), LockKind::Shared)?;
-            self.snapshot = Some(current);
+            self.snapshot = Some(Snapshot {
+                log: current,
+                commit: 0,
+                header: Header::default(),
+            });
             let result = self
                 .read_state()
                 .and_then(|state| Ok(state.current == current && self.refresh(state)?));
             match result {
-                Ok(true) => return Ok(()),
+                Ok(true) => {
+                    self.show_newest();
+                    self.snapshot = Some(Snapshot {
+                        log: current,
+                        commit: self.view,
+                        header: self.header,
+                    });
+                    return Ok(());
+                }
                 Ok(false) => self.end(),
                 Err(e) => {
                     self.end();
@@ -322,10 +361,64 @@ impl Pager {
         }
     }
 
-    /// Gives up the snapshot, if there is one.
+    /// Gives up the snapshot, if there is one, and all claims to rows.
     pub fn end(&mut self) {
-        if let Some(log) = self.snapshot.take() {
-            self.disk.unlock(Lock::Snapshots(log));
+        if let Some(snapshot) = self.snapshot.take() {
+            self.disk.unlock(Lock::Snapshots(snapshot.log));
+        }
+        self.claims.release(self.disk.as_mut());
+    }
+
+    /// Sets how long [`Pager::claim`] may wait, in total, from now on.
+    pub fn set_wait(&mut self, limit: Option<Duration>) {
+        let now = self.disk.now();
+        self.deadline = limit.and_then(|limit| now.checked_add(limit));
+    }
+
+    /// Whether the time set by [`Pager::set_wait`] is over.
+    pub fn waited_too_long(&mut self) -> bool {
+        let now = self.disk.now();
+        self.deadline.is_some_and(|deadline| now >= deadline)
+    }
+
+    /// Keeps other transactions from changing rows of the table with this root
+    /// page, until [`Pager::end`]. Waits while any of them have changed one.
+    /// Returns the keys that weren't claimed already. These may have been
+    /// changed since the snapshot, which the caller has to check.
+    pub fn claim(&mut self, table: PageNo, keys: &[u64]) -> Result<Vec<u64>> {
+        self.claims
+            .claim(self.disk.as_mut(), table, keys, self.deadline)
+    }
+
+    /// Finds out whether anything was committed since the snapshot. If so,
+    /// [`Pager::show_newest`] and [`Pager::show_snapshot`] then choose which
+    /// of the two to read.
+    pub fn look_for_changes(&mut self) -> Result<bool> {
+        let Some(commit) = self.snapshot.as_ref().map(|snapshot| snapshot.commit) else {
+            return Ok(false);
+        };
+        loop {
+            let state = self.read_state()?;
+            // The snapshot's lock protects the newest state too: the log that
+            // has it can't be copied before the one that the lock is for.
+            if self.refresh(state)? {
+                return Ok(self.wal.last_commit() != commit);
+            }
+        }
+    }
+
+    pub fn show_newest(&mut self) {
+        let state = self.wal.state();
+        self.view = state.last_commit;
+        if self.dirty.is_empty() {
+            self.header = state.header;
+        }
+    }
+
+    pub fn show_snapshot(&mut self) {
+        if let Some(snapshot) = &self.snapshot {
+            self.view = snapshot.commit;
+            self.header = snapshot.header;
         }
     }
 
@@ -348,7 +441,7 @@ impl Pager {
     }
 
     /// Catches up with other sessions. Returns whether the state was still up
-    /// to date.
+    /// to date. What is being read stays the same.
     fn refresh(&mut self, state: State) -> Result<bool> {
         if state.failed {
             self.failed = true;
@@ -378,11 +471,10 @@ impl Pager {
             }
             MainFile::Changed => self.clean.retain(|&(_, version), _| version != 0),
         }
-        if self.dirty.is_empty() {
-            self.header = state.header;
-        } else {
-            debug_assert_eq!(before, state.last_commit, "changes to an old version");
-        }
+        debug_assert!(
+            self.dirty.is_empty() || before == state.last_commit,
+            "changes to an old version"
+        );
         Ok(true)
     }
 
@@ -423,6 +515,7 @@ impl Pager {
             let result = self.wal.clean_up(self.disk.as_mut());
             result.map_err(|e| self.append_failed(e))?;
         }
+        self.show_newest();
         Ok(())
     }
 
@@ -493,10 +586,9 @@ impl Pager {
         if self.dirty.contains_key(&no) {
             return Ok(&self.dirty[&no]);
         }
-        let last = self.wal.last_commit();
-        let key = (no, self.wal.version(no, last));
+        let key = (no, self.wal.version(no, self.view));
         if !self.clean.contains_key(&key) {
-            let page = self.read(no, last)?;
+            let page = self.read(no, self.view)?;
             self.cache(key, page);
         }
         Ok(&self.clean[&key])
@@ -506,10 +598,10 @@ impl Pager {
     pub fn page_mut(&mut self, no: PageNo) -> Result<&mut Page> {
         self.check_number(no)?;
         if !self.dirty.contains_key(&no) {
-            let last = self.wal.last_commit();
-            let page = match self.clean.remove(&(no, self.wal.version(no, last))) {
+            let version = self.wal.version(no, self.view);
+            let page = match self.clean.remove(&(no, version)) {
                 Some(page) => page,
-                None => self.read(no, last)?,
+                None => self.read(no, self.view)?,
             };
             self.dirty.insert(no, page);
         }
@@ -571,8 +663,9 @@ impl Pager {
         for (no, page) in std::mem::take(&mut self.dirty) {
             self.cache((no, self.wal.version(no, last)), page);
         }
-        self.end();
+        self.show_newest();
         self.stop_writing();
+        self.end();
         // The commit is safe in the log whether or not this works. If it
         // doesn't, the next commit tries again.
         let _ = self.checkpoint(self.checkpoint_size);
@@ -583,10 +676,10 @@ impl Pager {
     pub fn rollback(&mut self) {
         self.dirty.clear();
         if !self.new {
-            self.header = self.wal.state().header;
+            self.show_newest();
         }
-        self.end();
         self.stop_writing();
+        self.end();
     }
 
     fn check_number(&self, no: PageNo) -> Result<()> {
@@ -708,6 +801,7 @@ impl Pager {
         if !self.refresh(state)? {
             return Ok(false);
         }
+        self.show_newest();
         if self.wal.older().is_none() {
             self.start_writing()?;
             let switched = self.switch_logs(limit);

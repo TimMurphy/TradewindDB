@@ -1,6 +1,7 @@
 //! Tests of the engine through its public API.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use tradewinddb::{Database, Error, QueryResult, Value};
 
@@ -371,11 +372,15 @@ fn data_survives_reopening() {
 }
 
 #[test]
-fn a_second_open_is_refused() {
+fn a_database_that_an_older_version_has_open_is_refused() {
     let file = TempFile::new("lock");
-    let db = sample(&file);
+    drop(sample(&file));
+    // That version keeps the file itself locked.
+    let older = std::fs::File::open(&file).unwrap();
+    older.lock().unwrap();
     assert!(matches!(Database::open(&file), Err(Error::Locked)));
-    drop(db);
+    assert!(!file.lock_folder().exists());
+    drop(older);
     file.open();
 }
 
@@ -773,4 +778,58 @@ fn an_unreadable_directory_is_reported() {
     std::fs::set_permissions(&directory, PermissionsExt::from_mode(0o700)).unwrap();
     drop(file);
     std::fs::remove_dir(&directory).unwrap();
+}
+
+/// Threads add to the same number. There is no arithmetic yet, so each has to
+/// read it first, and run its transaction again if another was faster.
+#[test]
+fn threads_can_change_the_same_row() {
+    const THREADS: i64 = 4;
+    const TIMES: i64 = 25;
+    let file = TempFile::new("threads");
+    let mut db = file.open();
+    db.execute("CREATE TABLE t (n INTEGER)").unwrap();
+    db.execute("INSERT INTO t VALUES (0)").unwrap();
+    let add = |db: &mut Database| {
+        db.execute("BEGIN")?;
+        let found = rows(db, "SELECT n FROM t");
+        let [Value::Integer(n)] = found[0][..] else {
+            panic!("{found:?}");
+        };
+        db.execute(&format!("UPDATE t SET n = {}", n + 1))?;
+        db.execute("COMMIT")
+    };
+    std::thread::scope(|scope| {
+        for _ in 0..THREADS {
+            scope.spawn(|| {
+                let mut db = file.open();
+                for _ in 0..TIMES {
+                    while let Err(e) = add(&mut db) {
+                        assert!(matches!(e, Error::Conflict(_)), "{e}");
+                        db.execute("ROLLBACK").unwrap();
+                    }
+                }
+            });
+        }
+    });
+    assert_eq!(rows(&mut db, "SELECT n FROM t"), [[int(THREADS * TIMES)]]);
+    drop(db);
+    assert!(!file.lock_folder().exists());
+}
+
+#[test]
+fn waiting_for_a_row_can_be_limited() {
+    let file = TempFile::new("limit");
+    let mut one = sample(&file);
+    let mut two = file.open();
+    one.execute("BEGIN").unwrap();
+    one.execute("DELETE FROM t WHERE id = 1").unwrap();
+    two.set_wait_limit(Some(Duration::from_millis(30)));
+    let start = std::time::Instant::now();
+    let result = two.execute("UPDATE t SET ok = NULL");
+    assert!(matches!(result, Err(Error::Timeout)), "{result:?}");
+    assert!(start.elapsed() >= Duration::from_millis(30));
+    drop(one);
+    let result = two.execute("UPDATE t SET ok = NULL");
+    assert_eq!(result.unwrap(), QueryResult::Updated(4));
 }
