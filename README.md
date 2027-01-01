@@ -62,7 +62,7 @@ Each open `Database` uses about a dozen files, which counts towards the system's
 - `CREATE [UNIQUE] INDEX name ON t (column, ...)`, also for a table that has rows. Others can read and change the table meanwhile. This can't be part of a transaction. With `UNIQUE`, it fails if two rows have the same values, unless one of these is `NULL`.
 - `DROP INDEX name`. The indexes of keys have no name, and stay.
 - `INSERT INTO t [(columns)] VALUES (...), (...)`
-- `SELECT expression [[AS] name], ... [FROM t] [WHERE condition]`, where `*` stands for all columns
+- `SELECT [DISTINCT] expression [[AS] name], ... [FROM t] [WHERE condition] [ORDER BY expression [DESC], ...] [LIMIT number] [OFFSET number]`, where `*` stands for all columns
 - `UPDATE t SET column = value, ... [WHERE condition]`
 - `DELETE FROM t [WHERE condition]`
 - `BEGIN`, `COMMIT` and `ROLLBACK`. Any error during a transaction undoes it, and only `ROLLBACK` is accepted after that.
@@ -81,7 +81,7 @@ Expressions can use:
 
 `SELECT`, `UPDATE` and `DELETE` only read the rows that they need if the condition compares the first columns of a key or an index with constants. With an index on `(port, berth)`, that is the case for `port = 'Lisbon'`, and for `port = 'Lisbon' AND berth > 3`, but not for `berth > 3`. Comparisons can be joined by `AND` with any other conditions, but not by `OR`. Otherwise, the whole table is read.
 
-The order of the rows in a result isn't specified.
+Without `ORDER BY`, the order of the rows in a result isn't specified. `NULL` comes first when sorting, or last with `DESC`.
 
 ## Files
 

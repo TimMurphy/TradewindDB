@@ -181,14 +181,15 @@ Queries on one table can calculate, sort, limit and summarize.
 ### SQL
 
 - `SELECT [DISTINCT] expr [[AS] name], ... FROM t [WHERE expr] [GROUP BY expr, ...] [HAVING expr] [ORDER BY expr [ASC | DESC], ...] [LIMIT n [OFFSET n]]`. A column of the result without a name of its own is called by its expression, as it is written. `*` can be listed along with others. Without `FROM`, the result is calculated once.
+- `LIMIT` and `OFFSET` are numbers that don't depend on a row. They can be in any order, and `NULL` is the same as leaving them out.
 - Arithmetic on integers: `+`, `-`, `*`, `/` and `%`. Division drops the remainder. A result that doesn't fit in 64 bits and a division by zero fail with an error of their own, `Arithmetic`. Arithmetic with `NULL` gives `NULL`.
 - `||` joins texts. `LENGTH`, `LOWER`, `UPPER`, `SUBSTR`, `ABS` and `COALESCE` are the first functions. `LOWER` and `UPPER` only change ASCII letters. Lengths and places in a text count characters, and the first has the number 1.
 - `[NOT] IN (expr, ...)`, `[NOT] BETWEEN`, `[NOT] LIKE` with `%` and `_`, and `CASE`. `LIKE` is case-sensitive. `ESCAPE` names a character that makes the next one in the pattern stand for itself. There is none by default.
 - Aggregates: `COUNT(*)`, and `COUNT`, `SUM`, `MIN` and `MAX` of an expression, each optionally with `DISTINCT`. They leave out `NULL`. Without `GROUP BY`, they give one row, even for no rows at all. Then `COUNT` is 0 and the others are `NULL`. `AVG` comes with the types of milestone 9.
 - A column outside an aggregate has to be in the `GROUP BY`. `NULL`s make one group, and count as the same for `DISTINCT`.
-- `ORDER BY` can use names and numbers of result columns, and columns that aren't in the result. With `GROUP BY`, the same rule applies to these as to the result, and with `DISTINCT`, only expressions of the result can be used. `NULL` comes first, or last with `DESC`, which is the order of the indexes.
+- `ORDER BY` can use names and numbers of result columns, and columns that aren't in the result. A name by itself means the column of the result, if there is one. With `GROUP BY`, the same rule applies to these as to the result, and with `DISTINCT`, only expressions of the result can be used. `NULL` comes first, or last with `DESC`, which is the order of the indexes.
 - These expressions also work in `UPDATE`, `DELETE` and the values of an `INSERT`, except for aggregates.
-- As few new words as possible are reserved, because that breaks tables that use them as names. `CASE` is one.
+- As few new words as possible are reserved, because that breaks tables that use them as names. `CASE` and `DISTINCT` are the first. Words that start the next part of a query, such as `ORDER`, can't be the name of a result's column without `AS`.
 
 ### Running queries
 
@@ -202,7 +203,7 @@ Queries on one table can calculate, sort, limit and summarize.
 ### Steps
 
 1. The chain of steps, arithmetic, functions and names for result columns. Done.
-2. `ORDER BY`, `LIMIT`, `OFFSET` and `DISTINCT`.
+2. `ORDER BY`, `LIMIT`, `OFFSET` and `DISTINCT`. Done.
 3. Aggregates, `GROUP BY` and `HAVING`.
 4. Temporary files.
 5. Indexes for sorting, `IN`, `IS NULL` and `OR`.
@@ -465,3 +466,4 @@ None at the moment.
 | 2027-01-01 | Settled the open questions: temporary files for large sorts, exact decimal numbers in milestone 9, UTC only, `GENERATED ... AS IDENTITY`, a new format version whenever one is needed, no stronger isolation before 1.0, and the release as `tradewinddb` for the current stable Rust. |
 | 2027-01-01 | Confirmed milestones 6 to 12. |
 | 2027-01-01 | Added arithmetic, functions, `CASE`, `IN`, `BETWEEN`, `LIKE`, names for result columns, and `SELECT` without a table. |
+| 2027-01-01 | Added `ORDER BY`, `LIMIT`, `OFFSET` and `DISTINCT`. |

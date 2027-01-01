@@ -1,5 +1,6 @@
 use super::ast::{
-    Column, Command, CompareOp, Expr, Function, Item, Operator, Select, Statement, UniqueKey,
+    Column, Command, CompareOp, Expr, Function, Item, Operator, OrderBy, Select, Statement,
+    UniqueKey,
 };
 use super::lexer::{Token, syntax_error, tokenize};
 use crate::error::Result;
@@ -11,9 +12,13 @@ const MAX_DEPTH: usize = 100;
 
 /// Words that can't be used as the name of a table or column.
 const RESERVED: &[&str] = &[
-    "and", "case", "create", "false", "from", "insert", "into", "is", "not", "null", "or",
-    "select", "table", "true", "values", "where",
+    "and", "case", "create", "distinct", "false", "from", "insert", "into", "is", "not", "null",
+    "or", "select", "table", "true", "values", "where",
 ];
+
+/// Words that go on after an expression in a `SELECT`, and so can only be the name
+/// of a column of the result after `AS`.
+const CLAUSES: &[&str] = &["limit", "offset", "order", "where"];
 
 /// Parses exactly one command, which may end with a semicolon.
 pub fn parse(sql: &str) -> Result<Command> {
@@ -154,7 +159,8 @@ impl Parser<'_> {
         } else if self.accept_word("insert") {
             self.insert()
         } else if self.accept_word("select") {
-            self.select().map(Statement::Select)
+            self.select()
+                .map(|select| Statement::Select(Box::new(select)))
         } else if self.accept_word("update") {
             self.update()
         } else if self.accept_word("delete") {
@@ -264,22 +270,50 @@ impl Parser<'_> {
     }
 
     fn select(&mut self) -> Result<Select> {
+        let distinct = self.accept_word("distinct");
         let items = self.list(Self::item)?;
         let table = match self.accept_word("from") {
             true => Some(self.identifier("a table name")?),
             false => {
                 // More likely a mistake in FROM than in what can follow here.
-                if matches!(self.peek(), Token::Word(w) if w != "where") {
+                if matches!(self.peek(), Token::Word(w) if !CLAUSES.contains(&&w[..])) {
                     return Err(self.expected("FROM"));
                 }
                 None
             }
         };
         let filter = self.filter()?;
+        let mut order = Vec::new();
+        if self.accept_word("order") {
+            self.expect_word("by")?;
+            order = self.list(|p| {
+                let expr = p.expr()?;
+                let descending = p.accept_word("desc");
+                if !descending {
+                    p.accept_word("asc");
+                }
+                Ok(OrderBy { expr, descending })
+            })?;
+        }
+        // These two can be the other way round.
+        let (mut limit, mut offset) = (None, None);
+        loop {
+            if limit.is_none() && self.accept_word("limit") {
+                limit = Some(self.expr()?);
+            } else if offset.is_none() && self.accept_word("offset") {
+                offset = Some(self.expr()?);
+            } else {
+                break;
+            }
+        }
         Ok(Select {
+            distinct,
             items,
             table,
             filter,
+            order,
+            limit,
+            offset,
         })
     }
 
@@ -291,7 +325,8 @@ impl Parser<'_> {
         let expr = self.expr()?;
         let end = self.pos;
         let has_as = self.accept_word("as");
-        let is_name = matches!(self.peek(), Token::Word(w) if !RESERVED.contains(&w.as_str()));
+        let is_name = matches!(self.peek(), Token::Word(w)
+            if !RESERVED.contains(&w.as_str()) && !CLAUSES.contains(&w.as_str()));
         let name = if has_as || is_name {
             self.identifier("a name for the column")?
         } else if let Expr::Column(name) = &expr {
@@ -631,9 +666,7 @@ mod tests {
 
     fn filter(condition: &str) -> Expr {
         match parse(&format!("SELECT * FROM t WHERE {condition}")).unwrap() {
-            Statement::Select(Select {
-                filter: Some(f), ..
-            }) => f,
+            Statement::Select(select) => select.filter.unwrap(),
             other => panic!("{other:?}"),
         }
     }
@@ -811,14 +844,45 @@ mod tests {
     fn select() {
         assert_eq!(
             parse("SELECT a, b FROM t").unwrap(),
-            Statement::Select(Select {
+            Statement::Select(Box::new(Select {
+                distinct: false,
                 items: vec![
                     Item::Expr(col("a"), "a".into()),
                     Item::Expr(col("b"), "b".into()),
                 ],
                 table: Some("t".into()),
                 filter: None,
-            })
+                order: vec![],
+                limit: None,
+                offset: None,
+            }))
+        );
+        let order = |name: &str, descending| OrderBy {
+            expr: col(name),
+            descending,
+        };
+        assert_eq!(
+            parse(
+                "SELECT DISTINCT order FROM t ORDER BY order DESC, by ASC, desc OFFSET 1 LIMIT 2"
+            )
+            .unwrap(),
+            Statement::Select(Box::new(Select {
+                distinct: true,
+                items: vec![Item::Expr(col("order"), "order".into())],
+                table: Some("t".into()),
+                filter: None,
+                order: vec![
+                    order("order", true),
+                    order("by", false),
+                    order("desc", false)
+                ],
+                limit: Some(int(2)),
+                offset: Some(int(1)),
+            }))
+        );
+        assert_eq!(
+            error("SELECT a FROM t LIMIT 1 LIMIT 2").0,
+            "expected the end of the statement, found 'limit'"
         );
     }
 
@@ -826,14 +890,14 @@ mod tests {
     fn columns_of_the_result_have_names() {
         let names = |list: &str| -> Vec<String> {
             let sql = format!("SELECT {list} FROM t");
-            let Statement::Select(Select { items, .. }) = parse(&sql).unwrap() else {
+            let Statement::Select(select) = parse(&sql).unwrap() else {
                 unreachable!()
             };
             let name = |item| match item {
                 Item::All => "*".to_string(),
                 Item::Expr(_, name) => name,
             };
-            items.into_iter().map(name).collect()
+            select.items.into_iter().map(name).collect()
         };
         assert_eq!(
             names("*, A, a AS B, a c, 1 of, 1 As end"),
