@@ -102,6 +102,9 @@ pub struct UniqueKey {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expr<C = String> {
     Literal(Value),
+    /// The place, from 0, of a value that the program gives along with the SQL.
+    /// It is a literal by the time the names are resolved.
+    Parameter(usize),
     Column(C),
     Negate(Box<Expr<C>>),
     Not(Box<Expr<C>>),
@@ -156,7 +159,7 @@ impl<C> Expr<C> {
     /// Calls `visit` with each direct operand, in the order of the statement.
     pub fn for_each_child<'e>(&'e self, visit: &mut dyn FnMut(&'e Expr<C>)) {
         match self {
-            Expr::Literal(_) | Expr::Column(_) => {}
+            Expr::Literal(_) | Expr::Parameter(_) | Expr::Column(_) => {}
             Expr::Negate(operand) | Expr::Not(operand) | Expr::IsNull { operand, .. } => {
                 visit(operand);
             }
@@ -221,6 +224,7 @@ impl<C> Expr<C> {
     ) -> Result<Expr<D>> {
         match self {
             Expr::Literal(value) => Ok(Expr::Literal(value)),
+            Expr::Parameter(index) => Ok(Expr::Parameter(index)),
             Expr::Column(name) => column(name).map(Expr::Column),
             Expr::Negate(operand) => map_box(operand, map).map(Expr::Negate),
             Expr::Not(operand) => map_box(operand, map).map(Expr::Not),

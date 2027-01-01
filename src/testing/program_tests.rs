@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::changes::tests::{check_indexes, try_check_indexes};
-use crate::sql::{ast::Command, parse};
+use crate::sql::{ast::Command, parse_command};
 use crate::storage::disk::{Disk, FileId, Lock, LockKind};
 use crate::testing::Random;
 use crate::testing::interleave::interleave;
@@ -662,7 +662,7 @@ fn keys_stay_unique_when_programs_use_them_at_the_same_time() {
 
 /// Creates an index, without adding any rows to it yet.
 pub fn begin_build(db: &mut Database, sql: &str) {
-    let Ok(Command::Statement(statement)) = parse(sql) else {
+    let Ok(Command::Statement(statement)) = parse_command(sql) else {
         panic!("{sql}");
     };
     db.build_rows = 2;

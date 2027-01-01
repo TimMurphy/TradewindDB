@@ -2,7 +2,7 @@ use super::ast::{
     Aggregate, Column, Command, CompareOp, Expr, Function, Item, Operator, OrderBy, Select,
     Statement, Summary, UniqueKey,
 };
-use super::lexer::{Token, syntax_error, tokenize};
+use super::lexer::{MAX_PARAMETERS, Token, syntax_error, tokenize};
 use crate::error::Result;
 use crate::value::{DataType, Value};
 
@@ -20,20 +20,29 @@ const RESERVED: &[&str] = &[
 /// of a column of the result after `AS`.
 const CLAUSES: &[&str] = &["group", "having", "limit", "offset", "order", "where"];
 
-/// Parses exactly one command, which may end with a semicolon.
-pub fn parse(sql: &str) -> Result<Command> {
+/// Parses exactly one command, which may end with a semicolon. Also returns how
+/// many parameters it has.
+pub fn parse(sql: &str) -> Result<(Command, usize)> {
     let mut parser = Parser {
         sql,
         tokens: tokenize(sql)?,
         pos: 0,
         depth: 0,
+        parameters: 0,
+        numbered: None,
     };
     let command = parser.command()?;
     parser.accept(&Token::Semicolon);
     if *parser.peek() != Token::End {
         return Err(parser.expected("the end of the statement"));
     }
-    Ok(command)
+    Ok((command, parser.parameters))
+}
+
+/// Like [`parse`], for tests without parameters.
+#[cfg(test)]
+pub fn parse_command(sql: &str) -> Result<Command> {
+    parse(sql).map(|(command, _)| command)
 }
 
 struct Parser<'a> {
@@ -42,6 +51,10 @@ struct Parser<'a> {
     tokens: Vec<(Token, usize)>,
     pos: usize,
     depth: usize,
+    /// How many values the program has to give, as far as is known.
+    parameters: usize,
+    /// Whether the parameters have numbers, once there is one.
+    numbered: Option<bool>,
 }
 
 impl Parser<'_> {
@@ -286,7 +299,7 @@ impl Parser<'_> {
         let mut group = Vec::new();
         if self.accept_word("group") {
             self.expect_word("by")?;
-            group = self.list(Self::expr)?;
+            group = self.list(|p| p.key("GROUP BY"))?;
         }
         let group_filter = match self.accept_word("having") {
             true => Some(self.expr()?),
@@ -296,7 +309,7 @@ impl Parser<'_> {
         if self.accept_word("order") {
             self.expect_word("by")?;
             order = self.list(|p| {
-                let expr = p.expr()?;
+                let expr = p.key("ORDER BY")?;
                 let descending = p.accept_word("desc");
                 if !descending {
                     p.accept_word("asc");
@@ -326,6 +339,21 @@ impl Parser<'_> {
             limit,
             offset,
         })
+    }
+
+    /// Parses one of the things that a result is sorted or grouped by. A
+    /// parameter would be the same for every row, so it can only be a mistake:
+    /// it can't stand for a column.
+    fn key(&mut self, clause: &str) -> Result<Expr> {
+        let start = self.pos;
+        let expr = self.expr()?;
+        if let Expr::Parameter(_) = expr {
+            self.pos = start;
+            return Err(self.error(format!(
+                "a parameter in {clause} can't stand for a column or its number"
+            )));
+        }
+        Ok(expr)
     }
 
     fn item(&mut self) -> Result<Item> {
@@ -360,6 +388,10 @@ impl Parser<'_> {
                 Token::Text(text) => text.len() + text.matches('\'').count() + 2,
                 Token::Word(word) => word.len(),
                 Token::Integer(_) => token.bytes().take_while(u8::is_ascii_digit).count(),
+                Token::Parameter(_) => {
+                    let digits = token.bytes().skip(1).take_while(u8::is_ascii_digit);
+                    1 + digits.count()
+                }
                 other => other.to_string().len() - 2,
             };
             text.push_str(&token[..length]);
@@ -602,10 +634,29 @@ impl Parser<'_> {
             Token::Word(_) if self.tokens[self.pos + 1].0 == Token::LeftParen => {
                 return self.call();
             }
+            Token::Parameter(number) => {
+                let number = *number;
+                return self.parameter(number);
+            }
             _ => return self.identifier("an expression").map(Expr::Column),
         };
         self.advance();
         Ok(Expr::Literal(value))
+    }
+
+    fn parameter(&mut self, number: Option<usize>) -> Result<Expr> {
+        if *self.numbered.get_or_insert(number.is_some()) != number.is_some() {
+            return Err(self.error("either all parameters have numbers or none"));
+        }
+        let number = number.unwrap_or(self.parameters + 1);
+        if number > MAX_PARAMETERS {
+            return Err(self.error(format!(
+                "a statement can have up to {MAX_PARAMETERS} parameters"
+            )));
+        }
+        self.parameters = self.parameters.max(number);
+        self.advance();
+        Ok(Expr::Parameter(number - 1))
     }
 
     fn call(&mut self) -> Result<Expr> {
@@ -677,7 +728,7 @@ mod tests {
     use crate::Error;
 
     fn parse(sql: &str) -> Result<Statement> {
-        match super::parse(sql)? {
+        match super::parse_command(sql)? {
             Command::Statement(statement) => Ok(statement),
             other => panic!("{other:?}"),
         }
@@ -1058,9 +1109,9 @@ mod tests {
             ("ROLLBACK TRANSACTION", Command::Rollback),
         ];
         for (sql, command) in cases {
-            assert_eq!(super::parse(sql).unwrap(), command, "{sql}");
+            assert_eq!(super::parse_command(sql).unwrap(), command, "{sql}");
         }
-        assert!(super::parse("BEGIN COMMIT").is_err());
+        assert!(super::parse_command("BEGIN COMMIT").is_err());
         // These words can still be names.
         parse("CREATE TABLE begin (commit TEXT, transaction INTEGER)").unwrap();
     }
@@ -1173,5 +1224,78 @@ mod tests {
             Expr::Or(terms) => assert_eq!(terms.len(), 100_000),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn parameters() {
+        let count = |sql: &str| super::parse(sql).unwrap().1;
+        assert_eq!(count("SELECT a FROM t WHERE b = '?' -- ?"), 0);
+        assert_eq!(count("INSERT INTO t VALUES (?, ?), (?, 1)"), 3);
+        assert_eq!(count("SELECT ?2 + ?1 + ?2"), 2);
+        assert_eq!(count("SELECT ?7"), 7);
+        assert_eq!(count("SELECT ?65535"), 65_535);
+        assert_eq!(
+            filter("a=? AND ?=b"),
+            Expr::And(vec![
+                eq(col("a"), Expr::Parameter(0)),
+                eq(Expr::Parameter(1), col("b")),
+            ])
+        );
+        assert_eq!(filter("a = ?02"), eq(col("a"), Expr::Parameter(1)));
+
+        for (sql, message, column) in [
+            (
+                "SELECT ?, ?1",
+                "either all parameters have numbers or none",
+                11,
+            ),
+            (
+                "SELECT ?1, ?",
+                "either all parameters have numbers or none",
+                12,
+            ),
+            (
+                "SELECT ?0",
+                "a parameter is '?', or '?1' to '?65535', but found '?0'",
+                8,
+            ),
+            (
+                "SELECT ?65536",
+                "a parameter is '?', or '?1' to '?65535', but found '?65536'",
+                8,
+            ),
+            (
+                "SELECT ?name",
+                "a parameter is '?', or '?1' to '?65535', but found '?name'",
+                8,
+            ),
+            (
+                "SELECT a FROM t ORDER BY a, (?) DESC",
+                "a parameter in ORDER BY can't stand for a column or its number",
+                29,
+            ),
+            (
+                "SELECT 1 FROM t GROUP BY ?",
+                "a parameter in GROUP BY can't stand for a column or its number",
+                26,
+            ),
+            (
+                "SELECT a FROM t WHERE a=?AND b",
+                "a parameter is '?', or '?1' to '?65535', but found '?AND'",
+                25,
+            ),
+            ("SELECT a FROM ?", "expected a table name, found '?'", 15),
+            (
+                "SELECT 1 ?2",
+                "expected the end of the statement, found '?2'",
+                10,
+            ),
+        ] {
+            assert_eq!(error(sql), (message.into(), 1, column), "{sql}");
+        }
+
+        let many = |count: usize| format!("SELECT 1 IN ({}?)", "?, ".repeat(count - 1));
+        assert_eq!(count(&many(65_535)), 65_535);
+        assert!(error(&many(65_536)).0.contains("up to 65535 parameters"));
     }
 }
