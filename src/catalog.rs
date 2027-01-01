@@ -47,14 +47,14 @@ impl Catalog {
     /// Reads the catalog, or creates it in a new database.
     pub fn load(pager: &mut Pager) -> Result<Catalog> {
         if pager.catalog_root() == 0 {
-            let root = btree::create(pager)?;
+            let root = btree::create::<u64>(pager)?;
             pager.set_catalog_root(root);
             pager.commit()?;
         }
 
         let mut tables = Vec::new();
         let root = pager.catalog_root();
-        let mut cursor = Cursor::new(pager, root)?;
+        let mut cursor = Cursor::<u64>::new(pager, root)?;
         while let Some((_, entry)) = cursor.next(pager)? {
             match row::decode(entry)?.as_slice() {
                 [Value::Text(name), Value::Integer(root)] => tables.push(Table {
@@ -97,7 +97,7 @@ impl Catalog {
     pub fn apply(&self, pager: &mut Pager) -> Result<Vec<PageNo>> {
         let mut roots = Vec::with_capacity(self.uncommitted.len());
         for name in &self.uncommitted {
-            let root = btree::create(pager)?;
+            let root = btree::create::<u64>(pager)?;
             let entries = encode_table(name, root, &self.tables[name].columns)?;
             changes::append(pager, pager.catalog_root(), &entries)?;
             pager.schema_changed();

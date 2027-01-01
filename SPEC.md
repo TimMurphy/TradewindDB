@@ -1,6 +1,6 @@
 # TradewindDB specification
 
-This is the record of what TradewindDB should do. It describes intent; work is delivered in milestones, and the current one is described under "Milestone 4".
+This is the record of what TradewindDB should do. It describes intent; work is delivered in milestones, and the current one is described under "Milestone 5".
 
 ## Overview
 
@@ -31,7 +31,7 @@ TradewindDB runs on Linux, macOS and Windows. Every pull request, and every push
 The engine is made up of four parts, each built from scratch.
 
 - **Storage:** keeps data on disk.
-- **Indexes:** find rows without reading a whole table. Not in milestone 1.
+- **Indexes:** find rows without reading a whole table. Planned for milestone 5.
 - **Transactions:** group changes so that they all take effect or none do. Added in milestone 2.
 - **SQL parser:** turns SQL text into a form the engine can run.
 
@@ -112,6 +112,67 @@ Many readers and writers can use a database at once, from threads of one program
 5. Waiting for rows, detecting circles, and `Conflict`. Done. From here on, a database can be opened more than once.
 6. Commits that share a sync. Done.
 7. Stress tests with real processes on every platform. Done.
+
+## Milestone 5
+
+This can't be used yet. The sections after this one describe the engine without it.
+
+Tables can have primary keys and indexes, so that finding a few rows doesn't mean reading the whole table.
+
+### SQL
+
+- `CREATE TABLE t (col TYPE [NOT NULL] [PRIMARY KEY | UNIQUE], ..., [PRIMARY KEY (col, ...)], [UNIQUE (col, ...)], ...)`. A table has at most one primary key. Its columns are `NOT NULL`, whether or not that is written.
+- `CREATE [UNIQUE] INDEX name ON t (col, ...)`, also for a table that has rows, and `DROP INDEX name`. Index names are unique in a database. Indexes that belong to a primary key or a `UNIQUE` in `CREATE TABLE` have no name, and can't be dropped.
+- `CREATE INDEX` isn't allowed in a transaction, because it is saved in several commits. Indexes that are made with their table, and `DROP INDEX`, are part of a transaction like any other change.
+- Two rows can't have the same values in all columns of a primary key or a unique index. That is an error, `Constraint`. Rows with a `NULL` in one of the columns are left out of this, as in standard SQL.
+- Uniqueness is checked at the end of each statement, so an `UPDATE` may pass through states that break it.
+- `INSERT`, `UPDATE` and `DELETE` keep all indexes of a table up to date.
+
+### Finding rows
+
+- `SELECT`, `UPDATE` and `DELETE` use an index if terms of the `WHERE` condition that are joined by `AND` compare its first columns with constants: any number of them with `=`, and the one after those with `<`, `<=`, `>` or `>=`.
+- If several indexes fit, a unique one with `=` for all its columns comes first, then the one with the most columns compared with `=`, then one with a range. There are no statistics about the data.
+- The whole condition is still checked for each row that an index leads to. Conditions that no index fits read the whole table, as before. That includes `OR`, `<>` and `IS NULL`.
+- Without `ORDER BY`, the order of the rows in a result isn't specified, and depends on whether an index is used.
+
+### Transactions
+
+- A snapshot includes the indexes, because they are made of pages like the tables. Rows that the transaction itself has changed are in memory, and are compared with the condition one by one.
+- A transaction claims each value that it adds to a unique index or takes out of it, in the same way as the name of a new table. Another that needs the same value waits. It then fails with `Conflict` if the value was added and committed since its snapshot, and with `Constraint` once it is run again. Inserted rows can therefore conflict in tables that have a primary key or a unique index, but still not in others.
+- Entries in indexes are written at commit, when the rows are replayed. This uses the newest definitions, so that a transaction that began before an index was created still adds its rows to it. Uniqueness is checked again then. If that fails, because the index is new, the error is `Conflict`.
+
+### Building an index
+
+- Others can go on reading and committing while `CREATE INDEX` runs. It first commits an entry in the catalog for an unfinished index. Then it goes through the table in the order of the row ids, and adds a limited number of rows in each commit, so that nobody has to wait for long.
+- Each of these commits also saves how far the index goes. Other commits keep the part up to there up to date, and leave later rows to the build. Nothing is missed, because only one session commits at a time, and each uses the newest version.
+- Statements don't use an unfinished index. The last commit of the build marks it as finished, and snapshots from then on can use it.
+- If the rows turn out to break the uniqueness of the index, `CREATE INDEX` fails with `Constraint`, and the index is removed. Changes by others don't fail because of an unfinished index. One that breaks its uniqueness makes the build fail instead.
+- The session that builds an index claims its name. If that session was closed or killed, the unfinished index is of no use. It is removed by the next session to open the database while nobody else has it open, or by a `CREATE INDEX` or `DROP INDEX` with its name.
+- `DROP INDEX` frees all pages of the index in one commit, which others have to wait for.
+
+### Storage
+
+- Trees get a second kind, whose keys are byte strings. Those of tables keep their 64-bit keys.
+- A primary key is an index like any other. The rows stay in the table's own tree, with hidden ids, so a lookup goes through two trees.
+- The key of an entry is the values of its columns, encoded so that comparing the bytes gives the order of the values, with `NULL` first. The row's id follows, except in a unique index without a `NULL` among the values, where it is the entry's value.
+- A key can be at most 1,000 bytes, including the id. A row with a longer one is refused with an error.
+- The catalog has an entry for each index, with its name, table, root page, columns, whether it is unique, and how far it has been built.
+- The format version becomes 5. Older files are upgraded when they are opened, because an older program would change tables without their indexes.
+- The lock folder says which version of the engine uses it. A version that would understand it differently is refused, even if the database is open already.
+- An index that doesn't agree with its table is damage, and produces an error when that is noticed.
+
+### Steps
+
+1. Trees with byte strings as keys, and the encoding of values. Done.
+2. The file format, the catalog's entries, and refusing other versions in the lock folder.
+3. `PRIMARY KEY` and `UNIQUE` in `CREATE TABLE`, with indexes that are kept up to date, and claims.
+4. Finding rows through indexes.
+5. `CREATE INDEX`, built while others commit, and `DROP INDEX`.
+6. Crash, damage and stress tests with indexes, including builds that are interrupted, and measurements on large tables.
+
+### Deferred
+
+`DROP TABLE`, `ALTER TABLE`, `EXPLAIN`, foreign keys, numbers that are assigned automatically, and indexes for `OR`, `IS NULL` and sorting.
 
 ## Storage format
 
@@ -203,3 +264,4 @@ Many readers and writers can use a database at once, from threads of one program
 | 2027-01-01 | Commits from several sessions share a sync. Snapshots only have commits that have been synced. |
 | 2027-01-01 | Added stress tests with real programs, which also run for a minute on every platform. Milestone 4 is done. |
 | 2027-01-01 | The tests of each platform run in four parts at the same time. |
+| 2027-01-01 | Planned milestone 5: primary keys and indexes, which can have several columns. A primary key is an index of its own, and `CREATE INDEX` doesn't hold up other commits. |
