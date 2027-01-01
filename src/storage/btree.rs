@@ -206,7 +206,8 @@ fn find<K: Key>(
     Ok((leaf, index, found))
 }
 
-/// Frees all pages of a tree, the root included. If the tree is damaged, this frees
+/// Frees all pages of a tree, the root included. This reads them all, but changes only the
+/// root, however large the tree is. If the tree is damaged, this frees
 /// none of them, because some may belong to another one. They are lost then, until the
 /// database is compacted.
 pub fn destroy<K: Key>(pager: &mut Pager, root: PageNo) -> Result<()> {
@@ -214,10 +215,7 @@ pub fn destroy<K: Key>(pager: &mut Pager, root: PageNo) -> Result<()> {
     for _ in 0..2 {
         let mut pages = Pages::default();
         if pages.walk::<K>(pager, root, &|_| {}, &mut |_, _, _| Ok(()))? {
-            for no in pages.seen() {
-                pager.free(no)?;
-            }
-            break;
+            return pager.free_tree(root);
         }
     }
     Ok(())
@@ -633,8 +631,16 @@ pub mod tests {
         while free != 0 {
             assert!(seen.insert(free), "page {free} is free and used");
             let page = pager.page(free)?;
-            assert_eq!(node::kind(page)?, Kind::Free);
+            let mut left = match node::kind(page)? {
+                Kind::Free => Vec::new(),
+                Kind::FreeTree => node::free_children(page)?,
+                kind => panic!("page {free} is {kind:?}"),
+            };
             free = node::link(page);
+            while let Some(no) = left.pop() {
+                assert!(seen.insert(no), "page {no} is free and used");
+                left.extend(node::children(pager.page(no)?)?);
+            }
         }
         let count = pager.page_count() as usize;
         assert_eq!(seen.len() + 1, count, "a page is lost");
@@ -648,6 +654,75 @@ pub mod tests {
         add_pages::<K>(pager, root, &mut used).unwrap();
         check_free_pages(pager, &used).unwrap();
         used.len()
+    }
+
+    /// Puts a tree with three levels into the list of free pages, and takes all pages out
+    /// of it again.
+    fn free_and_use<K: TestKey>() {
+        let mut pager = Pager::open(Box::new(SimDisk::new())).unwrap();
+        let kept = create::<u64>(&mut pager).unwrap();
+        pager.set_catalog_root(kept);
+        let root = create::<K>(&mut pager).unwrap();
+        for number in 0..4000 {
+            let value = vec![1; <K as TestKey>::MAX_VALUE.min(600)];
+            insert(&mut pager, root, &K::from_number(number), &value).unwrap();
+        }
+        pager.commit().unwrap();
+        let child = node::children(pager.page(root).unwrap()).unwrap()[0];
+        assert_eq!(node::kind(pager.page(child).unwrap()).unwrap(), K::INTERIOR);
+
+        pager.begin().unwrap();
+        pager.start_writing().unwrap();
+        destroy::<K>(&mut pager, root).unwrap();
+        assert_eq!(pager.changed_pages(), 1);
+        pager.commit().unwrap();
+        let used = BTreeSet::from([kept]);
+        check_free_pages(&mut pager, &used).unwrap();
+
+        let pages = pager.page_count();
+        let mut used = used;
+        let mut first = None;
+        while pager.first_free() != 0 {
+            pager.begin().unwrap();
+            pager.start_writing().unwrap();
+            for _ in 0..100 {
+                if pager.first_free() != 0 {
+                    let no = pager.allocate().unwrap();
+                    first.get_or_insert(no);
+                    assert!(used.insert(no), "page {no} is used twice");
+                    node::init(pager.page_mut(no).unwrap(), K::LEAF, 0);
+                }
+            }
+            pager.commit().unwrap();
+            check_free_pages(&mut pager, &used).unwrap();
+        }
+        assert_eq!(
+            (pager.page_count(), used.len() + 1),
+            (pages, pages as usize)
+        );
+        // The first leaf of all comes first.
+        assert!(first < Some(10), "{first:?}");
+    }
+
+    /// Many slots can lead to the same cell in a damaged page.
+    #[test]
+    fn a_page_with_too_many_children_is_damaged() {
+        let mut page = [0; crate::storage::pager::PAGE_SIZE];
+        node::init(&mut page, Kind::Interior, 1);
+        assert!(node::insert(&mut page, 0, &1u64, &2u32.to_le_bytes()).unwrap());
+        assert_eq!(node::children(&page).unwrap(), [2, 1]);
+        for slot in 1..2000 {
+            page.copy_within(12..14, 12 + slot * 2);
+        }
+        page[2..4].copy_from_slice(&2000u16.to_le_bytes());
+        assert!(matches!(node::children(&page), Err(Error::Corrupt(_))));
+    }
+
+    #[test]
+    fn trees_are_freed_as_a_whole() {
+        free_and_use::<u64>();
+        free_and_use::<Vec<u8>>();
+        free_and_use::<Piece>();
     }
 
     #[test]

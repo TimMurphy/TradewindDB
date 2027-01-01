@@ -54,7 +54,7 @@ impl Options {
     }
 
     /// How many bytes of the file to keep in memory, about, once they have been read. It is
-    /// 4 MiB unless this is called. More is faster if the same data is read again and again.
+    /// 16 MiB unless this is called. More is faster if the same data is read again and again.
     pub fn cache_size(mut self, bytes: usize) -> Options {
         self.cache_size = bytes;
         self

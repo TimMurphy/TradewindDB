@@ -218,15 +218,6 @@ impl Pages {
         Ok(())
     }
 
-    /// The numbers of the pages that have been seen, in ascending order.
-    pub fn seen(&self) -> impl Iterator<Item = PageNo> {
-        let words = self.seen.iter().enumerate();
-        words.flat_map(|(place, &word)| {
-            let bits = (0..64).filter(move |bit| word & 1 << bit != 0);
-            bits.map(move |bit| place as PageNo * 64 + bit)
-        })
-    }
-
     /// Goes through the list of free pages, and then returns how many pages are neither
     /// in it nor in use, and the first of them. To be called once all trees have been
     /// walked.
@@ -241,14 +232,23 @@ impl Pages {
             let Some(page) = self.read(pager, no, &in_list)? else {
                 break;
             };
-            match or_report(node::kind(&page), no, &in_list)? {
-                Some(node::Kind::Free) => no = node::link(&page),
-                found => {
-                    if found.is_some() {
-                        in_list(format!("page {no} isn't a free one"));
-                    }
-                    self.incomplete = true;
-                    break;
+            let children = node::kind(&page).and_then(|kind| match kind {
+                node::Kind::Free => Ok(Vec::new()),
+                node::Kind::FreeTree => node::free_children(&page),
+                _ => Err(Error::corrupt(format!("page {no} isn't a free one"))),
+            });
+            let Some(mut left) = or_report(children, no, &in_list)? else {
+                self.incomplete = true;
+                break;
+            };
+            no = node::link(&page);
+            while let Some(child) = left.pop() {
+                let Some(page) = self.read(pager, child, &in_list)? else {
+                    continue;
+                };
+                match or_report(node::children(&page), child, &in_list)? {
+                    Some(children) => left.extend(children),
+                    None => self.incomplete = true,
                 }
             }
         }

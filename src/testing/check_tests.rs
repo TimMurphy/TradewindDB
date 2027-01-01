@@ -4,16 +4,16 @@ use std::time::Duration;
 
 use super::Random;
 use super::sim_disk::{Fault, SimDisk};
-use crate::build::Step;
+use crate::build::{Progress, Step};
 use crate::catalog::{Index, Table};
 use crate::sql::ast::Statement;
-use crate::storage::btree;
 use crate::storage::disk::FileId;
 use crate::storage::large::Piece;
-use crate::storage::pager::{PAGE_SIZE, seal};
+use crate::storage::pager::{PAGE_SIZE, PageNo, Pager, seal};
 use crate::storage::row;
+use crate::storage::{btree, node};
 use crate::value::Value;
-use crate::{Database, Error, build};
+use crate::{Database, Error};
 
 fn open(disk: &SimDisk) -> Database {
     Database::open_on(Box::new(disk.clone())).unwrap()
@@ -353,11 +353,36 @@ fn wrong_contents_are_found() {
     check(&use_free, "the list of free pages: page");
 }
 
+/// The free pages that only a free tree leads to, and that lead nowhere themselves.
+fn free_leaves(pager: &mut Pager) -> Vec<PageNo> {
+    let mut leaves = Vec::new();
+    let mut free = pager.first_free();
+    while free != 0 {
+        let page = pager.page(free).unwrap();
+        let mut left = match node::kind(page).unwrap() {
+            node::Kind::FreeTree => node::free_children(page).unwrap(),
+            _ => Vec::new(),
+        };
+        free = node::link(page);
+        while let Some(no) = left.pop() {
+            let children = node::children(pager.page(no).unwrap()).unwrap();
+            if children.is_empty() {
+                leaves.push(no);
+            }
+            left.extend(children);
+        }
+    }
+    leaves
+}
+
 /// Whatever is in the pages, checking ends, and says so if it isn't right.
 #[test]
 fn trees_with_wrong_structure_are_found() {
     let good = sample().content(FileId::Main);
     let pages = good.len() / PAGE_SIZE;
+    // It doesn't matter what these have, unless it leads to other pages.
+    let unused = free_leaves(&mut open(&sample()).pager);
+    assert!(!unused.is_empty());
     let mut random = Random::new(3);
     let (mut found, mut refused) = (0, 0);
     for _ in 0..600 {
@@ -378,11 +403,12 @@ fn trees_with_wrong_structure_are_found() {
             Ok(mut db) => {
                 // Two free pages can have the same content, but then they
                 // lead to the same one.
+                let is_found = !db.check().unwrap().is_empty();
                 assert!(
-                    !db.check().unwrap().is_empty(),
+                    is_found || unused.contains(&(to as u32)),
                     "{from} in the place of {to}"
                 );
-                found += 1;
+                found += u32::from(is_found);
             }
         }
     }
@@ -566,7 +592,7 @@ fn a_rebuild_of_what_is_gone_leaves_nothing() {
     db.pager.start_writing().unwrap();
     let (table, new) = db.catalog.index(&name).unwrap();
     assert!(matches!(
-        build::step(&mut db.pager, table, new, 1000),
+        Progress::new(1000).step(&mut db.pager, table, new),
         Ok(Step::Finished)
     ));
     db.pager.commit().unwrap();
@@ -660,13 +686,16 @@ fn a_rebuild_goes_on_with_the_other_indexes() {
 /// A disk that fails once is no reason to lose pages.
 #[test]
 fn a_passing_error_loses_no_pages() {
-    for operation in 0..40 {
+    for operation in 0.. {
         let disk = sample();
         let mut db = open(&disk);
         let fault = disk.operations() + operation;
         disk.set_fault(fault, Fault::Error);
         let result = db.execute("DROP INDEX names");
-        assert!(disk.operations() > fault);
+        if disk.operations() <= fault {
+            assert!(operation > 20, "{operation}");
+            break;
+        }
         drop(db);
         let mut db = open(&disk);
         assert_eq!(problems(&mut db), [""; 0], "{operation}: {result:?}");

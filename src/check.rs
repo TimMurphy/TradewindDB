@@ -326,7 +326,9 @@ fn check_index(
     };
     let is_whole = pages.walk(pager, index.root, &report, &mut visit)?;
     let is_comparable = is_whole && found.is_whole && index.build != Build::Failed;
-    if !is_comparable || sum == found.entries[place] {
+    // An index that is being built can have entries of later rows that aren't right yet.
+    let is_finished = index.build == Build::Finished;
+    if !is_comparable || (is_finished && sum == found.entries[place]) {
         return Ok(());
     }
 
@@ -347,7 +349,13 @@ fn check_index(
             missing += 1;
         }
     }
-    let extra = sum.count + missing - rows;
+    if !is_finished && missing == 0 {
+        return Ok(());
+    }
+    let extra = match is_finished {
+        true => sum.count + missing - rows,
+        false => 0,
+    };
     let repair = match &index.name {
         Some(name) => format!("REINDEX INDEX {}", quoted(name)),
         None => format!("REINDEX TABLE {}", quoted(&table.name)),

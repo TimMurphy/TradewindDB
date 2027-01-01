@@ -141,12 +141,14 @@ Tables can have primary keys and indexes, so that finding a few rows doesn't mea
 
 ### Building an index
 
-- Others can go on reading and committing while `CREATE INDEX` runs. It first commits an entry in the catalog for an unfinished index. Then it goes through the table in the order of the row ids, and adds a limited number of rows in each commit, so that nobody has to wait for long. That is 4,000 rows, with a pause of a millisecond in between, without which the build would often get the lock for commits again before those who wait for it.
-- Each of these commits also saves how far the index goes. Other commits keep the part up to there up to date, and leave later rows to the build. Nothing is missed, because only one session commits at a time, and each uses the newest version.
+- Others can go on reading and committing while `CREATE INDEX` runs. It first commits an entry in the catalog for an unfinished index. Then it adds a limited number of rows in each commit, so that nobody has to wait for long. It begins with 4,000, and adapts that so that a commit keeps others from making theirs for about 0.1 seconds. There is a pause of a millisecond in between, without which the build would often get the lock for commits again before those who wait for it.
+- If the table has more than 4,000 rows, the entries of all rows in a snapshot are sorted first, in a temporary file if they don't fit in memory, and added in that order. In any other order, each could need another page of a large index. After that, the build goes through the table in the order of the row ids, and corrects the entries of rows that have changed since the snapshot.
+- Each commit of this last part also saves how far the index goes. Other commits keep the part up to there up to date, and leave later rows to the build. Nothing is missed, because only one session commits at a time, and each uses the newest version.
+- An entry of the snapshot that is out of date can have the key of a new one in a unique index. The build then starts again with an empty index, and adds the rows in the order of their ids. That takes longer, but the index never has anything then but what it should. Small tables are always done like this.
 - Statements don't use an unfinished index. The last commit of the build marks it as finished, and snapshots from then on can use it.
 - If the rows turn out to break the uniqueness of the index, `CREATE INDEX` fails with `Constraint`, and the index is removed. Changes by others don't fail because of an unfinished index. One that breaks its uniqueness, or has a value that is too long for the index, makes the build fail instead, even if it is undone before the build gets to it.
 - The session that builds an index claims its name. If that session was closed or killed, the unfinished index is of no use. It is removed by the next session to open the database, even if others have it open, because the free name shows that nobody is building the index any more. A `CREATE INDEX` or `DROP INDEX` with its name also removes it.
-- `DROP INDEX` frees all pages of the index in one commit, which others have to wait for.
+- `DROP INDEX` frees all pages of the index in one commit, which others have to wait for. It reads them all first, to find damage, but changes only the root page.
 
 ### Storage
 
@@ -448,10 +450,18 @@ Measured with 250,000 rows of three columns and two indexes: writing 13 MB of SQ
 ### Settings
 
 - `Options` opens a database with other settings than `Database::open`: `Options::new().cache_size(bytes).open(path)`. They are only for that session, and not saved in the file. Any size is accepted, also 0.
-- `cache_size` is how much of the file is kept in memory once it has been read, 4 MiB by default. `log_size` is how large a log gets before it is copied to the file, also 4 MiB. Each session goes by its own after its commits. `statement_memory` is how much a step of a query uses before it needs a temporary file, 16 MiB.
+- `cache_size` is how much of the file is kept in memory once it has been read, 16 MiB by default. `log_size` is how large a log gets before it is copied to the file, 4 MiB. Each session goes by its own after its commits. `statement_memory` is how much a step of a query uses before it needs a temporary file, 16 MiB.
 - `read_only` makes everything that would change the database fail with the error `ReadOnly`, or abort the transaction that it is in. The shell has `--read-only` for it. The database has to exist. The session still takes part in everything that sessions do together: it can recover the database, upgrade an old file, copy a log, and remove the files at the end.
 - If the program can't write to the file or its directory, which also is the case on a read-only file system or a full disk, `read_only` still works, in another way: there is no lock folder, and the session keeps the main file locked as the oldest versions did. Any number of these sessions can have the database open, but whoever wants to write gets the error `Locked` meanwhile. Others who open it with `read_only` then do it in this way too, even if they could write. Nothing is changed, and an old file isn't upgraded. What would be in temporary files is in memory.
 - This needs a database that was closed properly. If there is a log or a lock folder, somebody may be writing, or the logs have to be recovered first, so opening it fails and says why.
+
+### Speed
+
+- `cargo bench` runs a set of measurements that is the same each time, and prints how long each took. `cargo bench -- 1000000 index` uses a million rows, and prints only those with `index` in their names. It isn't part of the continuous integration, because the times depend on the computer.
+- [Building an index](#building-an-index) sorts the rows first. Dropping a table or an index changes only the root pages of its trees, so it needs little memory, however large they are.
+- The page cache keeps the pages that were used last, and only forgets those that haven't been used for the longest time, in two parts. It used to forget all when it was full.
+
+Measured with a million rows on the same computer: building a unique index on random numbers took 3 seconds instead of 22. Meanwhile, the commits of another session took 2 milliseconds, and 0.25 seconds at most. Dropping the index took 0.1 seconds.
 
 ### Steps
 
@@ -459,7 +469,7 @@ Measured with 250,000 rows of three columns and two indexes: writing 13 MB of SQ
 2. Backup and compacting. Done.
 3. Dump. Done.
 4. Settings. Done.
-5. Speed.
+5. Speed. Done.
 6. Documentation, and a review of the whole public API.
 7. Release.
 
@@ -472,12 +482,12 @@ These aren't planned in detail, and may never come: a server, recursive `WITH`, 
 - By convention, the name of a database file ends in `.tradewind`. This isn't enforced.
 - A database is one file of 4,096-byte pages, with up to two more files for the write-ahead logs while it is in use. Integers are little-endian.
 - Page 0 is the header: magic bytes, format version, page size, page count, the root page of the catalog, a random id that every checkpoint changes, a checksum, the first free page, and a counter that changes with every table definition. A file with the wrong magic, version or page size is refused.
-- The format version is 8. Files of versions 2 to 7 can still be opened, and are upgraded at once, because an older program wouldn't notice the second log, keep indexes up to date, find large values, know the numbers of tables, or follow the rules for rows. Files of version 1 are refused with advice to recreate them.
+- The format version is 9. Files of versions 2 to 8 can still be opened, and are upgraded at once, because an older program wouldn't notice the second log, keep indexes up to date, find large values, know the numbers of tables, follow the rules for rows, or understand free trees. Files of version 1 are refused with advice to recreate them.
 - Every page has a CRC-32C checksum of its number and contents, which is checked whenever the page is read from disk. It is in the last 4 bytes, except in page 0, where it follows the header so that both are in one disk sector.
 - Every table is a B+tree, and so is every index. Leaf pages hold keys with their rows or values, and link to the next leaf. Interior pages hold keys and child page numbers.
 - A table's rows are keyed by hidden, increasing 64-bit ids.
 - A tree's root page never moves. An index that is built again gets a new tree.
-- A page that becomes empty is taken out of its tree, except for the root, and put on the list of free pages. New pages are taken from that list first. Pages that are only partly empty aren't merged. The file only gets shorter when the database is [compacted](#backup-and-compacting).
+- A page that becomes empty is taken out of its tree, except for the root, and put on the list of free pages. New pages are taken from that list first. A tree that is dropped goes there as a whole: only its root page is changed, which then has the numbers of its children. They are taken one after the other, and one that has children itself is then put on the list in the same way. Pages that are only partly empty aren't merged. The file only gets shorter when the database is [compacted](#backup-and-compacting).
 - The catalog, which holds the definitions of tables and indexes, is itself a B+tree. Each table and index has a number, and the row with the key 0 has the last one that was given. What is from before version 7 has its root page as its number, and the first new number is larger than any page then. An index refers to its table by the table's number, and to its columns by their positions. The entry of a table has the root page of its tree for large values, if it has one, and that of a key says whether it is the primary one. That of a column has the SQL of its default, if there is one, and what it has in rows from before it was added, which are shorter. Both together can take up about 950 bytes with the name. The `CHECK`s of a table follow its columns, and can have any length. A dropped column has an empty name. That isn't known for tables from before version 6, whose primary keys are shown as `NOT NULL UNIQUE`.
 - An encoded row takes up to 1,000 bytes in the tree of its table. Large values of a longer one are compressed, or moved to the table's tree for them, and a row that is still longer is moved there as a whole, as described under [Large rows](#large-rows). That tree is made by the first commit that needs it.
 - The tree for large values holds pieces of up to 1,000 bytes, with the value's number and the piece's position as the key. It also has the next number, under the number 0. A transaction only gives its values their final numbers when it commits, so sessions don't have to agree on them before that.
@@ -605,3 +615,4 @@ None at the moment.
 | 2027-01-02 | Added `Database::back_up` and `Database::compact`, `.backup` and `.compact`, and the error `InUse`. |
 | 2027-01-02 | Added `Database::dump` and `.dump`, and `START WITH` for numbers that are assigned automatically. |
 | 2027-01-02 | Added `Options`, with the size of the cache, of the logs and of the memory for a statement, and opening only for reading, also without the permission to write. The error `ReadOnly`. |
+| 2027-01-02 | Format version 9, in which whole trees can be free. Indexes are built from sorted rows, and commits of a build are limited by time. The page cache is 16 MiB, and keeps what was used last. Added `cargo bench`. |

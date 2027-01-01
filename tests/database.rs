@@ -3676,7 +3676,7 @@ fn a_file_of_version_5_is_upgraded() {
     db.execute("CREATE TABLE new (id INTEGER PRIMARY KEY)")
         .unwrap();
     drop(db);
-    assert_eq!(std::fs::read(&file).unwrap()[8], 8);
+    assert_eq!(std::fs::read(&file).unwrap()[8], 9);
     let mut db = file.open();
     let sql = "SELECT s.id, s.name FROM ships s JOIN ports p ON p.id = s.port ORDER BY s.id";
     assert_eq!(
