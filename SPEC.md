@@ -28,7 +28,7 @@ SQLite is only used to check results, and never by the engine, its Rust tests or
 
 TradewindDB runs on Linux, macOS and Windows. Every pull request, and every push to `main`, is tested on all three with the current stable Rust, and has to pass `cargo fmt --check` and `cargo clippy` without warnings. The stress tests, in which real programs share databases and some are killed, also run there for a minute. The tests are split into four parts that run at the same time.
 
-On Linux, 150,000 random queries are also compared with SQLite, with new ones in every run. They cover joins, subqueries, grouping, sorting and combined queries on small tables with and without indexes, and some large texts. SQL that SQLite understands differently, such as division by zero and `BOOLEAN`, is left out. A difference fails the run.
+On Linux, 150,000 random queries are also compared with SQLite, with new ones in every run. They cover joins, subqueries, grouping, sorting and combined queries on small tables with and without indexes, and some large texts. SQL that SQLite understands differently, such as division by zero and `BOOLEAN`, is left out. A difference fails the run, unless SQLite gives the result of TradewindDB once its indexes are left out. SQLite then contradicts itself, so the difference is only reported, as a bug in SQLite.
 
 ## Components
 
@@ -648,3 +648,4 @@ None at the moment.
 | 2027-01-02 | Added the guide, the reference of the SQL and the description of the format, whose examples are tests. Said what stays the same from version 1.0 on. Renamed `Created`, `Altered` and `Dropped` of `QueryResult` to `TableCreated`, `TableAltered` and `TableDropped`, and marked the public enums as not exhaustive. |
 | 2027-01-02 | Version 1.0.0: how versions are released, `CHANGELOG.md`, and `--version` in the shell. |
 | 2027-01-02 | The state in the lock folder isn't trusted if one of its two places is incomplete. A session could rarely miss a commit, even its own. |
+| 2027-01-02 | A difference from SQLite doesn't fail the run if SQLite agrees without its indexes, because that is a bug in SQLite. |

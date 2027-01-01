@@ -13,6 +13,10 @@ runs 150 queries on them. The same seed always gives the same queries.
 Only SQL that means the same in both is used. Divisions and large numbers are
 left out because TradewindDB reports errors where SQLite gives NULL or a
 floating-point number, and booleans because SQLite has none.
+
+SQLite has bugs too. When a result differs, SQLite runs everything again without
+indexes, which should never change a result. If that gives the result of
+TradewindDB, SQLite contradicts itself, so it is reported but isn't a failure.
 """
 
 import argparse
@@ -232,7 +236,10 @@ def shorten(text):
 
 
 def compare(shell, seed):
-    """Prints what differs for a seed, and returns how many problems there were."""
+    """Prints what differs for a seed.
+
+    Returns how many problems there were, and how many bugs of SQLite.
+    """
     generator = Generator(seed)
     setup = generator.setup()
     # The whole tables come first, which shows whether the changes agree.
@@ -242,13 +249,23 @@ def compare(shell, seed):
 
     expected = run_sqlite(setup, texts)
     found, error = run_tradewind(shell, setup, texts)
+    unindexed = None
     problems = 0
-    for (query, ordered), ours, theirs in zip(queries, found, expected):
+    sqlite_bugs = 0
+    for i, ((query, ordered), ours, theirs) in enumerate(zip(queries, found, expected)):
         if not ordered:
             ours, theirs = sorted(ours), sorted(theirs)
         if ours != theirs:
-            problems += 1
-            print(f"\nSeed {seed} differs: {query}")
+            if unindexed is None:
+                without = [s for s in setup if not s.startswith("CREATE INDEX")]
+                unindexed = run_sqlite(without, texts)
+            again = unindexed[i] if ordered else sorted(unindexed[i])
+            if ours == again:
+                sqlite_bugs += 1
+                print(f"\nSeed {seed} shows a bug in SQLite, whose indexes change the result: {query}")
+            else:
+                problems += 1
+                print(f"\nSeed {seed} differs: {query}")
             print(shorten(f"  TradewindDB, {len(ours)} rows: {ours[:5]}"))
             print(shorten(f"  SQLite, {len(theirs)} rows: {theirs[:5]}"))
     if error:
@@ -256,7 +273,7 @@ def compare(shell, seed):
         print(f"\nSeed {seed} stopped: {error}")
         if len(found) < len(texts):
             print(f"  At or before: {texts[len(found)]}")
-    return problems
+    return problems, sqlite_bugs
 
 
 def main():
@@ -271,10 +288,12 @@ def main():
     shell = os.path.abspath(arguments.shell)
     first = arguments.first_seed
     problems = 0
+    sqlite_bugs = 0
     for seed in range(first, first + arguments.seeds):
-        found = compare(shell, seed)
+        found, bugs = compare(shell, seed)
         problems += found
-        if found:
+        sqlite_bugs += bugs
+        if found or bugs:
             print(f"  To repeat it: --first-seed {seed} --seeds 1")
         if problems >= 10:
             print("\nStopped after 10 problems or more.")
@@ -283,6 +302,8 @@ def main():
         sys.exit(1)
     queries = arguments.seeds * (QUERIES + len(TABLES))
     print(f"{queries} queries gave the same results as SQLite {sqlite3.sqlite_version}.")
+    if sqlite_bugs:
+        print(f"For {sqlite_bugs} of them, only SQLite without indexes gave that result.")
 
 
 if __name__ == "__main__":
