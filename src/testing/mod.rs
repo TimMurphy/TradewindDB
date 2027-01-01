@@ -5,6 +5,7 @@
 
 mod crash_tests;
 pub mod interleave;
+mod nested_query_tests;
 mod program_tests;
 mod query_tests;
 mod random;
