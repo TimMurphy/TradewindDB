@@ -15,7 +15,7 @@ TradewindDB is a database engine that supports SQL. It is written from scratch i
   - Each result is written out as soon as its statement finishes. If the reader of the output goes away, the remaining statements still run.
   - If the database can't be closed properly, the shell says so and exits with an error, because the log then has to be kept.
   - Control characters in values, and characters that change the direction of text, are shown escaped, except as CSV.
-  - An argument that starts with a dash is an option, unless it follows `--`. The options are `--csv` and `--help`.
+  - An argument that starts with a dash is an option, unless it follows `--`. The options are `--csv`, `--read-only` and `--help`.
 - A server may be added on top of the library after version 1.0. It is not planned in detail.
 
 ## Dependencies
@@ -463,6 +463,23 @@ Measured with 250,000 rows of three columns and two indexes: writing 13 MB of SQ
 
 Measured with a million rows on the same computer: building a unique index on random numbers took 3 seconds instead of 22. Meanwhile, the commits of another session took 2 milliseconds, and 0.25 seconds at most. Dropping the index took 0.1 seconds.
 
+### Documentation
+
+- [docs/guide.md](docs/guide.md) is the guide to the library and the shell, [docs/sql.md](docs/sql.md) describes all of the SQL, and [docs/format.md](docs/format.md) the format of the file and of the logs. The README only says what TradewindDB is, and leads to them.
+- The examples are run as tests. Those in Rust are in a test that runs them all as one program, and fails if the guide or the README has one that isn't in it. Those in SQL are run in the shell, whose output has to be what the document says.
+- A test has a reader of files that shares nothing with the engine, and only follows the document about the format. It compares a new file, and one of version 9 that was saved, with what the engine says. The saved file has to stay as it is. Each later version of the format gets another.
+- Every public item has documentation, and the compiler warns if one doesn't.
+
+### Promises
+
+From version 1.0 on, and as the guide says:
+
+- Every later version can open the databases of earlier ones, also those left behind with logs.
+- The Rust API and the SQL follow semantic versioning.
+- The texts of errors and of `EXPLAIN`, the order of rows without `ORDER BY`, the names of expressions without `AS`, and what is in the files beside the database can change at any time.
+
+So that more can be added without breaking programs, `Error`, `QueryResult`, `DataType` and `Value` are marked as not exhaustive: a `match` needs an arm for what it doesn't know. The results of changing definitions are called `TableCreated`, `TableAltered` and `TableDropped`, like those for indexes and views. They used to be `Created`, `Altered` and `Dropped`. A `Database` and what it gives out can be moved to another thread.
+
 ### Steps
 
 1. Checking, and building indexes again. Done.
@@ -470,7 +487,7 @@ Measured with a million rows on the same computer: building a unique index on ra
 3. Dump. Done.
 4. Settings. Done.
 5. Speed. Done.
-6. Documentation, and a review of the whole public API.
+6. Documentation, and a review of the whole public API. Done.
 7. Release.
 
 ## After version 1.0
@@ -616,3 +633,4 @@ None at the moment.
 | 2027-01-02 | Added `Database::dump` and `.dump`, and `START WITH` for numbers that are assigned automatically. |
 | 2027-01-02 | Added `Options`, with the size of the cache, of the logs and of the memory for a statement, and opening only for reading, also without the permission to write. The error `ReadOnly`. |
 | 2027-01-02 | Format version 9, in which whole trees can be free. Indexes are built from sorted rows, and commits of a build are limited by time. The page cache is 16 MiB, and keeps what was used last. Added `cargo bench`. |
+| 2027-01-02 | Added the guide, the reference of the SQL and the description of the format, whose examples are tests. Said what stays the same from version 1.0 on. Renamed `Created`, `Altered` and `Dropped` of `QueryResult` to `TableCreated`, `TableAltered` and `TableDropped`, and marked the public enums as not exhaustive. |

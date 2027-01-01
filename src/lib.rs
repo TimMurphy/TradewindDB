@@ -20,8 +20,16 @@
 //! # std::fs::remove_file(&path)?;
 //! # Ok::<(), tradewinddb::Error>(())
 //! ```
+//!
+//! [`Database`] is where to start. [`Options`] opens one with other settings, [`Prepared`] is a
+//! statement that runs often, and [`Interrupter`] stops one that takes too long.
+//!
+//! The [guide](https://github.com/TimMurphy/TradewindDB/blob/main/docs/guide.md) shows how to use
+//! all of it, and the [SQL reference](https://github.com/TimMurphy/TradewindDB/blob/main/docs/sql.md)
+//! has every statement.
 
 #![forbid(unsafe_code)]
+#![warn(missing_docs)]
 
 mod actions;
 mod build;
@@ -59,6 +67,7 @@ mod value;
 mod views;
 
 use std::ffi::OsString;
+use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::path::Path;
@@ -125,10 +134,21 @@ pub struct Database {
     unsorted_rows: usize,
 }
 
+impl fmt::Debug for Database {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut debug = f.debug_struct("Database");
+        debug.field("in_transaction", &self.in_transaction());
+        debug
+            .field("read_only", &self.read_only)
+            .finish_non_exhaustive()
+    }
+}
+
 /// A table, as [`Database::tables`] lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct TableInfo {
+    /// As statements find it, without quotes.
     pub name: String,
     /// A statement that creates the same table, with its keys but without the
     /// indexes below. It doesn't have to be the one that was used.
@@ -141,6 +161,7 @@ pub struct TableInfo {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct IndexInfo {
+    /// As statements find it, without quotes.
     pub name: String,
     /// A statement that creates the same index.
     pub sql: String,
@@ -150,6 +171,7 @@ pub struct IndexInfo {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ViewInfo {
+    /// As statements find it, without quotes.
     pub name: String,
     /// A statement that creates the same view. It can differ from the one that was used
     /// if something has been renamed since.

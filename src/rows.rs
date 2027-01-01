@@ -1,5 +1,6 @@
 //! The rows of a query, and getting Rust values out of them.
 
+use std::fmt;
 use std::ops::Index;
 use std::sync::Arc;
 
@@ -91,6 +92,15 @@ impl Iterator for Rows<'_> {
     }
 }
 
+impl fmt::Debug for Rows<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut debug = f.debug_struct("Rows");
+        debug
+            .field("columns", &self.columns)
+            .finish_non_exhaustive()
+    }
+}
+
 impl std::iter::FusedIterator for Rows<'_> {}
 
 impl Drop for Rows<'_> {
@@ -135,10 +145,12 @@ impl Row {
         &self.columns
     }
 
+    /// The values, in the order of the columns.
     pub fn values(&self) -> &[Value] {
         &self.values
     }
 
+    /// The values, without copying them.
     pub fn into_values(self) -> Vec<Value> {
         self.values
     }
@@ -160,6 +172,7 @@ pub trait Column: private::Column {}
 
 impl Column for usize {}
 impl Column for &str {}
+impl Column for &String {}
 
 mod private {
     pub trait Column {
@@ -176,6 +189,12 @@ impl private::Column for usize {
             "the result has no column at place {self}, only {}",
             columns.len()
         )))
+    }
+}
+
+impl private::Column for &String {
+    fn place(&self, columns: &[String]) -> Result<usize> {
+        self.as_str().place(columns)
     }
 }
 

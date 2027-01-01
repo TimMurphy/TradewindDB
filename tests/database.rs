@@ -73,7 +73,7 @@ fn rows(db: &mut Database, sql: &str) -> Vec<Vec<Value>> {
 fn sample(file: &TempFile) -> Database {
     let mut db = file.open();
     let created = db.execute("CREATE TABLE t (id INTEGER NOT NULL, name TEXT, ok BOOLEAN)");
-    assert_eq!(created.unwrap(), QueryResult::Created);
+    assert_eq!(created.unwrap(), QueryResult::TableCreated);
     let inserted = db.execute(
         "INSERT INTO t VALUES (1, 'one', TRUE), (2, 'two', FALSE), (3, NULL, NULL), (-4, '', TRUE)",
     );
@@ -915,7 +915,7 @@ fn tables_can_be_altered() {
     let file = TempFile::new("alter-table");
     let mut db = sample(&file);
     let altered = db.execute("ALTER TABLE t ADD COLUMN depth DECIMAL(4, 1) DEFAULT 1.5 NOT NULL");
-    assert_eq!(altered.unwrap(), QueryResult::Altered);
+    assert_eq!(altered.unwrap(), QueryResult::TableAltered);
     db.execute("ALTER TABLE t ADD note TEXT").unwrap();
     db.execute("INSERT INTO t (id, note) VALUES (5, 'new')")
         .unwrap();
@@ -1051,14 +1051,17 @@ fn tables_can_be_dropped() {
         Err(Error::Semantic(reason)) => assert!(reason.contains("there is no"), "{reason}"),
         other => panic!("{sql}: {other:?}"),
     };
-    assert_eq!(db.execute("DROP TABLE t").unwrap(), QueryResult::Dropped);
+    assert_eq!(
+        db.execute("DROP TABLE t").unwrap(),
+        QueryResult::TableDropped
+    );
     missing(&mut db, "SELECT * FROM t");
     missing(&mut db, "DROP TABLE t");
     missing(&mut db, "DROP INDEX names");
 
     let create = "CREATE TABLE IF NOT EXISTS t (a INTEGER PRIMARY KEY)";
     for _ in 0..2 {
-        assert_eq!(db.execute(create).unwrap(), QueryResult::Created);
+        assert_eq!(db.execute(create).unwrap(), QueryResult::TableCreated);
         let sql = "CREATE INDEX IF NOT EXISTS names ON t (a)";
         assert_eq!(db.execute(sql).unwrap(), QueryResult::IndexCreated);
     }
@@ -1101,7 +1104,7 @@ fn tables_can_be_dropped() {
     assert_eq!(rows(&mut db, "SELECT * FROM t"), [[text("y")]]);
     for _ in 0..2 {
         let dropped = db.execute("DROP TABLE IF EXISTS t").unwrap();
-        assert_eq!(dropped, QueryResult::Dropped);
+        assert_eq!(dropped, QueryResult::TableDropped);
         let dropped = db.execute("DROP INDEX IF EXISTS i").unwrap();
         assert_eq!(dropped, QueryResult::IndexDropped);
     }
@@ -2094,6 +2097,25 @@ fn prepared_statements_can_run_many_times() {
     ));
     assert_eq!(run(&mut db, "ROLLBACK").unwrap(), QueryResult::RolledBack);
     assert_eq!(rows(&mut db, "SELECT COUNT(*) FROM t"), [[int(5)]]);
+}
+
+/// Losing this would break programs, and nothing else would notice.
+#[test]
+fn everything_can_be_moved_to_another_thread() {
+    fn is_send<T: Send + 'static>() {}
+    is_send::<Database>();
+    is_send::<Row>();
+    is_send::<QueryResult>();
+    is_send::<Error>();
+    is_send::<tradewinddb::Options>();
+    fn is_shared<T: Send + Sync + 'static>() {}
+    is_shared::<Prepared>();
+    is_shared::<Interrupter>();
+    is_shared::<Value>();
+    fn rows_are_send(rows: Rows<'static>) -> impl Send {
+        rows
+    }
+    let _ = rows_are_send;
 }
 
 #[test]

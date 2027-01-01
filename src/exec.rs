@@ -26,8 +26,9 @@ use crate::time::Timestamp;
 use crate::value::{DataType, Exact, Value};
 use crate::views;
 
-/// What a statement produced.
+/// What a statement produced. Later versions can have more of these.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum QueryResult {
     /// A transaction was started.
     Begun,
@@ -36,19 +37,19 @@ pub enum QueryResult {
     /// A transaction was rolled back.
     RolledBack,
     /// A table was created, or is there already after `IF NOT EXISTS`.
-    Created,
+    TableCreated,
     /// A table was altered.
-    Altered,
+    TableAltered,
     /// An index was renamed.
     IndexAltered,
     /// A table was dropped, or isn't there after `IF EXISTS`.
-    Dropped,
+    TableDropped,
     /// An index was created, and has all rows of its table, or is there already
     /// after `IF NOT EXISTS`.
     IndexCreated,
     /// An index was dropped, or isn't there after `IF EXISTS`.
     IndexDropped,
-    /// Or several of them.
+    /// An index, or all of a table, were built again.
     Reindexed,
     /// A view was created, or is there already after `IF NOT EXISTS`.
     ViewCreated,
@@ -62,7 +63,9 @@ pub enum QueryResult {
     Deleted(u64),
     /// The rows that a query found, or what `RETURNING` gives back.
     Rows {
+        /// The names of the columns.
         columns: Vec<String>,
+        /// The values of each row, in the order of the columns.
         rows: Vec<Vec<Value>>,
     },
 }
@@ -90,11 +93,11 @@ pub fn execute(
                 catalog.create_table(pager, name.clone(), columns, rules)?;
                 start_numbers(changes, catalog.table(&name)?, last_number);
             }
-            Ok(QueryResult::Created)
+            Ok(QueryResult::TableCreated)
         }
         Statement::AlterTable { name, change } => {
             alter_table(pager, catalog, changes, &name, change)?;
-            Ok(QueryResult::Altered)
+            Ok(QueryResult::TableAltered)
         }
         Statement::AlterIndex { name, new_name } => {
             catalog.rename_index(pager, &name, new_name)?;
@@ -104,7 +107,7 @@ pub fn execute(
             if !if_exists || catalog.has_table(&name) || catalog.view(&name).is_some() {
                 changes.forget(catalog.drop_table(pager, &name)?);
             }
-            Ok(QueryResult::Dropped)
+            Ok(QueryResult::TableDropped)
         }
         Statement::CreateIndex {
             name,

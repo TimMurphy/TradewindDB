@@ -533,10 +533,10 @@ fn print(output: &mut impl Write, result: &QueryResult) -> io::Result<()> {
         QueryResult::Begun => writeln!(output, "Transaction started."),
         QueryResult::Committed => writeln!(output, "Transaction committed."),
         QueryResult::RolledBack => writeln!(output, "Transaction rolled back."),
-        QueryResult::Created => writeln!(output, "Table created."),
-        QueryResult::Altered => writeln!(output, "Table altered."),
+        QueryResult::TableCreated => writeln!(output, "Table created."),
+        QueryResult::TableAltered => writeln!(output, "Table altered."),
         QueryResult::IndexAltered => writeln!(output, "Index altered."),
-        QueryResult::Dropped => writeln!(output, "Table dropped."),
+        QueryResult::TableDropped => writeln!(output, "Table dropped."),
         QueryResult::IndexCreated => writeln!(output, "Index created."),
         QueryResult::IndexDropped => writeln!(output, "Index dropped."),
         QueryResult::Reindexed => writeln!(output, "Index built again."),
@@ -546,6 +546,7 @@ fn print(output: &mut impl Write, result: &QueryResult) -> io::Result<()> {
         QueryResult::Updated(count) => writeln!(output, "Updated {}.", plural(*count)),
         QueryResult::Deleted(count) => writeln!(output, "Deleted {}.", plural(*count)),
         QueryResult::Rows { columns, rows } => print_rows(output, columns, rows),
+        _ => writeln!(output, "Done."),
     }
 }
 
