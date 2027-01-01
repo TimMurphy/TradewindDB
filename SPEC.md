@@ -1,6 +1,6 @@
 # TradewindDB specification
 
-This is the record of what TradewindDB should do. It describes intent; work is delivered in milestones. Milestones 1 to 9 are done. Milestones 10 to 12 are what is left until version 1.0, in the order in which they are worked on. Details that only show during the work are settled then, and recorded here.
+This is the record of what TradewindDB should do. It describes intent; work is delivered in milestones. Milestones 1 to 10 are done. Milestones 11 and 12 are what is left until version 1.0, in the order in which they are worked on. Details that only show during the work are settled then, and recorded here.
 
 ## Overview
 
@@ -367,7 +367,7 @@ Tables can be changed and dropped, and can fill in values by themselves.
 2. Defaults and quoted names. Done.
 3. `ALTER TABLE`. Done.
 4. Numbers that are assigned automatically. Done.
-5. Interleaved, crash and stress tests with definitions that change.
+5. Interleaved, crash and stress tests with definitions that change. Done.
 
 ## Milestone 11
 
@@ -543,3 +543,4 @@ None at the moment.
 | 2027-01-01 | Added `DEFAULT`, and names in double quotes. |
 | 2027-01-01 | Added `ALTER TABLE` and `ALTER INDEX`. |
 | 2027-01-01 | Added `GENERATED ... AS IDENTITY`, with `OVERRIDING SYSTEM VALUE`. |
+| 2027-01-01 | Milestone 10 is done. |

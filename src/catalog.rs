@@ -775,21 +775,26 @@ impl Catalog {
     }
 
     /// The last number that rows of a table have got automatically, as of the newest
-    /// commit. To be called after [`Pager::look_for_changes`].
+    /// commit. To be called after [`Pager::look_for_changes`]. Fails if somebody
+    /// has dropped the table or the column.
     pub fn last_number(&self, pager: &mut Pager, table: &Table) -> Result<i64> {
-        let newest = self.newest(pager)?;
-        let newest = newest.as_ref().map(|newest| newest.table_with_id(table.id));
-        // If it isn't there any more, or the transaction has just added the column,
-        // nobody else uses its numbers.
-        let Some(table) = newest.unwrap_or_else(|| {
-            let mut tables = self.snapshot().values().map(|table| &**table);
-            tables.find(|other| other.id == table.id)
-        }) else {
+        let has_numbers = |other: &&Table| other.id == table.id && other.identity().is_some();
+        let mut known = self.snapshot().values().map(|table| &**table);
+        let Some(known) = known.find(has_numbers) else {
+            // The transaction has just added the column, so nobody else uses it.
             return Ok(0);
         };
-        if table.identity().is_none() {
-            return Ok(0);
-        }
+        let newest = self.newest(pager)?;
+        let table = match &newest {
+            None => known,
+            Some(newest) => {
+                let Some(table) = newest.table_with_id(table.id).filter(has_numbers) else {
+                    pager.settle()?;
+                    return Err(table_has_changed());
+                };
+                table
+            }
+        };
         pager.show_written();
         let last = read_last_number(pager, table);
         pager.show_snapshot();

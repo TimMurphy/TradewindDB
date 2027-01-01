@@ -720,8 +720,7 @@ fn automatic_numbers_do_not_wait() {
             (0, "BEGIN", "fine"),
             (0, "SELECT id FROM t", "27 rows"),
             (1, "DROP TABLE t", "fine"),
-            (0, insert, "fine"),
-            (0, "COMMIT", "conflict"),
+            (0, insert, "conflict"),
         ],
     );
 }
@@ -1573,6 +1572,147 @@ fn indexes_are_built_while_programs_change_rows() {
     );
 }
 
+/// Reads a table in one snapshot, whatever columns it has. Each transaction inserts
+/// numbers that add up to 0, and the values of the other columns are all alike.
+fn check_cargo(db: &mut Database, table: &str) -> Result<(), Error> {
+    let QueryResult::Rows { columns, rows } = db.execute(&format!("SELECT * FROM {table}"))? else {
+        unreachable!()
+    };
+    let mut ids = std::collections::HashSet::new();
+    let mut sum = 0;
+    for row in &rows {
+        for (column, value) in columns.iter().zip(row) {
+            match (column.as_str(), value) {
+                ("id", Value::Integer(id)) => assert!(ids.insert(*id), "{id} is there twice"),
+                ("n" | "m", Value::Integer(n)) => sum += n,
+                ("five", Value::Integer(5)) => {}
+                ("text", Value::Text(text)) if *text == "text".repeat(100) => {}
+                _ => panic!("{column}: {value:?}"),
+            }
+        }
+    }
+    assert_eq!(sum, 0);
+    Ok(())
+}
+
+/// Programs change definitions while others change rows, and some are killed.
+#[test]
+fn tables_are_altered_while_programs_change_rows() {
+    let (mut kills, mut altered, mut inserted, mut conflicts) = (0, 0, 0, 0);
+    for seed in 0..300 {
+        let disk = SimDisk::new();
+        let mut db = session(&disk);
+        let create = |name: &str| {
+            format!(
+                "CREATE TABLE {name} (id INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY, \
+                 n INTEGER)"
+            )
+        };
+        db.execute(&create("t")).unwrap();
+        db.execute("INSERT INTO t (n) VALUES (1), (2), (-3)")
+            .unwrap();
+        db.close().unwrap();
+        let mut random = Random::new(seed);
+        for _ in 0..random.below(3) {
+            disk.set_fault(disk.operations() + random.below(1500), Fault::Kill);
+        }
+        let counts = Mutex::new((0, 0, 0));
+        let outcome = interleave(&disk, seed, 4, |index, disk| {
+            let mut random = Random::new(seed * 10 + index as u64);
+            let mut run = || {
+                let mut db = Database::open_on(Box::new(disk.clone()))?;
+                db.pager.set_checkpoint_size(20_000);
+                db.build_rows = 1 + random.below(8) as usize;
+                for _ in 0..8 {
+                    let table = ["t", "u"][random.below(2) as usize];
+                    let n = random.below(100);
+                    let text = "text".repeat(100);
+                    let in_transaction = random.below(2) == 0;
+                    let mut statements = Vec::new();
+                    for _ in 0..1 + 2 * i64::from(in_transaction) {
+                        statements.push(match random.below(12) {
+                            _ if index >= 2 => match random.below(4) {
+                                0 | 1 => format!("INSERT INTO {table} (n) VALUES ({n}), (-{n})"),
+                                2 => format!("UPDATE {table} SET n = -n"),
+                                _ => format!("DELETE FROM {table}"),
+                            },
+                            0 | 1 => create(table),
+                            2 => format!("DROP TABLE {table}"),
+                            3 => "ALTER TABLE t RENAME TO u".into(),
+                            4 => "ALTER TABLE u RENAME TO t".into(),
+                            5 => format!("ALTER TABLE {table} RENAME n TO m"),
+                            6 => format!("ALTER TABLE {table} RENAME m TO n"),
+                            7 => format!("ALTER TABLE {table} ADD five INTEGER DEFAULT 5"),
+                            8 => format!("ALTER TABLE {table} ADD text TEXT DEFAULT '{text}'"),
+                            9 => format!("ALTER TABLE {table} DROP five"),
+                            10 if !in_transaction => format!("CREATE INDEX i ON {table} (n)"),
+                            10 => "ALTER INDEX i RENAME TO j".into(),
+                            _ => "DROP INDEX i".into(),
+                        });
+                    }
+                    if in_transaction {
+                        statements.insert(0, "BEGIN".into());
+                        statements.push("COMMIT".into());
+                    }
+                    for sql in &statements {
+                        let result = db.execute(sql);
+                        let failed = result.is_err();
+                        let mut counts = counts.lock().unwrap();
+                        match result {
+                            Ok(QueryResult::Altered | QueryResult::Dropped) => counts.0 += 1,
+                            Ok(QueryResult::Inserted(_)) => counts.1 += 1,
+                            Ok(_) => {}
+                            // Something exists already, or doesn't.
+                            Err(Error::Semantic(_)) => {}
+                            Err(Error::Conflict(_)) => {
+                                assert!(in_transaction, "seed {seed}: {sql}");
+                                counts.2 += 1;
+                            }
+                            Err(e) => return Err(e),
+                        }
+                        drop(counts);
+                        if failed {
+                            break;
+                        }
+                    }
+                    if db.in_transaction() {
+                        db.execute("ROLLBACK")?;
+                    }
+                    for table in ["t", "u"] {
+                        match check_cargo(&mut db, table) {
+                            Err(Error::Semantic(_)) => {}
+                            result => result?,
+                        }
+                    }
+                }
+                db.close()
+            };
+            if let Err(e) = run() {
+                assert!(disk.killed(), "seed {seed}: {e}");
+            }
+            disk.killed()
+        });
+        assert!(!outcome.deadlock, "seed {seed}");
+        kills += outcome.results.iter().filter(|&&killed| killed).count();
+        let counts = counts.into_inner().unwrap();
+        altered += counts.0;
+        inserted += counts.1;
+        conflicts += counts.2;
+        for survival in [Survival::None, Survival::All, Survival::Writes(seed)] {
+            let mut db = session(&disk.restart(survival));
+            check_indexes(&mut db);
+            assert!(db.catalog.unfinished_indexes().is_empty());
+            for table in db.tables().unwrap() {
+                check_cargo(&mut db, &table.name).unwrap();
+            }
+        }
+    }
+    assert!(
+        kills > 100 && altered > 500 && inserted > 500 && conflicts > 100,
+        "{kills}, {altered}, {inserted}, {conflicts}"
+    );
+}
+
 /// Programs that keep changing single rows don't keep another from changing
 /// all of them at once.
 #[test]
@@ -1949,6 +2089,41 @@ fn an_unsynced_commit_of_a_killed_program_is_not_overwritten() {
         for survival in [Survival::None, Survival::All] {
             let mut db = session(&disk.restart(survival));
             assert_eq!(balances(&mut db).unwrap(), expected, "{operation}");
+        }
+    }
+    assert!(conflicts > 3, "{conflicts}");
+}
+
+/// The same for a dropped table, which an insert only looks at for the last number.
+#[test]
+fn an_unsynced_drop_of_a_killed_program_is_noticed_once() {
+    let mut conflicts = 0;
+    for operation in 0.. {
+        let disk = SimDisk::new();
+        let (mut killed, mut other) = (session(&disk), session(&disk));
+        killed
+            .execute("CREATE TABLE t (id INTEGER GENERATED ALWAYS AS IDENTITY, a INTEGER)")
+            .unwrap();
+        let insert = "INSERT INTO t (a) VALUES (1)";
+        other.execute("BEGIN").unwrap();
+        other.execute("SELECT * FROM t").unwrap();
+        disk.set_fault(disk.operations() + operation, Fault::Kill);
+        if killed.execute("DROP TABLE t").is_ok() {
+            break;
+        }
+        match other.execute(insert) {
+            Ok(_) => _ = other.execute("COMMIT").unwrap(),
+            Err(Error::Conflict(_)) => {
+                conflicts += 1;
+                other.execute("ROLLBACK").unwrap();
+                other.execute("BEGIN").unwrap();
+                let result = other.execute(insert);
+                assert!(
+                    matches!(result, Err(Error::Semantic(_))),
+                    "{operation}: {result:?}"
+                );
+            }
+            Err(e) => panic!("operation {operation}: {e}"),
         }
     }
     assert!(conflicts > 3, "{conflicts}");
