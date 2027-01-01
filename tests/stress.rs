@@ -186,6 +186,7 @@ fn program() {
                 // One session of each program.
                 "index" if session % SESSIONS == 0 => create_and_drop(database, session, end),
                 "index" => change_ships(database, session, end),
+                "large" => change_documents(database, session, end),
                 _ => panic!("{job}"),
             });
         }
@@ -685,5 +686,164 @@ fn killed_programs_leave_indexes_right() {
         }
         check_ships(&path);
         assert_eq!(leftovers(&path), [] as [PathBuf; 0]);
+    }
+}
+
+const DOCUMENTS: i64 = 40;
+const MOST_BYTES: i64 = 60_000;
+
+/// What a document with this seed has to have. Every other one can be compressed.
+fn document(seed: i64, length: i64) -> String {
+    let mut random = Random(seed as u64);
+    let mut text = String::with_capacity(length as usize + 20);
+    while text.len() < length as usize {
+        let number = match seed % 2 {
+            0 => random.below(i64::MAX),
+            _ => random.below(20),
+        };
+        write!(text, "{number} ").unwrap();
+    }
+    text.truncate(length as usize);
+    text
+}
+
+/// A seed and a length, of which many are near the limits for how to store it.
+fn random_document(random: &mut Random) -> (i64, i64) {
+    let length = match random.below(3) {
+        0 => random.below(MOST_BYTES),
+        1 => 900 + random.below(200),
+        _ => random.below(3000),
+    };
+    (random.below(1 << 40), length)
+}
+
+/// Each row says what its large values have to be, so a mix of two versions, or of
+/// two rows, would be noticed.
+fn check_documents(db: &mut Database, condition: &str) -> usize {
+    let sql = format!("SELECT seed, length, data, note FROM documents {condition}");
+    let mut count = 0;
+    for row in db.query(&sql, &[]).unwrap() {
+        let row = row.unwrap();
+        let (seed, length) = (row.get(0).unwrap(), row.get(1).unwrap());
+        let expected = document(seed, length);
+        assert!(row.get::<&[u8]>(2).unwrap() == expected.as_bytes());
+        let note = document(seed + 1, length / 3);
+        assert!(row.get::<&str>(3).unwrap() == note);
+        count += 1;
+    }
+    count
+}
+
+/// Changes, replaces and reads documents.
+fn change_documents(path: &Path, session: i64, end: Instant) {
+    let mut random = Random::new(session);
+    let mut db = open(path);
+    while Instant::now() < end {
+        let id = random.below(DOCUMENTS);
+        let (seed, length) = random_document(&mut random);
+        let (data, note) = (document(seed, length), document(seed + 1, length / 3));
+        let values = [
+            id.into(),
+            seed.into(),
+            length.into(),
+            data.as_bytes().into(),
+            note.into(),
+        ];
+        let update = "UPDATE documents SET seed = ?2, length = ?3, data = ?4, note = ?5
+            WHERE id = ?1";
+        let result = match random.below(8) {
+            0 => {
+                let count = check_documents(&mut db, "");
+                assert_eq!(count as i64, DOCUMENTS);
+                Ok(())
+            }
+            1 | 2 => {
+                assert_eq!(check_documents(&mut db, &format!("WHERE id = {id}")), 1);
+                Ok(())
+            }
+            // The large values stay where they are.
+            3 => db
+                .execute("UPDATE documents SET changes = changes + 1 WHERE id % 8 = 3")
+                .map(|_| ()),
+            4 => db.execute("BEGIN").and_then(|_| {
+                db.execute_with("DELETE FROM documents WHERE id = ?", &values[..1])?;
+                let insert = "INSERT INTO documents VALUES (?, ?, ?, ?, ?, 0)";
+                db.execute_with(insert, &values)?;
+                db.execute("COMMIT").map(|_| ())
+            }),
+            5 => db.execute("BEGIN").and_then(|_| {
+                db.execute_with(update, &values)?;
+                db.execute("ROLLBACK").map(|_| ())
+            }),
+            _ => db.execute_with(update, &values).map(|_| ()),
+        };
+        match result {
+            Ok(()) => {}
+            Err(Error::Conflict(_)) => assert!(db.in_transaction()),
+            Err(e) => panic!("{e}"),
+        }
+        if db.in_transaction() {
+            db.execute("ROLLBACK").unwrap();
+        }
+        if random.below(50) == 0 {
+            db.close().unwrap();
+            db = open(path);
+        }
+    }
+    db.close().unwrap();
+}
+
+#[test]
+fn killed_programs_leave_large_values_whole() {
+    let folder = TempFolder::new("large");
+    let path = folder.0.join("documents.tradewind");
+    let mut db = open(&path);
+    db.execute(
+        "CREATE TABLE documents (id INTEGER PRIMARY KEY, seed INTEGER, length INTEGER, \
+         data BLOB, note TEXT, changes INTEGER)",
+    )
+    .unwrap();
+    for id in 0..DOCUMENTS {
+        db.execute_with(
+            "INSERT INTO documents VALUES (?, 0, 0, X'', '', 0)",
+            &[id.into()],
+        )
+        .unwrap();
+    }
+    db.close().unwrap();
+
+    let mut random = Random::new(-3);
+    let mut programs = Programs::new();
+    const ROUNDS: u32 = 2;
+    for round in 1..=ROUNDS {
+        let end = Instant::now() + duration() / ROUNDS;
+        let left = || end.saturating_duration_since(Instant::now());
+        for _ in 0..3 {
+            programs.start("large", &path, left());
+        }
+        while !left().is_zero() {
+            let pause = Duration::from_millis(random.below(300) as u64);
+            std::thread::sleep(pause.min(left()));
+            programs.check();
+            if !left().is_zero() {
+                programs.kill(random.below(3) as usize);
+                programs.start("large", &path, left());
+            }
+        }
+        if round % 2 == 1 {
+            while !programs.running.is_empty() {
+                programs.kill(0);
+            }
+        } else {
+            programs.finish(end);
+        }
+        let mut db = open(&path);
+        assert_eq!(check_documents(&mut db, "") as i64, DOCUMENTS);
+        db.close().unwrap();
+        assert_eq!(leftovers(&path), [] as [PathBuf; 0]);
+        // The pages of values that are gone are used again.
+        let size = std::fs::metadata(&path).unwrap().len();
+        let most = 2 * DOCUMENTS * MOST_BYTES;
+        assert!(size < most as u64, "the file has {size} bytes");
     }
 }
