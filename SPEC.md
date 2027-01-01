@@ -1,6 +1,6 @@
 # TradewindDB specification
 
-This is the record of what TradewindDB should do. It describes intent; work is delivered in milestones. Milestones 1 to 10 are done. Milestones 11 and 12 are what is left until version 1.0, in the order in which they are worked on. Details that only show during the work are settled then, and recorded here.
+This is the record of what TradewindDB should do. It describes intent; work is delivered in milestones. Milestones 1 to 11 are done. Milestone 12 is what is left until version 1.0. Details that only show during the work are settled then, and recorded here.
 
 ## Overview
 
@@ -373,7 +373,7 @@ Tables can be changed and dropped, and can fill in values by themselves.
 
 The database can keep more rules by itself.
 
-- `CHECK (expr)` for a column or a table. A row is refused if the condition is false, but not if it is `NULL`. The condition can use all columns of the row, but no queries or parameters. `CURRENT_DATE` is when the row is inserted or changed. Each has a name, which errors say: `CONSTRAINT name CHECK (expr)`, or one that is made up as in PostgreSQL, such as `ships_length_check`. The catalog has the SQL of it. An `UPDATE` only looks at those whose columns it sets.
+- `CHECK (expr)` for a column or a table. A row is refused if the condition is false, but not if it is `NULL`. The condition can use all columns of the row, but no queries or parameters. `CURRENT_DATE` is when the row is inserted or changed. Each has a name, which errors say: `CONSTRAINT name CHECK (expr)`, or one that is made up as in PostgreSQL, such as `ships_length_check` if it uses only that column, and `ships_check` otherwise. The catalog has the SQL of it. An `UPDATE` only looks at those whose columns it sets.
 - `FOREIGN KEY (col, ...) REFERENCES t (col, ...)`, and `REFERENCES` after a column. The columns referred to have to be a primary key or have a unique index, and the same types, where a `DECIMAL` has the same number of digits after the point. Without them, it is the primary key. A foreign key with a `NULL` isn't checked. It gets a name like a `CHECK`, such as `ships_port_fkey`.
 - `ON DELETE` and `ON UPDATE` with `NO ACTION`, which is the default, `RESTRICT`, `CASCADE`, `SET NULL` or `SET DEFAULT`. Changes that these cause are part of the statement, but aren't counted or returned. They go by the rows after the statement's own changes. A row follows the key of the row that it referred to before the statement, also if that changes in several steps, unless the statement says itself what it refers to. As in PostgreSQL, the foreign keys of a table take their turns, and its other rules are checked after each of them. So `SET id = id + 1, parent = parent + 1` does what it says. `RESTRICT` doesn't allow it even if another row gets the key.
 - Foreign keys are checked at the end of each statement, like uniqueness.
@@ -393,7 +393,7 @@ The database can keep more rules by itself.
 2. Claims that can be shared, and foreign keys without actions. Done.
 3. Actions, and adding and removing rules. Done.
 4. Views. Done.
-5. Interleaved and stress tests.
+5. Interleaved, crash and stress tests. Done.
 
 ## Milestone 12
 
@@ -552,3 +552,5 @@ None at the moment.
 | 2027-01-01 | Added foreign keys, without actions. Claims can be shared. |
 | 2027-01-01 | Added `ON DELETE`, `ON UPDATE`, `ADD CONSTRAINT` and `DROP CONSTRAINT`. |
 | 2027-01-02 | Added views. They keep their meaning when something is renamed. |
+| 2027-01-02 | The name of a `CHECK` depends on the columns that it uses, not on where it is written. |
+| 2027-01-02 | Added interleaved, crash and stress tests with rules and views. Milestone 11 is done. |

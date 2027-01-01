@@ -463,8 +463,6 @@ impl Action {
 #[derive(Debug, Clone, PartialEq)]
 pub struct NewCheck {
     pub name: Option<String>,
-    /// The column that it is written after, if any.
-    pub column: Option<String>,
     pub condition: Condition,
 }
 

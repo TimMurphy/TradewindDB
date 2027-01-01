@@ -4437,7 +4437,7 @@ fn checks_keep_rows_right() {
     let found = &db.tables().unwrap()[1].sql;
     assert!(
         found.contains("u_check CHECK (EXTRACT(YEAR FROM d) = y)")
-            && found.contains("u_check1 CHECK (d > DATE '2000-01-01')"),
+            && found.contains("u_date_check CHECK (d > DATE '2000-01-01')"),
         "{found}"
     );
 
@@ -4480,7 +4480,7 @@ fn checks_keep_rows_right() {
     db.execute("INSERT INTO v VALUES (900)").unwrap();
     for a in [899, 1000] {
         let error = error_of(&mut db, &format!("INSERT INTO v VALUES ({a})"));
-        assert!(error.contains("breaks the rule 'v_check"), "{error}");
+        assert!(error.contains("breaks the rule 'v_a_check"), "{error}");
     }
     db.execute("DROP TABLE v").unwrap();
     // These words can also be names.
@@ -4528,7 +4528,7 @@ fn checks_that_make_no_sense_are_refused() {
         ),
         (
             "b INTEGER DEFAULT 0 CHECK (b > a)",
-            "breaks the rule 't_b_check'",
+            "breaks the rule 't_check'",
         ),
     ] {
         let error = error_of(&mut db, &format!("ALTER TABLE t ADD {sql}"));
@@ -4545,7 +4545,7 @@ fn checks_that_make_no_sense_are_refused() {
     db.execute("ALTER TABLE t ADD d INTEGER DEFAULT 0 CHECK (d > a)")
         .unwrap();
     db.execute("INSERT INTO t (a) VALUES (-1)").unwrap();
-    assert!(error_of(&mut db, "INSERT INTO t (a) VALUES (0)").contains("'t_d_check'"));
+    assert!(error_of(&mut db, "INSERT INTO t (a) VALUES (0)").contains("'t_check'"));
 }
 
 #[test]
@@ -5254,7 +5254,7 @@ fn rules_come_and_go() {
     for (rule, expected) in [
         (
             "CHECK (b > 5)",
-            "a row of table 't' breaks the rule 't_check': CHECK (b > 5)",
+            "a row of table 't' breaks the rule 't_b_check': CHECK (b > 5)",
         ),
         (
             "FOREIGN KEY (b) REFERENCES p",

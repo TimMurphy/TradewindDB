@@ -233,6 +233,51 @@ fn definition_workload() -> Vec<Step> {
     ]
 }
 
+/// With rules that change rows of other tables, and that come and go. In one statement,
+/// it is about rows in many pages.
+fn rule_workload() -> Vec<Step> {
+    let sql = |sql: &str| Step::Commit(vec![sql.to_string()]);
+    let text = "t".repeat(600);
+    let rows: Vec<_> = (0..24)
+        .map(|i| format!("({i}, {}, '{text}')", i % 4))
+        .collect();
+    vec![
+        sql("CREATE TABLE a (id INTEGER PRIMARY KEY, n INTEGER DEFAULT 1 CHECK (n > 0))"),
+        sql("INSERT INTO a (id) VALUES (0), (1), (2), (3), (4)"),
+        sql("CREATE TABLE b (id INTEGER PRIMARY KEY, \
+             a INTEGER DEFAULT 4 REFERENCES a ON DELETE CASCADE ON UPDATE CASCADE, text TEXT)"),
+        sql(&format!("INSERT INTO b VALUES {}", rows.join(", "))),
+        sql("CREATE INDEX of_a ON b (a)"),
+        sql("CREATE TABLE d (b INTEGER REFERENCES b ON DELETE SET NULL, id INTEGER)"),
+        sql("INSERT INTO d SELECT id, id FROM b WHERE id % 3 = 0"),
+        Step::Hold,
+        sql("UPDATE a SET id = id + 10 WHERE id < 2"),
+        sql("DELETE FROM a WHERE id = 11"),
+        Step::Commit(
+            [
+                "BEGIN",
+                "DELETE FROM d WHERE b IS NULL",
+                "ALTER TABLE b DROP CONSTRAINT b_a_fkey",
+                "ALTER TABLE b ADD CONSTRAINT other FOREIGN KEY (a) REFERENCES a \
+                 ON DELETE SET DEFAULT",
+                "ALTER TABLE a ADD CONSTRAINT few CHECK (n < 10)",
+                "INSERT INTO a VALUES (2, 7), (5, 5) ON CONFLICT (id) DO UPDATE SET n = a.n + 8",
+                "COMMIT",
+            ]
+            .map(String::from)
+            .to_vec(),
+        ),
+        Step::Release,
+        sql("DELETE FROM a WHERE id = 2"),
+        Step::Reopen,
+        sql(
+            "CREATE VIEW v AS SELECT a.id, count(*) AS n FROM a JOIN b ON b.a = a.id GROUP BY a.id",
+        ),
+        sql("DELETE FROM b WHERE a = 4"),
+        sql("INSERT INTO a VALUES (3, 3), (6, 3) ON CONFLICT DO NOTHING"),
+    ]
+}
+
 fn open(disk: &SimDisk) -> Result<Database> {
     let mut db = Database::open_on(Box::new(disk.clone()))?;
     db.build_rows = 5;
@@ -272,22 +317,29 @@ fn commit(db: &mut Database, statements: &[String]) -> Result<()> {
 struct Contents {
     /// The ids in `a`, `b` and `d`, or `None` for a table that doesn't exist.
     tables: [Option<Vec<i64>>; 3],
+    /// The values of all foreign keys.
+    references: Vec<String>,
     /// The names of the indexes that statements can use.
     indexes: Vec<String>,
     /// The SQL of all tables but `c`, which the tests add.
     definitions: Vec<String>,
 }
 
+/// Tries again after a disk error. Tests that cause one only do that once.
+fn execute_twice(db: &mut Database, sql: &str) -> Result<QueryResult> {
+    match db.execute(sql) {
+        Err(Error::Io(_)) => db.execute(sql),
+        result => result,
+    }
+}
+
 /// Reading all of it checks the structure and checksums of the pages, and that
 /// the indexes agree with their tables.
 fn contents(db: &mut Database) -> Contents {
-    // Taking a lock can fail too. Tests that cause an error cause only one.
+    // Taking a lock can fail too.
     let mut select = |table| {
         let sql = format!("SELECT id FROM {table}");
-        match db.execute(&sql) {
-            Err(Error::Io(_)) => db.execute(&sql),
-            result => result,
-        }
+        execute_twice(db, &sql)
     };
     let mut read = |table| match select(table) {
         Ok(QueryResult::Rows { rows, .. }) => Some(
@@ -302,6 +354,20 @@ fn contents(db: &mut Database) -> Contents {
         other => panic!("table {table}: {other:?}"),
     };
     let tables = ["a", "b", "d"].map(&mut read);
+    let keys = db.catalog.tables().flat_map(|table| {
+        let keys = table.foreign_keys.iter();
+        keys.map(|key| {
+            let columns = key.columns.iter().map(|&place| &table.columns[place].name);
+            let columns: Vec<_> = columns.map(|name| &name[..]).collect();
+            format!("SELECT id, {} FROM {}", columns.join(", "), table.name)
+        })
+    });
+    let mut keys: Vec<_> = keys.collect();
+    keys.sort();
+    let references = keys
+        .iter()
+        .map(|sql| format!("{:?}", execute_twice(db, sql).unwrap()));
+    let references = references.collect();
     match try_check_indexes(db) {
         Err(Error::Io(_)) => try_check_indexes(db),
         result => result,
@@ -319,6 +385,7 @@ fn contents(db: &mut Database) -> Contents {
     definitions.sort();
     Contents {
         tables,
+        references,
         indexes,
         definitions,
     }
@@ -452,6 +519,11 @@ fn large_values_survive_a_crash_at_any_moment() {
 #[test]
 fn definitions_survive_a_crash_at_any_moment() {
     check_crashes(&definition_workload());
+}
+
+#[test]
+fn rows_changed_by_rules_survive_a_crash_at_any_moment() {
+    check_crashes(&rule_workload());
 }
 
 fn check_crashes(workload: &[Step]) {
@@ -686,6 +758,11 @@ fn a_disk_error_at_any_moment_keeps_large_values_right() {
 #[test]
 fn a_disk_error_at_any_moment_keeps_definitions_right() {
     check_disk_errors(&definition_workload());
+}
+
+#[test]
+fn a_disk_error_at_any_moment_keeps_rows_changed_by_rules_right() {
+    check_disk_errors(&rule_workload());
 }
 
 fn check_disk_errors(workload: &[Step]) {

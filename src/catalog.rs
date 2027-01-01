@@ -445,8 +445,17 @@ impl Table {
     /// Adds rules for each row. Those without a name get one, as in PostgreSQL.
     fn add_checks(&mut self, checks: Vec<NewCheck>) -> Result<()> {
         for check in checks {
-            let column = check.column.map_or(String::new(), |name| name + "_");
-            let name = self.new_rule_name(check.name, &format!("{column}check"))?;
+            let mut columns = Vec::new();
+            check.condition.expr.for_each_column(&mut |column| {
+                if !columns.contains(&column.column) {
+                    columns.push(column.column.clone());
+                }
+            });
+            let end = match &columns[..] {
+                [column] => format!("{column}_check"),
+                _ => "check".into(),
+            };
+            let name = self.new_rule_name(check.name, &end)?;
             self.checks.push(Check {
                 name,
                 condition: check.condition,
