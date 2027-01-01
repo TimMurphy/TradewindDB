@@ -1,0 +1,475 @@
+//! Stress tests in which several real programs use a database at once, and some
+//! of them are killed.
+//!
+//! The programs are this test program itself, run again with an environment
+//! variable that says what to do. `TRADEWIND_STRESS_SECONDS` sets how long each
+//! test goes on, roughly.
+
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
+use std::fs::OpenOptions;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use tradewinddb::{Database, Error, QueryResult, Value};
+
+/// Set for a program that a test has started, to one of the jobs below.
+const JOB: &str = "TRADEWIND_STRESS_JOB";
+const DATABASE: &str = "TRADEWIND_STRESS_DATABASE";
+const NUMBER: &str = "TRADEWIND_STRESS_NUMBER";
+const MILLISECONDS: &str = "TRADEWIND_STRESS_MILLISECONDS";
+
+const PROGRAMS: usize = 5;
+const SESSIONS: i64 = 2;
+const ACCOUNTS: i64 = 6;
+const BALANCE: i64 = 1000;
+
+/// A program that hasn't ended this long after it should have is stuck.
+const PATIENCE: Duration = Duration::from_secs(60);
+
+/// How a program ends if one of its sessions has found a mistake. One that is
+/// killed ends in another way on every platform.
+const FAILED: i32 = 101;
+
+/// SplitMix64. The order of events differs in each run anyway, so the seed does
+/// too.
+struct Random(u64);
+
+impl Random {
+    fn new(number: i64) -> Random {
+        let time = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        Random(time.as_nanos() as u64 ^ (number as u64) << 48)
+    }
+
+    fn below(&mut self, limit: i64) -> i64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        ((z ^ (z >> 31)) % limit as u64) as i64
+    }
+}
+
+/// A folder for a test's files, deleted when dropped.
+struct TempFolder(PathBuf);
+
+impl TempFolder {
+    fn new(name: &str) -> TempFolder {
+        let name = format!("tradewind-stress-{}-{name}", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir(&path).unwrap();
+        TempFolder(path)
+    }
+}
+
+impl Drop for TempFolder {
+    fn drop(&mut self) {
+        // What a failed test leaves may help to find out why.
+        if !std::thread::panicking() {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+}
+
+/// How long a test should go on.
+fn duration() -> Duration {
+    let seconds = std::env::var("TRADEWIND_STRESS_SECONDS");
+    Duration::from_secs(seconds.map_or(4, |seconds| seconds.parse().unwrap()))
+}
+
+/// The programs that a test has started. They are killed if it fails.
+struct Programs {
+    running: Vec<Child>,
+    started: i64,
+}
+
+impl Programs {
+    fn new() -> Programs {
+        Programs {
+            running: Vec::new(),
+            started: 0,
+        }
+    }
+
+    fn start(&mut self, job: &str, database: &Path, time: Duration) {
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "program", "--nocapture"])
+            .env(JOB, job)
+            .env(DATABASE, database)
+            .env(NUMBER, self.started.to_string())
+            .env(MILLISECONDS, time.as_millis().to_string())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        self.running.push(child);
+        self.started += 1;
+    }
+
+    /// Kills a program, unless it has ended by itself, which it may only do
+    /// without an error.
+    fn kill(&mut self, index: usize) {
+        let mut child = self.running.swap_remove(index);
+        if let Some(status) = child.try_wait().unwrap() {
+            assert!(status.success(), "a program failed");
+            return;
+        }
+        child.kill().unwrap();
+        // It may have failed just before.
+        let status = child.wait().unwrap();
+        assert_ne!(status.code(), Some(FAILED), "a program failed");
+    }
+
+    /// Fails if a program has failed.
+    fn check(&mut self) {
+        for child in &mut self.running {
+            let status = child.try_wait().unwrap();
+            assert!(status.is_none_or(|s| s.success()), "a program failed");
+        }
+    }
+
+    /// Waits until all programs have ended by themselves, which should happen
+    /// at `end`.
+    fn finish(&mut self, end: Instant) {
+        let deadline = end + PATIENCE;
+        loop {
+            // Any that has failed, not only the one that this waits for.
+            self.check();
+            let Some(child) = self.running.last_mut() else {
+                break;
+            };
+            if let Some(status) = child.try_wait().unwrap() {
+                assert!(status.success(), "a program failed");
+                self.running.pop();
+                continue;
+            }
+            assert!(Instant::now() < deadline, "a program is stuck");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+impl Drop for Programs {
+    fn drop(&mut self) {
+        for child in &mut self.running {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// Not a test, but what the programs that the tests start do.
+#[test]
+fn program() {
+    let Ok(job) = std::env::var(JOB) else {
+        return;
+    };
+    // Ends the program at once. Otherwise it would go on until its other session
+    // has finished, and be killed before anybody knew that it had failed.
+    let print = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        print(info);
+        std::process::exit(FAILED);
+    }));
+    let database = PathBuf::from(std::env::var_os(DATABASE).unwrap());
+    let number = |name| std::env::var(name).unwrap().parse::<i64>().unwrap();
+    let end = Instant::now() + Duration::from_millis(number(MILLISECONDS) as u64);
+    let first = number(NUMBER) * SESSIONS;
+    std::thread::scope(|scope| {
+        for session in first..first + SESSIONS {
+            let (job, database) = (&job, &database);
+            scope.spawn(move || match job.as_str() {
+                "transfer" => make_transfers(database, session, end),
+                "open" => open_and_close(database, session, end),
+                _ => panic!("{job}"),
+            });
+        }
+    });
+}
+
+fn open(path: &Path) -> Database {
+    let mut db = Database::open(path).unwrap();
+    // Nobody keeps a row for long, so more than this is a mistake.
+    db.set_wait_limit(Some(PATIENCE / 2));
+    db
+}
+
+fn numbers(db: &mut Database, sql: &str) -> Result<Vec<Vec<i64>>, Error> {
+    let QueryResult::Rows { rows, .. } = db.execute(sql)? else {
+        panic!("{sql}");
+    };
+    let number = |value: &Value| match value {
+        Value::Integer(number) => *number,
+        other => panic!("{other:?}"),
+    };
+    let rows = rows.iter().map(|row| row.iter().map(number).collect());
+    Ok(rows.collect())
+}
+
+/// Where a session writes down what it was told is saved. The system keeps
+/// that even if the program is killed.
+fn report(database: &Path, session: i64) -> PathBuf {
+    database.with_file_name(format!("report-{session}"))
+}
+
+fn confirm(report: &mut std::fs::File, number: i64) {
+    report.write_all(format!("{number}\n").as_bytes()).unwrap();
+}
+
+/// What a session has confirmed: how many numbers, counting from 0.
+fn confirmed(database: &Path, session: i64) -> i64 {
+    let text = std::fs::read_to_string(report(database, session)).unwrap_or_default();
+    // A line that is cut off isn't confirmed.
+    let lines = text.split_inclusive('\n').filter(|l| l.ends_with('\n'));
+    for (i, line) in lines.clone().enumerate() {
+        assert_eq!(line.trim_end(), i.to_string());
+    }
+    lines.count() as i64
+}
+
+/// Moves amounts between accounts, and writes each transfer down in the
+/// journal in the same transaction.
+fn make_transfers(path: &Path, session: i64, end: Instant) {
+    let mut random = Random::new(session);
+    let mut file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(report(path, session))
+        .unwrap();
+    let mut number = 0;
+    while Instant::now() < end {
+        let mut db = open(path);
+        for _ in 0..random.below(150) {
+            if Instant::now() >= end {
+                break;
+            }
+            while let Err(e) = transfer(&mut db, &mut random, session, number) {
+                assert!(matches!(e, Error::Conflict(_)), "{e}");
+                db.execute("ROLLBACK").unwrap();
+            }
+            confirm(&mut file, number);
+            number += 1;
+        }
+        if random.below(20) == 0 {
+            check_books(&mut db);
+        }
+        db.close().unwrap();
+    }
+}
+
+fn transfer(
+    db: &mut Database,
+    random: &mut Random,
+    session: i64,
+    number: i64,
+) -> Result<(), Error> {
+    db.execute("BEGIN")?;
+    let mut balances = HashMap::new();
+    for account in numbers(db, "SELECT id, balance FROM accounts")? {
+        assert!(balances.insert(account[0], account[1]).is_none());
+    }
+    let total: i64 = balances.values().sum();
+    assert_eq!(
+        (balances.len() as i64, total),
+        (ACCOUNTS, ACCOUNTS * BALANCE)
+    );
+    let source = random.below(ACCOUNTS);
+    let target = (source + 1 + random.below(ACCOUNTS - 1)) % ACCOUNTS;
+    let amount = random.below(100) + 1;
+    for (id, change) in [(source, -amount), (target, amount)] {
+        let balance = balances[&id] + change;
+        // The length varies, so that rows and pages get split and freed.
+        let note = "x".repeat(random.below(900) as usize);
+        if random.below(4) == 0 {
+            db.execute(&format!("DELETE FROM accounts WHERE id = {id}"))?;
+            db.execute(&format!(
+                "INSERT INTO accounts VALUES ({id}, {balance}, '{note}')"
+            ))?;
+        } else {
+            db.execute(&format!(
+                "UPDATE accounts SET balance = {balance}, note = '{note}' WHERE id = {id}"
+            ))?;
+        }
+    }
+    db.execute(&format!(
+        "INSERT INTO journal VALUES ({session}, {number}, {source}, {target}, {amount})"
+    ))?;
+    db.execute("COMMIT")?;
+    Ok(())
+}
+
+/// Checks that the balances are what the transfers in the journal add up to.
+/// Returns the numbers of each session's transfers.
+fn check_books(db: &mut Database) -> HashMap<i64, HashSet<i64>> {
+    db.execute("BEGIN").unwrap();
+    let accounts = numbers(db, "SELECT id, balance FROM accounts").unwrap();
+    let journal = numbers(db, "SELECT * FROM journal").unwrap();
+    db.execute("COMMIT").unwrap();
+    let mut expected: HashMap<i64, i64> = (0..ACCOUNTS).map(|id| (id, BALANCE)).collect();
+    let mut transfers: HashMap<i64, HashSet<i64>> = HashMap::new();
+    for entry in journal {
+        let [session, number, source, target, amount] = entry[..] else {
+            panic!("{entry:?}");
+        };
+        *expected.get_mut(&source).unwrap() -= amount;
+        *expected.get_mut(&target).unwrap() += amount;
+        let new = transfers.entry(session).or_default().insert(number);
+        assert!(new, "transfer {number} of session {session} is there twice");
+    }
+    assert_eq!(accounts.len() as i64, ACCOUNTS);
+    let accounts: HashMap<i64, i64> = accounts.iter().map(|a| (a[0], a[1])).collect();
+    assert_eq!(accounts, expected);
+    transfers
+}
+
+/// Checks that all that was confirmed is there, and nothing that can't be.
+fn check_transfers(path: &Path, sessions: i64) -> i64 {
+    let mut db = open(path);
+    let transfers = check_books(&mut db);
+    db.close().unwrap();
+    let mut total = 0;
+    for session in 0..sessions {
+        let confirmed = confirmed(path, session);
+        let found = transfers.get(&session).map_or(0, HashSet::len) as i64;
+        // A program may have been killed after a commit, but before it wrote
+        // that down.
+        assert!(
+            found == confirmed || found == confirmed + 1,
+            "session {session} confirmed {confirmed} transfers, but {found} are there"
+        );
+        for number in 0..found {
+            assert!(transfers[&session].contains(&number), "{session}: {number}");
+        }
+        total += found;
+    }
+    let found: usize = transfers.values().map(HashSet::len).sum();
+    assert_eq!(found as i64, total);
+    total
+}
+
+/// The files that should be gone once nobody has the database open.
+fn leftovers(path: &Path) -> Vec<PathBuf> {
+    let files = ["-log", "-log2", "-lock"].into_iter().map(|ending| {
+        let mut file = path.as_os_str().to_owned();
+        file.push(ending);
+        PathBuf::from(file)
+    });
+    files.filter(|file| file.exists()).collect()
+}
+
+#[test]
+fn killed_programs_lose_no_transfers() {
+    let folder = TempFolder::new("transfers");
+    let path = folder.0.join("bank.tradewind");
+    let mut db = open(&path);
+    db.execute("CREATE TABLE accounts (id INTEGER, balance INTEGER, note TEXT)")
+        .unwrap();
+    db.execute(
+        "CREATE TABLE journal \
+         (session INTEGER, number INTEGER, source INTEGER, target INTEGER, amount INTEGER)",
+    )
+    .unwrap();
+    let mut insert = String::from("INSERT INTO accounts VALUES ");
+    for id in 0..ACCOUNTS {
+        let comma = if id == 0 { "" } else { ", " };
+        write!(insert, "{comma}({id}, {BALANCE}, '')").unwrap();
+    }
+    db.execute(&insert).unwrap();
+    db.close().unwrap();
+
+    let mut random = Random::new(-1);
+    let mut programs = Programs::new();
+    let (mut kills, mut before) = (0, 0);
+    const ROUNDS: u32 = 4;
+    for round in 1..=ROUNDS {
+        let end = Instant::now() + duration() / ROUNDS;
+        let left = || end.saturating_duration_since(Instant::now());
+        for _ in 0..PROGRAMS {
+            programs.start("transfer", &path, left());
+        }
+        while !left().is_zero() {
+            let pause = Duration::from_millis(random.below(200) as u64);
+            std::thread::sleep(pause.min(left()));
+            programs.check();
+            if !left().is_zero() {
+                programs.kill(random.below(PROGRAMS as i64) as usize);
+                kills += 1;
+                programs.start("transfer", &path, left());
+            }
+        }
+        if round % 2 == 1 {
+            // Nobody is left to clean up, so the next to open it recovers it.
+            while !programs.running.is_empty() {
+                programs.kill(0);
+            }
+        } else {
+            // If the kills have left anybody waiting for ever, this fails.
+            programs.finish(end);
+        }
+        let total = check_transfers(&path, programs.started * SESSIONS);
+        // A slow computer may not get far in a short round.
+        assert!(total >= before, "transfers are gone after round {round}");
+        before = total;
+        assert_eq!(leftovers(&path), [] as [PathBuf; 0]);
+    }
+    assert!(before > 0);
+    println!("{before} transfers, {kills} programs killed while others went on");
+}
+
+/// Opens one of a few databases, which may not exist yet, adds a row and closes
+/// it again. Often nobody else has it open then, or somebody is just about to
+/// open or close it.
+fn open_and_close(path: &Path, session: i64, end: Instant) {
+    let mut random = Random::new(session);
+    for number in 0.. {
+        if Instant::now() >= end {
+            break;
+        }
+        // New ones every now and then, at about the same time for everybody.
+        // With few sessions for each, one of them is often the last to close.
+        let left = end.saturating_duration_since(Instant::now());
+        let (time, which) = (left.as_millis() / 250, random.below(4));
+        let path = path.with_extension(format!("{time}-{which}.tradewind"));
+        let mut db = open(&path);
+        match db.execute("CREATE TABLE t (session INTEGER, number INTEGER)") {
+            // Somebody else was faster.
+            Ok(_) | Err(Error::Semantic(_) | Error::Conflict(_)) => {}
+            Err(e) => panic!("{e}"),
+        }
+        for _ in 0..random.below(3) + 1 {
+            db.execute(&format!("INSERT INTO t VALUES ({session}, {number})"))
+                .unwrap();
+        }
+        let sql = format!("SELECT number FROM t WHERE session = {session}");
+        let found = numbers(&mut db, &sql).unwrap();
+        assert!(found.contains(&vec![number]), "{number} is missing");
+        db.close().unwrap();
+    }
+}
+
+#[test]
+fn programs_open_and_close_at_the_same_time() {
+    let folder = TempFolder::new("open");
+    let path = folder.0.join("shared");
+    let mut programs = Programs::new();
+    let end = Instant::now() + duration();
+    for _ in 0..PROGRAMS {
+        programs.start("open", &path, duration());
+    }
+    programs.finish(end);
+    let mut databases = 0;
+    for entry in std::fs::read_dir(&folder.0).unwrap() {
+        let path = entry.unwrap().path();
+        // The last to close each of them has removed everything else.
+        assert!(
+            path.extension().is_some_and(|e| e == "tradewind"),
+            "{path:?}"
+        );
+        let mut db = open(&path);
+        assert!(!numbers(&mut db, "SELECT * FROM t").unwrap().is_empty());
+        databases += 1;
+    }
+    assert!(databases > 1, "{databases}");
+}

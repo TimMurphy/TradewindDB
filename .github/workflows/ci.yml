@@ -29,17 +29,51 @@ jobs:
       - run: cargo +stable fmt --check
       - run: cargo +stable clippy --locked --all-targets -- -D warnings
 
-  test:
-    name: Test on ${{ matrix.os }}
+  # The tests in four parts, which run at the same time.
+  shard:
+    name: ${{ matrix.shard.name }} on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
+        shard:
+          - name: Crash tests
+            run: cargo +stable test --locked --lib -- testing::crash_tests
+          - name: Program tests
+            run: cargo +stable test --locked --lib -- testing::program_tests
+          # All that the two above leave out, so that no new test is missed.
+          - name: Other tests
+            run: |
+              cargo +stable test --locked --lib -- --skip testing::crash_tests --skip testing::program_tests
+              cargo +stable test --locked --bins --test '*'
+              cargo +stable test --locked --doc
+          # The others include these too, but only for a few seconds.
+          - name: Stress tests
+            run: TRADEWIND_STRESS_SECONDS=60 cargo +stable test --locked --test stress
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - run: rustup toolchain install stable --profile minimal
-      - run: cargo +stable test --locked
+      - run: ${{ matrix.shard.run }}
+        # Stops at the first error on every platform, Windows included.
+        shell: bash
+
+  # The rules for `main` require checks with these names. Each stands for the
+  # shards of all platforms. Without `always()`, GitHub would skip them if a
+  # shard failed, and count that as a success.
+  test:
+    name: Test on ${{ matrix.os }}
+    needs: shard
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - run: test "$RESULT" = success
+        env:
+          RESULT: ${{ needs.shard.result }}

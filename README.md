@@ -90,7 +90,7 @@ To back up a database, copy it while no program has it open and there are no log
 - `src/storage/`: pages, B+trees, the write-ahead logs, and the locks that sessions share
 - `src/bin/tradewind.rs`: the shell
 - `src/testing/`: a simulated disk, and tests in which programs crash or run at the same time
-- `tests/`: tests of the public API and of the shell
+- `tests/`: tests of the public API and of the shell, and stress tests in which several programs use a database and some are killed
 
 ## License
 

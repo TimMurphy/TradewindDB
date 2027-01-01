@@ -24,7 +24,7 @@ TradewindDB is a database engine that supports SQL. It is written from scratch i
 
 ## Platforms
 
-TradewindDB runs on Linux, macOS and Windows. Every pull request, and every push to `main`, is tested on all three with the current stable Rust, and has to pass `cargo fmt --check` and `cargo clippy` without warnings.
+TradewindDB runs on Linux, macOS and Windows. Every pull request, and every push to `main`, is tested on all three with the current stable Rust, and has to pass `cargo fmt --check` and `cargo clippy` without warnings. The stress tests, in which real programs share databases and some are killed, also run there for a minute. The tests are split into four parts that run at the same time.
 
 ## Components
 
@@ -83,7 +83,7 @@ Rows can be changed and deleted.
 
 ## Milestone 4
 
-Many readers and writers can use a database at once, from threads of one program and from separate programs. This works. What is left is to test it more.
+Many readers and writers can use a database at once, from threads of one program and from separate programs. This is done.
 
 ### Behavior
 
@@ -111,7 +111,7 @@ Many readers and writers can use a database at once, from threads of one program
 4. The lock folder, and opening, closing and cleaning up after a killed program. Done.
 5. Waiting for rows, detecting circles, and `Conflict`. Done. From here on, a database can be opened more than once.
 6. Commits that share a sync. Done.
-7. Stress tests with real processes on every platform.
+7. Stress tests with real processes on every platform. Done.
 
 ## Storage format
 
@@ -201,3 +201,5 @@ Many readers and writers can use a database at once, from threads of one program
 | 2027-01-01 | Something else in place of the lock folder or its files is refused and left alone. Opening a database needs a little free disk space. |
 | 2027-01-01 | A database can be opened more than once. Transactions claim the rows that they change in files in the lock folder, wait for each other, and fail with `Conflict` or `Timeout`. |
 | 2027-01-01 | Commits from several sessions share a sync. Snapshots only have commits that have been synced. |
+| 2027-01-01 | Added stress tests with real programs, which also run for a minute on every platform. Milestone 4 is done. |
+| 2027-01-01 | The tests of each platform run in four parts at the same time. |
