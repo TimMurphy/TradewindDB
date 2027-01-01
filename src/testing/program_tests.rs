@@ -2306,3 +2306,337 @@ fn a_log_that_lost_commits_stops_every_session() {
     let found = balances(&mut session(&disk)).unwrap();
     assert_eq!(found, [(0, 1), (1, 100)]);
 }
+
+fn disk_with_references() -> SimDisk {
+    let disk = SimDisk::new();
+    session(&disk)
+        .execute_script(
+            "CREATE TABLE p (id INTEGER PRIMARY KEY, n INTEGER);
+             CREATE TABLE c (id INTEGER PRIMARY KEY, p INTEGER REFERENCES p);
+             INSERT INTO p VALUES (1, 0), (2, 0), (3, 0); INSERT INTO c VALUES (1, 1), (2, NULL)",
+        )
+        .unwrap();
+    disk
+}
+
+/// How many rows refer to one that isn't there.
+fn broken_references(db: &mut Database) -> Result<usize, Error> {
+    let sql = "SELECT c.id FROM c LEFT JOIN p ON c.p = p.id WHERE c.p IS NOT NULL AND p.id IS NULL";
+    match db.execute(sql)? {
+        QueryResult::Rows { rows, .. } => Ok(rows.len()),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Two transactions can't break a foreign key together, whichever is first.
+#[test]
+fn transactions_keep_references_right_together() {
+    const NEEDED: &str = "constraint violated: a row of table 'p' can't be changed or deleted, \
+                          because the rule 'c_p_fkey' of table 'c' needs it: FOREIGN KEY (p) \
+                          REFERENCES p (id)";
+    const MISSING: &str = "constraint violated: a row of table 'c' breaks the rule 'c_p_fkey': \
+                           FOREIGN KEY (p) REFERENCES p (id)";
+    let refer = [
+        "INSERT INTO c VALUES (3, 2)",
+        "UPDATE c SET p = 2 WHERE id = 2",
+        "INSERT INTO c VALUES (2, 2) ON CONFLICT (id) DO UPDATE SET p = excluded.p",
+    ];
+    let remove = [
+        "DELETE FROM p WHERE id = 2",
+        "UPDATE p SET id = 5 WHERE id = 2",
+    ];
+    for (refer, remove) in refer
+        .iter()
+        .flat_map(|r| remove.iter().map(move |d| (r, d)))
+    {
+        let run = |steps: &[(usize, &str, &str)]| {
+            let disk = disk_with_references();
+            take_turns(&disk, steps);
+            assert_eq!(
+                broken_references(&mut session(&disk)).unwrap(),
+                0,
+                "{steps:?}"
+            );
+        };
+        // Whoever comes second waits for the other, and then notices what it did.
+        run(&[
+            (0, "BEGIN", "fine"),
+            (0, refer, "fine"),
+            (1, remove, "timeout"),
+            (0, "COMMIT", "fine"),
+            (1, remove, NEEDED),
+        ]);
+        run(&[
+            (0, "BEGIN", "fine"),
+            (0, remove, "fine"),
+            (1, refer, "timeout"),
+            (0, "COMMIT", "fine"),
+            (1, refer, MISSING),
+        ]);
+        run(&[
+            (0, "BEGIN", "fine"),
+            (0, refer, "fine"),
+            (1, remove, "timeout"),
+            (0, "ROLLBACK", "fine"),
+            (1, remove, "fine"),
+        ]);
+        // The snapshot is from before.
+        run(&[
+            (0, "BEGIN", "fine"),
+            (0, "SELECT * FROM p", "3 rows"),
+            (1, refer, "fine"),
+            (0, remove, "conflict"),
+        ]);
+        run(&[
+            (0, "BEGIN", "fine"),
+            (0, "SELECT * FROM p", "3 rows"),
+            (1, remove, "fine"),
+            (0, refer, "conflict"),
+        ]);
+    }
+    // Neither knows what the other does, because nothing has referred to the table.
+    for (create, refer) in [
+        (
+            "CREATE TABLE d (q INTEGER REFERENCES q)",
+            "INSERT INTO d VALUES (2)",
+        ),
+        (
+            "ALTER TABLE q ADD q INTEGER REFERENCES q",
+            "UPDATE q SET q = 2 WHERE id = 1",
+        ),
+    ] {
+        for remove in [
+            "DELETE FROM q WHERE id = 2",
+            "UPDATE q SET id = 5 WHERE id = 2",
+        ] {
+            let disk = SimDisk::new();
+            let sql = "CREATE TABLE q (id INTEGER PRIMARY KEY); INSERT INTO q VALUES (1), (2)";
+            session(&disk).execute_script(sql).unwrap();
+            take_turns(
+                &disk.fork(),
+                &[
+                    (0, "BEGIN", "fine"),
+                    (0, create, "fine"),
+                    (0, refer, "fine"),
+                    (1, remove, "fine"),
+                    (0, "COMMIT", "conflict"),
+                ],
+            );
+            take_turns(
+                &disk.fork(),
+                &[
+                    (1, "BEGIN", "fine"),
+                    (1, remove, "fine"),
+                    (0, create, "fine"),
+                    (0, refer, "fine"),
+                    (1, "COMMIT", "conflict"),
+                ],
+            );
+            // Other rows don't get in the way.
+            take_turns(
+                &disk,
+                &[
+                    (0, "BEGIN", "fine"),
+                    (0, create, "fine"),
+                    (0, refer, "fine"),
+                    (1, "INSERT INTO q VALUES (3)", "fine"),
+                    (0, "COMMIT", "fine"),
+                ],
+            );
+        }
+    }
+    let disk = disk_with_references();
+    take_turns(
+        &disk,
+        &[
+            // Several can refer to the same row at once.
+            (0, "BEGIN", "fine"),
+            (1, "BEGIN", "fine"),
+            (0, "INSERT INTO c VALUES (3, 2)", "fine"),
+            (1, "INSERT INTO c VALUES (4, 2)", "fine"),
+            // What nothing refers to isn't held up, and neither are other columns.
+            (1, "UPDATE p SET n = 1 WHERE id = 2", "fine"),
+            (1, "DELETE FROM p WHERE id = 3", "fine"),
+            (1, "COMMIT", "fine"),
+            (0, "COMMIT", "fine"),
+            // What the transaction has changed itself isn't a conflict.
+            (0, "BEGIN", "fine"),
+            (0, "DELETE FROM c WHERE p = 2", "fine"),
+            (1, "INSERT INTO c VALUES (5, 1)", "fine"),
+            (0, "DELETE FROM p WHERE id = 2", "fine"),
+            (0, "COMMIT", "fine"),
+        ],
+    );
+    assert_eq!(broken_references(&mut session(&disk)).unwrap(), 0);
+}
+
+/// What a foreign key needs can't go while somebody is adding it.
+#[test]
+fn what_a_new_foreign_key_needs_is_kept() {
+    let create = "CREATE TABLE d (n INTEGER REFERENCES p (n))";
+    let disk = || {
+        let disk = disk_with_references();
+        let sql =
+            "UPDATE p SET n = id; CREATE UNIQUE INDEX i ON p (n); CREATE UNIQUE INDEX j ON p (n)";
+        session(&disk).execute_script(sql).unwrap();
+        disk
+    };
+    let needed = |name: &str| {
+        format!(
+            "index '{name}' can't be dropped, because the rule 'd_n_fkey' of table 'd' needs it"
+        )
+    };
+    take_turns(
+        &disk(),
+        &[
+            (0, "BEGIN", "fine"),
+            (0, create, "fine"),
+            (1, "DROP INDEX i", "timeout"),
+            (
+                1,
+                "DROP TABLE p",
+                "table 'p' can't be dropped, because the rule 'c_p_fkey' of table 'c' refers to it",
+            ),
+            (0, "COMMIT", "fine"),
+            (1, "DROP INDEX i", "fine"),
+            (1, "DROP INDEX j", &needed("j")),
+        ],
+    );
+    // Each of them leaves the other index.
+    take_turns(
+        &disk(),
+        &[
+            (0, create, "fine"),
+            (0, "BEGIN", "fine"),
+            (1, "BEGIN", "fine"),
+            (0, "DROP INDEX i", "fine"),
+            (1, "SELECT * FROM p", "3 rows"),
+            (0, "COMMIT", "fine"),
+            (1, "DROP INDEX j", "conflict"),
+            (1, "ROLLBACK", "fine"),
+            (1, "DROP INDEX j", &needed("j")),
+        ],
+    );
+    take_turns(
+        &disk(),
+        &[
+            (0, "DROP INDEX i", "fine"),
+            (0, "BEGIN", "fine"),
+            (0, "SELECT * FROM p", "3 rows"),
+            (1, "DROP INDEX j", "fine"),
+            (0, create, "conflict"),
+        ],
+    );
+    // The same if the table refers to itself.
+    take_turns(
+        &disk(),
+        &[
+            (0, "DROP INDEX i", "fine"),
+            (0, "BEGIN", "fine"),
+            (0, "SELECT * FROM p", "3 rows"),
+            (1, "DROP INDEX j", "fine"),
+            (
+                0,
+                "ALTER TABLE p ADD up INTEGER REFERENCES p (n)",
+                "conflict",
+            ),
+        ],
+    );
+    take_turns(
+        &disk(),
+        &[
+            (0, "CREATE TABLE q (id INTEGER PRIMARY KEY)", "fine"),
+            (0, "BEGIN", "fine"),
+            (0, "SELECT * FROM q", "0 rows"),
+            (1, "CREATE TABLE r (q INTEGER REFERENCES q)", "fine"),
+            (0, "DROP TABLE q", "conflict"),
+            (0, "ROLLBACK", "fine"),
+            (0, "BEGIN", "fine"),
+            (0, "DROP TABLE r", "fine"),
+            (0, "DROP TABLE q", "fine"),
+            (1, "CREATE TABLE s (q INTEGER REFERENCES q)", "timeout"),
+            (0, "COMMIT", "fine"),
+            (
+                1,
+                "CREATE TABLE s (q INTEGER REFERENCES q)",
+                "there is no table 'q'",
+            ),
+        ],
+    );
+}
+
+/// Programs add, change and remove rows that refer to each other, and the tables
+/// with them. At no time does any of them see a reference to nothing.
+#[test]
+fn references_stay_right_while_programs_change_rows() {
+    let counts = Mutex::new([0; 3]);
+    for seed in 0..300 {
+        let disk = disk_with_references();
+        if seed % 2 == 0 {
+            let mut db = session(&disk);
+            db.execute("CREATE INDEX i ON c (p)").unwrap();
+        }
+        interleave(&disk, seed, 3, |index, disk| {
+            let mut random = Random::new(seed * 10 + index as u64);
+            let mut db = Database::open_on(Box::new(disk.clone())).unwrap();
+            db.set_wait_limit(Some(Duration::from_secs(5)));
+            for _ in 0..4 {
+                let size = random.below(3) + 1;
+                let is_open = random.below(2) == 0;
+                let mut statements = Vec::new();
+                for _ in 0..size {
+                    let (a, b) = (random.below(4) + 1, random.below(4) + 1);
+                    statements.push(match random.below(12) {
+                        0..=2 => format!("INSERT INTO c VALUES ({}, {b})", random.below(50)),
+                        3 => format!("UPDATE c SET p = {a} WHERE id < {}", random.below(50)),
+                        4 => format!("DELETE FROM c WHERE p = {a}"),
+                        5 | 6 => format!("DELETE FROM p WHERE id = {a}"),
+                        7 => format!("UPDATE p SET id = {a} WHERE id = {b}"),
+                        8 => "UPDATE p SET id = 5 - id".into(),
+                        9 | 10 => format!("INSERT INTO p VALUES ({a}, 0) ON CONFLICT DO NOTHING"),
+                        _ if !is_open => "ALTER TABLE c RENAME TO e".into(),
+                        _ => format!(
+                            "DROP TABLE c; CREATE TABLE c (id INTEGER PRIMARY KEY, p INTEGER \
+                             REFERENCES p); INSERT INTO c SELECT id, id FROM p; \
+                             INSERT INTO c VALUES ({}, {b}) ON CONFLICT DO NOTHING",
+                            random.below(50)
+                        ),
+                    });
+                }
+                let mut result = Ok(());
+                if is_open {
+                    statements.insert(0, "BEGIN".into());
+                    statements.push("COMMIT".into());
+                }
+                for sql in statements {
+                    result = result.and_then(|()| db.execute_script(&sql));
+                    if sql.starts_with("ALTER") && result.is_ok() {
+                        result = db.execute_script("ALTER TABLE e RENAME TO c");
+                    }
+                }
+                let kind = match result {
+                    Ok(()) => 0,
+                    Err(Error::Conflict(_) | Error::Timeout) => 1,
+                    // Another may have renamed or dropped the table.
+                    Err(Error::Constraint(_) | Error::Semantic(_)) => 2,
+                    Err(e) => panic!("seed {seed}: {e}"),
+                };
+                counts.lock().unwrap()[kind] += 1;
+                if db.in_transaction() {
+                    db.execute("ROLLBACK").unwrap();
+                }
+                match broken_references(&mut db) {
+                    Ok(count) => assert_eq!(count, 0, "seed {seed}"),
+                    Err(Error::Semantic(_)) => {}
+                    Err(e) => panic!("seed {seed}: {e}"),
+                }
+            }
+            db.close().unwrap();
+        });
+        let mut db = session(&disk);
+        assert_eq!(broken_references(&mut db).unwrap(), 0, "seed {seed}");
+        check_indexes(&mut db);
+    }
+    let counts = counts.into_inner().unwrap();
+    assert!(counts.iter().all(|&count| count > 100), "{counts:?}");
+}

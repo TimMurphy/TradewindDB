@@ -774,7 +774,7 @@ fn a_link_is_not_what_it_leads_to() {
 mod tests {
     use super::*;
     use crate::interrupt::Interrupter;
-    use crate::storage::claims::Claims;
+    use crate::storage::claims::{Claims, Kind};
 
     /// Otherwise a session could overlook what others have claimed.
     #[cfg(unix)]
@@ -790,7 +790,14 @@ mod tests {
         let claims = disk.folder.join("claims-1");
         std::os::unix::fs::symlink(&claims, &claims).unwrap();
         assert!(disk.exists(FileId::Claims(0)));
-        let result = Claims::default().claim(&mut disk, 1, &[1], None, &Interrupter::default());
+        let result = Claims::default().claim(
+            &mut disk,
+            1,
+            Kind::Rows,
+            &[1],
+            None,
+            &Interrupter::default(),
+        );
         assert!(result.is_err());
         fs::remove_file(&claims).unwrap();
         disk.remove_folder();
@@ -812,13 +819,21 @@ mod tests {
         let mut sessions: Vec<_> = (0..10).map(open).collect();
         for (number, (claims, disk)) in sessions.iter_mut().enumerate() {
             claims
-                .claim(disk, 1, &[number as u64], None, &Interrupter::default())
+                .claim(
+                    disk,
+                    1,
+                    Kind::Rows,
+                    &[number as u64],
+                    None,
+                    &Interrupter::default(),
+                )
                 .unwrap();
         }
         for (claims, disk) in &mut sessions {
             let result = claims.claim(
                 disk,
                 1,
+                Kind::Rows,
                 &[0, 9],
                 Some(Duration::ZERO),
                 &Interrupter::default(),

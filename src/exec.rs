@@ -357,6 +357,8 @@ fn alter_table(
                 Some("it can't be NULL and has no default")
             } else if rules.checks.iter().any(others) {
                 Some("it has a CHECK with other columns")
+            } else if !rules.foreign_keys.is_empty() && value != Value::Null {
+                Some("it has a default that refers to another row")
             } else if checks.test(&row).is_err() {
                 Some("its default breaks its CHECK")
             } else {
@@ -470,7 +472,7 @@ struct Inserter<'t> {
     table: &'t Table,
     numbers: Numbers,
     checks: Checks<'t>,
-    keys: KeyChanges,
+    keys: KeyChanges<'t>,
     returning: Option<Returning>,
     /// Queries don't see any of the new rows, so these are added at the end.
     rows: Vec<NewRow>,
@@ -551,7 +553,7 @@ fn insert(
         table,
         numbers,
         checks: Checks::new(table, now, |_| true)?,
-        keys: KeyChanges::default(),
+        keys: KeyChanges::new(catalog, table),
         returning: Returning::new(source, table, returning)?,
         rows: Vec::new(),
         waits: conflict.is_some(),
@@ -618,7 +620,7 @@ fn insert(
     for row in rows {
         changes.insert(table.id, row);
     }
-    changes::check_unique(pager, changes, catalog, table, &keys)?;
+    changes::check_keys(pager, changes, catalog, table, &keys)?;
     let result = QueryResult::Inserted(count);
     Ok(Returning::finish(returning, result))
 }
@@ -1053,7 +1055,7 @@ fn update(
     let updater = Updater::new(table, values, now, used, &returning)?;
 
     // Changed only after the scan, which reads `changes`.
-    let (mut rows, mut keys) = (Vec::new(), KeyChanges::default());
+    let (mut rows, mut keys) = (Vec::new(), KeyChanges::new(catalog, table));
     let used = updater.used.clone();
     scan(source, table, filter, used, |source, id, row, encoded| {
         let new = updater.change(source, &mut numbers, row)?;
@@ -1073,7 +1075,7 @@ fn update(
     for (id, row) in rows {
         changes.replace(table.id, id, row)?;
     }
-    changes::check_unique(pager, changes, catalog, table, &keys)?;
+    changes::check_keys(pager, changes, catalog, table, &keys)?;
     let result = QueryResult::Updated(count);
     Ok(Returning::finish(returning, result))
 }
@@ -1132,7 +1134,7 @@ fn delete(
         is_sample: false,
     };
     let mut returning = Returning::new(source, table, returning)?;
-    let (mut ids, mut keys) = (Vec::new(), KeyChanges::default());
+    let (mut ids, mut keys) = (Vec::new(), KeyChanges::new(catalog, table));
     let used = used_columns(table, &returning);
     scan(source, table, filter, used, |source, id, row, _| {
         ids.push(id);
@@ -1146,16 +1148,18 @@ fn delete(
     for &id in &ids {
         changes.remove(table.id, id)?;
     }
-    changes::check_unique(pager, changes, catalog, table, &keys)?;
+    changes::check_keys(pager, changes, catalog, table, &keys)?;
     let result = QueryResult::Deleted(ids.len() as u64);
     Ok(Returning::finish(returning, result))
 }
 
-/// The columns of changed rows that are needed for the indexes, and for what the
+/// The columns of changed rows that are needed for the keys, and for what the
 /// statement gives back.
 fn used_columns(table: &Table, returning: &Option<Returning>) -> Vec<bool> {
     let usable = table.indexes.iter().filter(|index| index.is_usable());
-    let mut used = table.columns_in(usable.map(|index| &index.columns[..]));
+    let foreign_keys = table.foreign_keys.iter().map(|key| &key.columns[..]);
+    let used = usable.map(|index| &index.columns[..]).chain(foreign_keys);
+    let mut used = table.columns_in(used);
     for expr in returning.iter().flat_map(|returning| &returning.exprs) {
         expr::add_columns(expr, &mut used);
     }

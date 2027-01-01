@@ -5,8 +5,8 @@ use std::sync::Arc;
 use super::ast::{
     Aggregate, Alteration, Assignments, Cast, Column, ColumnDefault, Command, CompareOp, Condition,
     Expr, From, Function, Identity, Insert, Item, JoinCondition, Joined, Kind, Name, NewCheck,
-    NewRows, OnConflict, Operator, OrderBy, Rules, Select, SetOperator, Statement, Subquery,
-    Summary, UniqueKey,
+    NewForeignKey, NewRows, OnConflict, Operator, OrderBy, Rules, Select, SetOperator, Statement,
+    Subquery, Summary, UniqueKey,
 };
 use super::lexer::{MAX_PARAMETERS, Token, is_word_byte, syntax_error, tokenize};
 use crate::decimal::{Decimal, MAX_DIGITS};
@@ -531,9 +531,10 @@ impl<'a> Parser<'a> {
             let after = p.tokens.get(p.pos + 2).map(|(token, _)| token);
             let is_rule = match p.peek() {
                 Token::Word(w) if w == "check" => next == Some(&Token::LeftParen),
+                Token::Word(w) if w == "foreign" => primary,
                 // Before a type, it is the name of a column.
                 Token::Word(w) if w == "constraint" => {
-                    matches!(after, Some(Token::Word(w)) if w == "check")
+                    matches!(after, Some(Token::Word(w)) if w == "check" || w == "foreign")
                         && !matches!(next, Some(Token::Word(w)) if TYPES.contains(&&w[..]))
                 }
                 _ => false,
@@ -551,7 +552,7 @@ impl<'a> Parser<'a> {
                 let columns = p.parenthesized_list(|p| p.identifier("a column name"))?;
                 rules.keys.push(UniqueKey { columns, primary });
             } else if is_rule && !columns.is_empty() {
-                rules.checks.push(p.check(None)?);
+                p.rule(None, &mut rules)?;
             } else {
                 columns.push(p.column(&mut rules)?);
             }
@@ -589,21 +590,47 @@ impl<'a> Parser<'a> {
         Ok(Statement::AlterTable { name, change })
     }
 
-    /// Parses `CHECK (...)`, maybe with a name.
-    fn check(&mut self, column: Option<&str>) -> Result<NewCheck> {
+    /// Parses a `CHECK` or foreign key, maybe with a name, and adds it to `rules`.
+    /// `column` is the one that it is written after.
+    fn rule(&mut self, column: Option<&str>, rules: &mut Rules) -> Result<()> {
         let name = match self.accept_word("constraint") {
             true => Some(self.identifier("a name for the rule")?),
             false => None,
         };
-        self.expect_word("check")?;
-        self.expect(&Token::LeftParen)?;
-        let condition = self.condition()?;
-        self.expect(&Token::RightParen)?;
-        Ok(NewCheck {
+        if self.accept_word("check") {
+            self.expect(&Token::LeftParen)?;
+            let condition = self.condition()?;
+            self.expect(&Token::RightParen)?;
+            rules.checks.push(NewCheck {
+                name,
+                column: column.map(String::from),
+                condition,
+            });
+            return Ok(());
+        }
+        let columns = match column {
+            Some(column) if self.accept_word("references") => vec![column.to_string()],
+            None if self.accept_word("foreign") => {
+                self.expect_word("key")?;
+                let columns = self.parenthesized_list(|p| p.identifier("a column name"))?;
+                self.expect_word("references")?;
+                columns
+            }
+            Some(_) => return Err(self.expected("CHECK or REFERENCES")),
+            None => return Err(self.expected("CHECK or FOREIGN KEY")),
+        };
+        let table = self.identifier("a table name")?;
+        let others = match *self.peek() == Token::LeftParen {
+            true => Some(self.parenthesized_list(|p| p.identifier("a column name"))?),
+            false => None,
+        };
+        rules.foreign_keys.push(NewForeignKey {
             name,
-            column: column.map(String::from),
-            condition,
-        })
+            columns,
+            table,
+            others,
+        });
+        Ok(())
     }
 
     fn condition(&mut self) -> Result<Condition> {
@@ -663,8 +690,8 @@ impl<'a> Parser<'a> {
                 not_null = true;
                 continue;
             }
-            if self.is_word(&["check", "constraint"]) {
-                rules.checks.push(self.check(Some(&name))?);
+            if self.is_word(&["check", "constraint", "references"]) {
+                self.rule(Some(&name), rules)?;
                 continue;
             }
             let primary = !has_key && self.accept_word("primary");

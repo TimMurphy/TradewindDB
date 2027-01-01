@@ -9,6 +9,7 @@ use std::ops::{Bound, ControlFlow};
 
 use crate::catalog::{self, Build, Catalog, Index, Table};
 use crate::error::{Error, Result};
+use crate::foreign::References;
 use crate::identity::Numbers;
 use crate::lookup::{Lookup, Ordered};
 use crate::query::Source;
@@ -19,7 +20,7 @@ use crate::storage::{entry, row};
 use crate::value::Value;
 
 /// Identifies a table during a transaction.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum TableId {
     /// A table in the file, by its number.
     Stored(u32),
@@ -56,10 +57,10 @@ struct TableChanges {
 }
 
 /// What a statement does to the unique keys of a table.
-#[derive(Default)]
-pub struct KeyChanges {
+pub struct KeyChanges<'c> {
     /// For each of the table's indexes.
     indexes: Vec<IndexKeys>,
+    references: References<'c>,
 }
 
 #[derive(Default)]
@@ -71,7 +72,14 @@ struct IndexKeys {
     added: Vec<Vec<u8>>,
 }
 
-impl KeyChanges {
+impl KeyChanges<'_> {
+    pub fn new<'c>(catalog: &'c Catalog, table: &'c Table) -> KeyChanges<'c> {
+        KeyChanges {
+            indexes: Vec::new(),
+            references: References::new(catalog, table),
+        }
+    }
+
     /// Adds a row that is inserted, changed or deleted. `old` is what it was
     /// before, and `new` is what it will be. Fails if that has too large a key.
     pub fn add(
@@ -98,7 +106,7 @@ impl KeyChanges {
                 keys.added.extend(new);
             }
         }
-        Ok(())
+        self.references.add(old, new)
     }
 }
 
@@ -140,6 +148,12 @@ impl Changes {
             RowId::New(number) => changes.new.remove(&number),
         };
         changes.forget_large(old, &[])
+    }
+
+    /// Whether the transaction has changed or deleted a row in the file.
+    pub fn has_changed(&self, table: TableId, row: u64) -> bool {
+        let changes = self.tables.get(&table);
+        changes.is_some_and(|changes| changes.stored.contains_key(&row))
     }
 
     /// The large values of a table that aren't in the file yet.
@@ -370,6 +384,26 @@ fn same_key() -> Error {
     )
 }
 
+/// Checks the keys of a table once a statement has added its changes of rows to
+/// `changes`. If this fails, they have to be forgotten, with all others of the
+/// transaction.
+pub fn check_keys(
+    pager: &mut Pager,
+    changes: &mut Changes,
+    catalog: &Catalog,
+    table: &Table,
+    keys: &KeyChanges,
+) -> Result<()> {
+    check_unique(pager, changes, catalog, table, keys)?;
+    let source = &mut Source {
+        pager,
+        changes,
+        catalog,
+        is_sample: false,
+    };
+    keys.references.check(source)
+}
+
 /// Makes sure that no two rows have the same key in a unique index, once a
 /// statement has added its changes of rows to `changes`. If this fails, they
 /// have to be forgotten, with all others of the transaction.
@@ -377,7 +411,7 @@ fn same_key() -> Error {
 /// Claims the keys that the statement adds and removes. Waits if another
 /// transaction has done the same with one of them, and fails if it was
 /// committed since the snapshot.
-pub fn check_unique(
+fn check_unique(
     pager: &mut Pager,
     changes: &mut Changes,
     catalog: &Catalog,
@@ -453,16 +487,26 @@ impl KeyFinder<'_> {
         matches!(self.table.id, TableId::Stored(_)) && self.index().number != 0
     }
 
-    pub fn find(&mut self, source: &mut Source, key: &Vec<u8>) -> Result<Option<RowId>> {
+    /// Whether the transaction itself has added or changed the row with this key.
+    pub fn is_own(&self, source: &Source, key: &Vec<u8>) -> bool {
         let changes = source.changes.tables.get(&self.table.id);
         let own = changes.and_then(|changes| changes.keys.get(self.number));
-        if own.is_some_and(|own| own.contains(key)) {
+        own.is_some_and(|own| own.contains(key))
+    }
+
+    pub fn find(&mut self, source: &mut Source, key: &Vec<u8>) -> Result<Option<RowId>> {
+        if self.is_own(source, key) {
             let own = match &self.own {
                 Some(own) => own,
                 None => self.own.insert(self.read_own(source)?),
             };
             return own.get(key).copied().map(Some).ok_or_else(disagrees);
         }
+        self.find_stored(source, key)
+    }
+
+    /// The same for those that the transaction hasn't changed.
+    pub fn find_stored(&self, source: &mut Source, key: &Vec<u8>) -> Result<Option<RowId>> {
         if !self.is_stored() {
             return Ok(None);
         }
@@ -471,7 +515,7 @@ impl KeyFinder<'_> {
         };
         let row = entry::row_id(key, value)?;
         // If the transaction has changed the row, that has another key now.
-        let is_changed = changes.is_some_and(|changes| changes.stored.contains_key(&row));
+        let is_changed = source.changes.has_changed(self.table.id, row);
         Ok((!is_changed).then_some(RowId::Stored(row)))
     }
 
@@ -575,7 +619,7 @@ fn check_unchanged<K: Key>(
 
 /// Goes back to reading the snapshot. After a conflict, makes sure that the
 /// next one has what the transaction conflicts with.
-fn finish_check(pager: &mut Pager, result: Result<()>) -> Result<()> {
+pub fn finish_check(pager: &mut Pager, result: Result<()>) -> Result<()> {
     pager.show_snapshot();
     if let Err(Error::Conflict(_)) = result {
         pager.settle()?;

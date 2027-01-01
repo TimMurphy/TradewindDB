@@ -4724,3 +4724,278 @@ fn rows_can_replace_others_with_the_same_key() {
         "{result:?}"
     );
 }
+
+#[test]
+fn foreign_keys_keep_references_right() {
+    let file = TempFile::new("foreign_keys");
+    let mut db = file.open();
+    for sql in [
+        "CREATE TABLE ports (id INTEGER PRIMARY KEY, land TEXT, \"The Code\" TEXT, UNIQUE (\"The Code\", land))",
+        "CREATE TABLE ships (name TEXT PRIMARY KEY, home INTEGER NOT NULL REFERENCES ports CHECK (home < 90),
+         land TEXT, code TEXT, leader TEXT CONSTRAINT follows REFERENCES ships (name),
+         FOREIGN KEY (land, code) REFERENCES ports (land, \"The Code\"))",
+        "INSERT INTO ports VALUES (1, 'nl', 'rtm'), (2, 'be', 'anr'), (3, 'nl', 'ams'), (4, NULL, 'x')",
+        // Rows of one statement can refer to each other in any order.
+        "INSERT INTO ships VALUES ('a', 1, 'nl', 'rtm', 'b'), ('b', 1, 'nl', 'ams', 'b')",
+        // One NULL is enough not to refer to anything.
+        "INSERT INTO ships VALUES ('c', 2, 'xx', NULL, NULL)",
+    ] {
+        db.execute(sql).unwrap();
+    }
+    let sql = "CREATE TABLE ships (\n  name TEXT PRIMARY KEY,\n  home INTEGER NOT NULL,\n  \
+               land TEXT,\n  code TEXT,\n  leader TEXT,\n  \
+               CONSTRAINT ships_home_check CHECK (home < 90),\n  \
+               CONSTRAINT ships_home_fkey FOREIGN KEY (home) REFERENCES ports (id),\n  \
+               CONSTRAINT follows FOREIGN KEY (leader) REFERENCES ships (name),\n  \
+               CONSTRAINT ships_land_code_fkey FOREIGN KEY (land, code) \
+               REFERENCES ports (land, \"the code\")\n)";
+    assert_eq!(db.tables().unwrap()[1].sql, sql);
+    db.close().unwrap();
+    let mut db = file.open();
+    assert_eq!(db.tables().unwrap()[1].sql, sql);
+
+    for index in [
+        "",
+        "CREATE INDEX i ON ships (code, home)",
+        "CREATE INDEX j ON ships (home)",
+    ] {
+        if !index.is_empty() {
+            db.execute(index).unwrap();
+        }
+        for (sql, rule) in [
+            (
+                "INSERT INTO ships VALUES ('d', 5, NULL, NULL, NULL)",
+                "ships_home_fkey",
+            ),
+            (
+                "INSERT INTO ships VALUES ('d', 1, 'be', 'rtm', NULL)",
+                "ships_land_code_fkey",
+            ),
+            (
+                "INSERT INTO ships VALUES ('d', 1, NULL, NULL, 'e')",
+                "follows",
+            ),
+            ("UPDATE ships SET home = home + 3", "ships_home_fkey"),
+            (
+                "UPDATE ships SET code = 'x' WHERE name = 'a'",
+                "ships_land_code_fkey",
+            ),
+            (
+                "UPDATE ships SET code = 'x' WHERE name = 'c'",
+                "ships_land_code_fkey",
+            ),
+            (
+                "INSERT INTO ships (name, home) VALUES ('c', 2) ON CONFLICT (name) DO UPDATE SET home = 7",
+                "ships_home_fkey",
+            ),
+        ] {
+            let error = error_of(&mut db, sql);
+            let expected =
+                format!("a row of table 'ships' breaks the rule '{rule}': FOREIGN KEY (");
+            assert!(error.contains(&expected), "{sql}: {error}");
+        }
+        for (sql, rule) in [
+            ("DELETE FROM ports WHERE id = 2", "ships_home_fkey"),
+            ("DELETE FROM ports WHERE id = 3", "ships_land_code_fkey"),
+            ("UPDATE ports SET id = id + 1", "ships_home_fkey"),
+            (
+                "UPDATE ports SET land = 'de' WHERE id = 1",
+                "ships_land_code_fkey",
+            ),
+            ("DELETE FROM ships WHERE name = 'b'", "follows"),
+            ("UPDATE ships SET name = 'z' WHERE name = 'b'", "follows"),
+            (
+                "INSERT INTO ports VALUES (2, 'x', 'y') ON CONFLICT (id) DO UPDATE SET id = 9",
+                "ships_home_fkey",
+            ),
+        ] {
+            let error = error_of(&mut db, sql);
+            let expected = format!("because the rule '{rule}' of table 'ships' needs it: FOREIGN");
+            assert!(error.contains(&expected), "{sql}: {error}");
+        }
+    }
+    // What nothing refers to can go, and keys can change hands.
+    for sql in [
+        "DELETE FROM ports WHERE id = 4",
+        "UPDATE ports SET id = 3 - id WHERE id < 3",
+        "UPDATE ports SET land = 'NL' WHERE land = 'xx'",
+        "UPDATE ships SET name = CASE name WHEN 'a' THEN 'b' ELSE 'a' END WHERE name <> 'c'",
+        "UPDATE ships SET name = 'f', leader = 'f' WHERE name = 'a'",
+        "UPDATE ships SET leader = 'f'",
+        "DELETE FROM ships WHERE name <> 'c' AND name <> 'f'",
+        "UPDATE ships SET leader = NULL WHERE name = 'c'",
+        "DELETE FROM ships WHERE name = 'f'",
+        "DELETE FROM ports WHERE id <> 2",
+    ] {
+        db.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    // A transaction sees its own changes.
+    db.execute_script(
+        "BEGIN; INSERT INTO ports (id) VALUES (10); INSERT INTO ships (name, home) VALUES ('g', 10);
+         UPDATE ships SET home = 2 WHERE name = 'g'; DELETE FROM ports WHERE id = 10; COMMIT",
+    )
+    .unwrap();
+    db.execute("BEGIN").unwrap();
+    db.execute("INSERT INTO ports (id) VALUES (10)").unwrap();
+    db.execute("INSERT INTO ships (name, home) VALUES ('h', 10)")
+        .unwrap();
+    let error = error_of(&mut db, "DELETE FROM ports WHERE id = 10");
+    assert!(error.contains("ships_home_fkey"), "{error}");
+    db.execute("ROLLBACK").unwrap();
+}
+
+#[test]
+fn foreign_keys_follow_what_they_refer_to() {
+    let file = TempFile::new("foreign_keys_altered");
+    let mut db = file.open();
+    db.execute_script(
+        "CREATE TABLE p (id INTEGER PRIMARY KEY, a TEXT, b DECIMAL(8, 2));
+         CREATE UNIQUE INDEX u ON p (b, a); CREATE UNIQUE INDEX v ON p (a, b);
+         BEGIN;
+         CREATE TABLE d (n INTEGER PRIMARY KEY, up INTEGER REFERENCES d);
+         CREATE TABLE c (a DECIMAL(5, 2), b TEXT, d INTEGER REFERENCES d,
+                         FOREIGN KEY (a, b) REFERENCES p (b, a));
+         INSERT INTO d VALUES (1, 1); INSERT INTO p VALUES (1, 'x', 1.5);
+         INSERT INTO c VALUES (1.5, 'x', 1);
+         COMMIT",
+    )
+    .unwrap();
+    // One of the two indexes is enough.
+    db.execute("DROP INDEX u").unwrap();
+    let error = error_of(&mut db, "DROP INDEX v");
+    assert!(
+        error.contains("index 'v' can't be dropped, because the rule 'c_a_b_fkey' of table 'c'"),
+        "{error}"
+    );
+    let error = error_of(&mut db, "DROP TABLE p");
+    assert!(
+        error.contains("table 'p' can't be dropped, because the rule 'c_a_b_fkey' of table 'c'"),
+        "{error}"
+    );
+    let error = error_of(&mut db, "ALTER TABLE c DROP a");
+    assert!(
+        error.contains("column 'a' can't be dropped, because the rule 'c_a_b_fkey' uses it"),
+        "{error}"
+    );
+    db.execute_script(
+        "CREATE UNIQUE INDEX w ON p (b, a); ALTER INDEX w RENAME TO x; DROP INDEX v;
+         ALTER TABLE p RENAME TO q; ALTER TABLE q RENAME a TO z; ALTER TABLE c RENAME b TO y;
+         ALTER TABLE q ADD e INTEGER REFERENCES d (n); ALTER TABLE q ADD f INTEGER UNIQUE REFERENCES q;",
+    )
+    .unwrap_err();
+    // `q` has a row, so it can't get a new key.
+    db.execute("ALTER TABLE q ADD f INTEGER REFERENCES q")
+        .unwrap();
+    db.close().unwrap();
+    let mut db = file.open();
+    let sql = |db: &mut Database, place: usize| db.tables().unwrap()[place].sql.clone();
+    assert!(
+        sql(&mut db, 0).ends_with(
+            "CONSTRAINT c_d_fkey FOREIGN KEY (d) REFERENCES d (n),\n  \
+             CONSTRAINT c_a_b_fkey FOREIGN KEY (y, a) REFERENCES q (z, b)\n)"
+        ),
+        "{}",
+        sql(&mut db, 0)
+    );
+    assert!(
+        sql(&mut db, 2).ends_with(
+            "CONSTRAINT q_e_fkey FOREIGN KEY (e) REFERENCES d (n),\n  \
+             CONSTRAINT q_f_fkey FOREIGN KEY (f) REFERENCES q (id)\n)"
+        ),
+        "{}",
+        sql(&mut db, 2)
+    );
+    let error = error_of(&mut db, "DELETE FROM q");
+    assert!(
+        error.contains("FOREIGN KEY (y, a) REFERENCES q (z, b)"),
+        "{error}"
+    );
+    for sql in [
+        "INSERT INTO c VALUES (1.50, 'y', 1)",
+        "UPDATE q SET e = 2",
+        "UPDATE q SET f = 2",
+    ] {
+        assert!(error_of(&mut db, sql).contains("breaks the rule"), "{sql}");
+    }
+    db.execute("UPDATE q SET e = 1, f = 1").unwrap();
+    // Without the table that refers to it, a table is free, also in the same
+    // transaction.
+    error_of(&mut db, "DROP TABLE d");
+    db.execute_script("BEGIN; DROP TABLE c; DROP TABLE q; DROP TABLE d; COMMIT")
+        .unwrap();
+    assert!(db.tables().unwrap().is_empty());
+}
+
+#[test]
+fn foreign_keys_that_make_no_sense_are_refused() {
+    let file = TempFile::new("wrong_foreign_keys");
+    let mut db = file.open();
+    db.execute("CREATE TABLE p (id INTEGER PRIMARY KEY, a TEXT, b DECIMAL(8, 2) UNIQUE, c REAL, UNIQUE (id, a))")
+        .unwrap();
+    db.execute("CREATE TABLE q (a INTEGER UNIQUE)").unwrap();
+    for (definition, expected) in [
+        ("x INTEGER REFERENCES r", "there is no table 'r'"),
+        ("x INTEGER REFERENCES p (z)", "table 'p' has no column 'z'"),
+        ("x INTEGER REFERENCES q", "table 'q' has no primary key"),
+        (
+            "x TEXT REFERENCES p (a)",
+            "has none with exactly these columns: a",
+        ),
+        (
+            "x INTEGER REFERENCES p (id, a)",
+            "with 1 column can't refer to 2 columns",
+        ),
+        (
+            "x REAL REFERENCES p",
+            "column 'x' is REAL and can't refer to column 'id', which is INTEGER",
+        ),
+        (
+            "x DECIMAL(8, 3) REFERENCES p (b)",
+            "can't refer to column 'b'",
+        ),
+        (
+            "x INTEGER, FOREIGN KEY (y) REFERENCES p",
+            "table 't' has no column 'y'",
+        ),
+        (
+            "x INTEGER, FOREIGN KEY (x, x) REFERENCES p (id, a)",
+            "column 'x' is listed twice",
+        ),
+        ("x INTEGER REFERENCES t", "table 't' has no primary key"),
+        (
+            "x INTEGER CONSTRAINT y CHECK (x > 1) CONSTRAINT y REFERENCES p",
+            "already has a rule 'y'",
+        ),
+        ("x INTEGER CONSTRAINT y", "expected CHECK or REFERENCES"),
+        (
+            "x INTEGER, CONSTRAINT y FOREIGN (x) REFERENCES p",
+            "expected KEY",
+        ),
+    ] {
+        let error = error_of(&mut db, &format!("CREATE TABLE t ({definition})"));
+        assert!(error.contains(expected), "{definition}: {error}");
+    }
+    // These words can still be names.
+    db.execute(
+        "CREATE TABLE t (references INTEGER REFERENCES p, foreign TEXT, key TEXT,
+         CONSTRAINT foreign FOREIGN KEY (references, foreign) REFERENCES p (id, a),
+         CONSTRAINT foreign_key_check FOREIGN KEY (references) REFERENCES q (a))",
+    )
+    .unwrap();
+    db.execute("INSERT INTO t VALUES (NULL, 'a', 'b')").unwrap();
+    db.execute("ALTER TABLE t ADD d INTEGER REFERENCES p")
+        .unwrap();
+    let error = error_of(
+        &mut db,
+        "ALTER TABLE t ADD e INTEGER DEFAULT 1 REFERENCES p",
+    );
+    assert!(
+        error.contains("it has a default that refers to another row"),
+        "{error}"
+    );
+    db.execute("DELETE FROM t").unwrap();
+    db.execute("ALTER TABLE t ADD e INTEGER DEFAULT 1 REFERENCES p")
+        .unwrap();
+    let error = error_of(&mut db, "INSERT INTO t (key) VALUES ('c')");
+    assert!(error.contains("t_e_fkey"), "{error}");
+}

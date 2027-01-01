@@ -15,7 +15,7 @@ use std::ops::RangeInclusive;
 use std::time::Duration;
 
 use super::checksum::crc32c;
-use super::claims::Claims;
+use super::claims::{Claims, Kind};
 use super::disk::{Disk, FileId, LOGS, Lock, LockKind};
 use super::node;
 use super::state::{LogState, LogStatus, State};
@@ -495,13 +495,26 @@ impl Pager {
     /// Returns the keys that weren't claimed already. These may have been
     /// changed since the snapshot, which the caller has to check.
     pub fn claim(&mut self, table: u32, keys: &[u64]) -> Result<Vec<u64>> {
+        self.claim_as(table, Kind::Rows, keys)
+    }
+
+    /// The same for what `kind` says.
+    pub fn claim_as(&mut self, table: u32, kind: Kind, keys: &[u64]) -> Result<Vec<u64>> {
         self.claims.claim(
             self.disk.as_mut(),
             table,
+            kind,
             keys,
             self.deadline,
             &self.interrupter,
         )
+    }
+
+    /// Whether anything was committed since the snapshot, as far as this knows
+    /// already. After [`Pager::start_writing`], that is everything.
+    pub fn is_outdated(&self) -> bool {
+        let snapshot = self.snapshot.as_ref();
+        snapshot.is_some_and(|snapshot| snapshot.commit != self.wal.last_commit())
     }
 
     /// Finds out whether anything was committed since the snapshot. If so,

@@ -42,9 +42,38 @@ const KEPT_ENTRIES: usize = 4096;
 /// The number of a table or index, and the key of a row. For numbers that are
 /// assigned automatically, [`NUMBERS`] is added to that of the table, and the
 /// other is the largest one that the transaction has taken.
+///
+/// For keys that a foreign key refers to, it is [`REFERENCES`] that is added to the
+/// number of the table that has them. Any number of transactions can claim such a
+/// key at once to refer to it, and then [`SHARED`] is added too.
 type Claim = (u64, u64);
 
 const NUMBERS: u64 = 1 << 32;
+const REFERENCES: u64 = 1 << 33;
+const SHARED: u64 = 1 << 34;
+
+/// What to claim of a table or an index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// Rows of a table, or keys of an index.
+    Rows,
+    /// Keys of a table, in order to refer to them. Others can do the same.
+    Refer,
+    /// Keys of a table that it won't have any more. Nobody may refer to them.
+    Remove,
+}
+
+/// Whether what a transaction has claimed covers this claim.
+fn has(claims: &HashSet<Claim>, (table, key): Claim) -> bool {
+    claims.contains(&(table, key))
+        || table & SHARED != 0 && claims.contains(&(table & !SHARED, key))
+}
+
+/// Whether what a transaction has claimed keeps others from making this claim.
+fn excludes(claims: &HashSet<Claim>, (table, key): Claim) -> bool {
+    claims.contains(&(table & !SHARED, key))
+        || table & (REFERENCES | SHARED) == REFERENCES && claims.contains(&(table | SHARED, key))
+}
 
 /// A session's transaction: the session's number and its own.
 type Transaction = (usize, u64);
@@ -110,8 +139,9 @@ pub struct Claims {
 }
 
 impl Claims {
-    /// Claims rows of a table for the current transaction. Waits while other
-    /// transactions have any of them, until the deadline if there is one.
+    /// Claims rows of a table for the current transaction, or something else that
+    /// `kind` says. Waits while other transactions have any of them, until the
+    /// deadline if there is one.
     /// Returns the rows that weren't claimed yet.
     ///
     /// Rows that are free are claimed at once, even if it has to wait for the
@@ -122,12 +152,18 @@ impl Claims {
         &mut self,
         disk: &mut dyn Disk,
         table: u32,
+        kind: Kind,
         keys: &[u64],
         deadline: Option<Duration>,
         interrupter: &Interrupter,
     ) -> Result<Vec<u64>> {
-        let table = u64::from(table);
-        let unclaimed = |key: &&u64| !self.mine.contains(&(table, **key));
+        let table = u64::from(table)
+            | match kind {
+                Kind::Rows => 0,
+                Kind::Refer => REFERENCES | SHARED,
+                Kind::Remove => REFERENCES,
+            };
+        let unclaimed = |key: &&u64| !has(&self.mine, (table, **key));
         let new: Vec<u64> = keys.iter().filter(unclaimed).copied().collect();
         let mut missing = new.clone();
         if let Some(time) = self.resume_at.take_if(|_| !new.is_empty()) {
@@ -179,8 +215,8 @@ impl Claims {
         self.read_others(disk, session)?;
         let mut holders = Vec::new();
         for (number, other) in self.sessions.iter_mut().enumerate() {
-            let has = |key: &u64| other.claims.contains(&(table, *key));
-            if !keys.iter().any(has) {
+            let is_taken = |key: &u64| excludes(&other.claims, (table, *key));
+            if !keys.iter().any(is_taken) {
                 continue;
             }
             if is_gone(disk, number)? {
@@ -192,7 +228,7 @@ impl Claims {
 
         let (taken, free): (Vec<_>, Vec<_>) = keys.iter().partition(|&&key| {
             let mut sessions = holders.iter().map(|holder| &self.sessions[holder.0]);
-            sessions.any(|other| other.claims.contains(&(table, key)))
+            sessions.any(|other| excludes(&other.claims, (table, key)))
         });
         if !free.is_empty() {
             let mut entries = Vec::with_capacity(free.len() * ENTRY);
@@ -497,6 +533,7 @@ mod tests {
             claims.claim(
                 disk,
                 1,
+                Kind::Rows,
                 &[key],
                 Some(Duration::ZERO),
                 &Interrupter::default(),
@@ -527,22 +564,64 @@ mod tests {
         let (mut one, mut one_disk) = start(&disk);
         let (mut two, mut two_disk) = start(&disk);
         let now = Some(Duration::ZERO);
-        one.claim(&mut one_disk, 1, &[1], now, &Interrupter::default())
-            .unwrap();
-        two.claim(&mut two_disk, 1, &[2], now, &Interrupter::default())
-            .unwrap();
-        let waits = two.claim(&mut two_disk, 1, &[1], now, &Interrupter::default());
+        one.claim(
+            &mut one_disk,
+            1,
+            Kind::Rows,
+            &[1],
+            now,
+            &Interrupter::default(),
+        )
+        .unwrap();
+        two.claim(
+            &mut two_disk,
+            1,
+            Kind::Rows,
+            &[2],
+            now,
+            &Interrupter::default(),
+        )
+        .unwrap();
+        let waits = two.claim(
+            &mut two_disk,
+            1,
+            Kind::Rows,
+            &[1],
+            now,
+            &Interrupter::default(),
+        );
         assert!(matches!(waits, Err(Error::Timeout)));
-        let circle = one.claim(&mut one_disk, 1, &[2], None, &Interrupter::default());
+        let circle = one.claim(
+            &mut one_disk,
+            1,
+            Kind::Rows,
+            &[2],
+            None,
+            &Interrupter::default(),
+        );
         assert!(matches!(circle, Err(Error::Conflict(_))) && !one.any());
         let start = one_disk.now();
-        one.claim(&mut one_disk, 1, &[1], None, &Interrupter::default())
-            .unwrap();
+        one.claim(
+            &mut one_disk,
+            1,
+            Kind::Rows,
+            &[1],
+            None,
+            &Interrupter::default(),
+        )
+        .unwrap();
         assert!(one_disk.now() - start > MAX_PAUSE);
         // Only once.
         let start = one_disk.now();
-        one.claim(&mut one_disk, 1, &[3], None, &Interrupter::default())
-            .unwrap();
+        one.claim(
+            &mut one_disk,
+            1,
+            Kind::Rows,
+            &[3],
+            None,
+            &Interrupter::default(),
+        )
+        .unwrap();
         assert_eq!(one_disk.now(), start);
     }
 
@@ -554,7 +633,14 @@ mod tests {
         let mut sessions: Vec<_> = (0..3).map(|_| start(&disk)).collect();
         let mut claim = |session: usize, keys: &[u64]| {
             let (claims, disk) = &mut sessions[session];
-            claims.claim(disk, 1, keys, Some(Duration::ZERO), &Interrupter::default())
+            claims.claim(
+                disk,
+                1,
+                Kind::Rows,
+                keys,
+                Some(Duration::ZERO),
+                &Interrupter::default(),
+            )
         };
         for session in 0..3 {
             claim(session, &[session as u64 + 1]).unwrap();
@@ -565,5 +651,38 @@ mod tests {
         // That gave up row 1. Session 2 still waits for row 2.
         assert!(matches!(claim(1, &[3]), Err(Error::Conflict(_))));
         claim(2, &[1, 2, 9]).unwrap();
+    }
+
+    /// Several can refer to a key, but whoever removes it has to be alone.
+    #[test]
+    fn claims_can_be_shared() {
+        use Kind::{Refer, Remove, Rows};
+        let disk = SimDisk::new();
+        let mut sessions: Vec<_> = (0..3).map(|_| start(&disk)).collect();
+        let mut claim = |session: usize, kind: Kind, expected: &str| {
+            let (claims, disk) = &mut sessions[session];
+            let end = Some(Duration::ZERO);
+            let result = claims.claim(disk, 1, kind, &[7], end, &Interrupter::default());
+            let outcome = match result {
+                Ok(new) if new.is_empty() => "known",
+                Ok(_) => "new",
+                Err(Error::Timeout) => "timeout",
+                Err(_) => "circle",
+            };
+            assert_eq!(outcome, expected);
+        };
+        claim(0, Refer, "new");
+        claim(1, Refer, "new");
+        claim(0, Refer, "known");
+        // This is about a row with the same number.
+        claim(2, Rows, "new");
+        claim(2, Remove, "timeout");
+        // Two that refer to it can't both go on to remove it.
+        claim(0, Remove, "timeout");
+        claim(1, Remove, "circle");
+        claim(0, Remove, "new");
+        claim(0, Refer, "known");
+        claim(1, Refer, "timeout");
+        claim(2, Remove, "timeout");
     }
 }
