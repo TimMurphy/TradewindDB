@@ -1,3 +1,4 @@
+use crate::error::Result;
 use crate::value::{DataType, Value};
 
 /// Anything that can be executed.
@@ -32,12 +33,7 @@ pub enum Statement {
         columns: Option<Vec<String>>,
         rows: Vec<Vec<Expr>>,
     },
-    Select {
-        /// `None` for `*`.
-        columns: Option<Vec<String>>,
-        table: String,
-        filter: Option<Expr>,
-    },
+    Select(Select),
     Update {
         table: String,
         /// Columns and their new values.
@@ -48,6 +44,23 @@ pub enum Statement {
         table: String,
         filter: Option<Expr>,
     },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Select {
+    pub items: Vec<Item>,
+    /// Without a table, the result is calculated once.
+    pub table: Option<String>,
+    pub filter: Option<Expr>,
+}
+
+/// What a `SELECT` lists.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Item {
+    /// `*`
+    All,
+    /// An expression, and what the column of the result is called.
+    Expr(Expr, String),
 }
 
 /// A column definition.
@@ -67,8 +80,8 @@ pub struct UniqueKey {
 
 /// An expression.
 ///
-/// `And` and `Or` hold all the terms of a chain, so the depth of a tree is
-/// bounded by the parser's nesting limit however long its chains are.
+/// `And`, `Or` and `Calculate` hold all the terms of a chain, so the depth of a
+/// tree is bounded by the parser's nesting limit however long its chains are.
 ///
 /// `C` identifies a column: by name after parsing, and by its index in the
 /// row once the names have been resolved.
@@ -85,6 +98,273 @@ pub enum Expr<C = String> {
     Compare(CompareOp, Box<Expr<C>>, Box<Expr<C>>),
     And(Vec<Expr<C>>),
     Or(Vec<Expr<C>>),
+    /// A first operand, and what is done with it, from left to right.
+    Calculate(Box<Expr<C>>, Vec<(Operator, Expr<C>)>),
+    Call(Function, Vec<Expr<C>>),
+    In {
+        operand: Box<Expr<C>>,
+        list: Vec<Expr<C>>,
+        negated: bool,
+    },
+    Between {
+        operand: Box<Expr<C>>,
+        low: Box<Expr<C>>,
+        high: Box<Expr<C>>,
+        negated: bool,
+    },
+    Like {
+        operand: Box<Expr<C>>,
+        pattern: Box<Expr<C>>,
+        escape: Option<Box<Expr<C>>>,
+        negated: bool,
+    },
+    Case {
+        /// What the conditions are compared with. Without it, they are `BOOLEAN`.
+        operand: Option<Box<Expr<C>>>,
+        /// Conditions and results.
+        branches: Vec<(Expr<C>, Expr<C>)>,
+        otherwise: Option<Box<Expr<C>>>,
+    },
+}
+
+impl<C> Expr<C> {
+    /// Calls `visit` with each direct operand, in the order of the statement.
+    pub fn for_each_child<'e>(&'e self, visit: &mut dyn FnMut(&'e Expr<C>)) {
+        match self {
+            Expr::Literal(_) | Expr::Column(_) => {}
+            Expr::Negate(operand) | Expr::Not(operand) | Expr::IsNull { operand, .. } => {
+                visit(operand);
+            }
+            Expr::Compare(_, left, right) => {
+                visit(left);
+                visit(right);
+            }
+            Expr::And(terms) | Expr::Or(terms) | Expr::Call(_, terms) => {
+                terms.iter().for_each(visit);
+            }
+            Expr::Calculate(first, rest) => {
+                visit(first);
+                rest.iter().for_each(|(_, operand)| visit(operand));
+            }
+            Expr::In { operand, list, .. } => {
+                visit(operand);
+                list.iter().for_each(visit);
+            }
+            Expr::Between {
+                operand, low, high, ..
+            } => {
+                visit(operand);
+                visit(low);
+                visit(high);
+            }
+            Expr::Like {
+                operand,
+                pattern,
+                escape,
+                ..
+            } => {
+                visit(operand);
+                visit(pattern);
+                escape.iter().for_each(|escape| visit(escape));
+            }
+            Expr::Case {
+                operand,
+                branches,
+                otherwise,
+            } => {
+                operand.iter().for_each(|operand| visit(operand));
+                for (condition, result) in branches {
+                    visit(condition);
+                    visit(result);
+                }
+                otherwise.iter().for_each(|result| visit(result));
+            }
+        }
+    }
+
+    /// Replaces each direct operand, in the order of the statement, and the
+    /// column if this is one.
+    ///
+    /// What works on expressions recurses through this. Its parts are separate
+    /// functions, because without optimizations, a function takes as much of the
+    /// stack as all of its branches together.
+    pub fn map_children<D>(
+        self,
+        column: &mut dyn FnMut(C) -> Result<D>,
+        map: &mut dyn FnMut(Expr<C>) -> Result<Expr<D>>,
+    ) -> Result<Expr<D>> {
+        match self {
+            Expr::Literal(value) => Ok(Expr::Literal(value)),
+            Expr::Column(name) => column(name).map(Expr::Column),
+            Expr::Negate(operand) => map_box(operand, map).map(Expr::Negate),
+            Expr::Not(operand) => map_box(operand, map).map(Expr::Not),
+            Expr::IsNull { operand, negated } => map_is_null(operand, negated, map),
+            Expr::Compare(op, left, right) => map_compare(op, left, right, map),
+            Expr::And(terms) => map_list(terms, map).map(Expr::And),
+            Expr::Or(terms) => map_list(terms, map).map(Expr::Or),
+            Expr::Calculate(first, rest) => map_calculate(first, rest, map),
+            Expr::Call(function, arguments) => map_call(function, arguments, map),
+            other => map_others(other, map),
+        }
+    }
+}
+
+type Map<'m, C, D> = &'m mut dyn FnMut(Expr<C>) -> Result<Expr<D>>;
+
+#[expect(clippy::boxed_local, reason = "the box is smaller than what is in it")]
+fn map_box<C, D>(expr: Box<Expr<C>>, map: Map<C, D>) -> Result<Box<Expr<D>>> {
+    map(*expr).map(Box::new)
+}
+
+fn map_option<C, D>(expr: Option<Box<Expr<C>>>, map: Map<C, D>) -> Result<Option<Box<Expr<D>>>> {
+    match expr {
+        Some(expr) => map_box(expr, map).map(Some),
+        None => Ok(None),
+    }
+}
+
+fn map_list<C, D>(list: Vec<Expr<C>>, map: Map<C, D>) -> Result<Vec<Expr<D>>> {
+    let mut mapped = Vec::with_capacity(list.len());
+    for expr in list {
+        mapped.push(map(expr)?);
+    }
+    Ok(mapped)
+}
+
+fn map_is_null<C, D>(operand: Box<Expr<C>>, negated: bool, map: Map<C, D>) -> Result<Expr<D>> {
+    let operand = map_box(operand, map)?;
+    Ok(Expr::IsNull { operand, negated })
+}
+
+fn map_compare<C, D>(
+    op: CompareOp,
+    left: Box<Expr<C>>,
+    right: Box<Expr<C>>,
+    map: Map<C, D>,
+) -> Result<Expr<D>> {
+    let left = map_box(left, map)?;
+    Ok(Expr::Compare(op, left, map_box(right, map)?))
+}
+
+fn map_calculate<C, D>(
+    first: Box<Expr<C>>,
+    rest: Vec<(Operator, Expr<C>)>,
+    map: Map<C, D>,
+) -> Result<Expr<D>> {
+    let first = map_box(first, map)?;
+    let mut mapped = Vec::with_capacity(rest.len());
+    for (operator, operand) in rest {
+        mapped.push((operator, map(operand)?));
+    }
+    Ok(Expr::Calculate(first, mapped))
+}
+
+fn map_call<C, D>(function: Function, arguments: Vec<Expr<C>>, map: Map<C, D>) -> Result<Expr<D>> {
+    Ok(Expr::Call(function, map_list(arguments, map)?))
+}
+
+fn map_others<C, D>(expr: Expr<C>, map: Map<C, D>) -> Result<Expr<D>> {
+    Ok(match expr {
+        Expr::In {
+            operand,
+            list,
+            negated,
+        } => Expr::In {
+            operand: map_box(operand, map)?,
+            list: map_list(list, map)?,
+            negated,
+        },
+        Expr::Between {
+            operand,
+            low,
+            high,
+            negated,
+        } => Expr::Between {
+            operand: map_box(operand, map)?,
+            low: map_box(low, map)?,
+            high: map_box(high, map)?,
+            negated,
+        },
+        Expr::Like {
+            operand,
+            pattern,
+            escape,
+            negated,
+        } => Expr::Like {
+            operand: map_box(operand, map)?,
+            pattern: map_box(pattern, map)?,
+            escape: map_option(escape, map)?,
+            negated,
+        },
+        Expr::Case {
+            operand,
+            branches,
+            otherwise,
+        } => Expr::Case {
+            operand: map_option(operand, map)?,
+            branches: map_branches(branches, map)?,
+            otherwise: map_option(otherwise, map)?,
+        },
+        _ => unreachable!("the caller takes care of the rest"),
+    })
+}
+
+type Branches<C> = Vec<(Expr<C>, Expr<C>)>;
+
+fn map_branches<C, D>(branches: Branches<C>, map: Map<C, D>) -> Result<Branches<D>> {
+    let mut mapped = Vec::with_capacity(branches.len());
+    for (condition, result) in branches {
+        let condition = map(condition)?;
+        mapped.push((condition, map(result)?));
+    }
+    Ok(mapped)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Operator {
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+    Remainder,
+    Concat,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Function {
+    Abs,
+    Coalesce,
+    Length,
+    Lower,
+    Substr,
+    Upper,
+}
+
+impl Function {
+    const ALL: [Function; 6] = [
+        Function::Abs,
+        Function::Coalesce,
+        Function::Length,
+        Function::Lower,
+        Function::Substr,
+        Function::Upper,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Function::Abs => "ABS",
+            Function::Coalesce => "COALESCE",
+            Function::Length => "LENGTH",
+            Function::Lower => "LOWER",
+            Function::Substr => "SUBSTR",
+            Function::Upper => "UPPER",
+        }
+    }
+
+    pub fn find(name: &str) -> Option<Function> {
+        let mut all = Function::ALL.into_iter();
+        all.find(|function| function.name().eq_ignore_ascii_case(name))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

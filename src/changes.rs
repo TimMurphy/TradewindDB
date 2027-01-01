@@ -4,6 +4,7 @@
 //! commit. That way, they don't depend on which page a row is in.
 
 use std::collections::{BTreeMap, HashSet};
+use std::ops::Bound;
 
 use crate::catalog::{self, Build, Catalog, Index, Table};
 use crate::error::{Error, Result};
@@ -425,47 +426,105 @@ pub fn append<'r>(
     Ok(first)
 }
 
-/// Calls `found` with the rows of a table as a transaction sees them: those in
-/// the file with its changes made, and those that it inserted.
+/// Goes through the rows of a table as a transaction sees them: those in the
+/// file with its changes made, and those that it inserted. With a lookup, rows
+/// in the file that it doesn't lead to are left out, but not those that the
+/// transaction has changed.
 ///
-/// With a `lookup`, this leaves out rows that aren't in that part of the index,
-/// except for those that the transaction has changed.
-pub fn scan(
-    pager: &mut Pager,
-    changes: &Changes,
+/// This borrows nothing, so the transaction mustn't change between rows.
+pub struct Scan {
     table: TableId,
-    lookup: Option<&Lookup>,
-    mut found: impl FnMut(RowId, Vec<Value>) -> Result<()>,
-) -> Result<()> {
-    let changes = changes.tables.get(&table);
-    if let TableId::Stored(root) = table {
+    part: Part,
+}
+
+/// What a scan goes through at the moment. Each part is followed by the next.
+enum Part {
+    /// The rows that a lookup leads to, which has to be done first.
+    Lookup(Lookup),
+    Found(FoundRows),
+    /// The whole tree of the table, which has to be found first.
+    Table,
+    Tree(Cursor<u64>),
+    /// The changed rows after the one with this id, for which the index doesn't
+    /// know what they have now.
+    Changed(Bound<u64>),
+    /// The inserted rows after the one with this number.
+    New(Bound<u64>),
+}
+
+impl Scan {
+    pub fn new(table: TableId, lookup: Option<Lookup>) -> Scan {
+        let part = match (table, lookup) {
+            (TableId::New(_), _) => Part::New(Bound::Unbounded),
+            (TableId::Stored(_), Some(lookup)) => Part::Lookup(lookup),
+            (TableId::Stored(_), None) => Part::Table,
+        };
+        Scan { table, part }
+    }
+
+    pub fn next(
+        &mut self,
+        pager: &mut Pager,
+        changes: &Changes,
+    ) -> Result<Option<(RowId, Vec<Value>)>> {
+        let changes = changes.tables.get(&self.table);
         let changed = |id: u64| changes.and_then(|changes| changes.stored.get(&id));
-        if let Some(lookup) = lookup {
-            look_up(pager, root, lookup, |id, row| match changed(id) {
-                None => found(RowId::Stored(id), row),
-                Some(_) => Ok(()),
-            })?;
-            // The index doesn't know what these have now.
-            for (&id, row) in changes.iter().flat_map(|changes| &changes.stored) {
-                if let Some(row) = row {
-                    found(RowId::Stored(id), row::decode(row)?)?;
+        let root = match self.table {
+            TableId::Stored(root) => root,
+            TableId::New(_) => 0,
+        };
+        loop {
+            match &mut self.part {
+                Part::Lookup(_) => {
+                    let Part::Lookup(lookup) = std::mem::replace(&mut self.part, Part::Table)
+                    else {
+                        unreachable!()
+                    };
+                    self.part = Part::Found(FoundRows::new(pager, root, lookup)?);
                 }
-            }
-        } else {
-            let mut cursor = Cursor::<u64>::new(pager, root)?;
-            while let Some((id, row)) = cursor.next(pager)? {
-                match changed(id) {
-                    None => found(RowId::Stored(id), row::decode(row)?)?,
-                    Some(Some(row)) => found(RowId::Stored(id), row::decode(row)?)?,
-                    Some(None) => {}
+                Part::Found(rows) => match rows.next(pager)? {
+                    Some((id, row)) if changed(id).is_none() => {
+                        return Ok(Some((RowId::Stored(id), row)));
+                    }
+                    Some(_) => {}
+                    None => self.part = Part::Changed(Bound::Unbounded),
+                },
+                Part::Table => self.part = Part::Tree(Cursor::new(pager, root)?),
+                Part::Tree(cursor) => match cursor.next(pager)? {
+                    Some((id, row)) => {
+                        let row = match changed(id) {
+                            None => row,
+                            Some(Some(row)) => row,
+                            Some(None) => continue,
+                        };
+                        return Ok(Some((RowId::Stored(id), row::decode(row)?)));
+                    }
+                    None => self.part = Part::New(Bound::Unbounded),
+                },
+                Part::Changed(last) => {
+                    let rows =
+                        changes.map(|changes| changes.stored.range((*last, Bound::Unbounded)));
+                    match rows.and_then(|mut rows| rows.next()) {
+                        Some((&id, row)) => {
+                            *last = Bound::Excluded(id);
+                            if let Some(row) = row {
+                                return Ok(Some((RowId::Stored(id), row::decode(row)?)));
+                            }
+                        }
+                        None => self.part = Part::New(Bound::Unbounded),
+                    }
+                }
+                Part::New(last) => {
+                    let rows = changes.map(|changes| changes.new.range((*last, Bound::Unbounded)));
+                    let Some((&number, row)) = rows.and_then(|mut rows| rows.next()) else {
+                        return Ok(None);
+                    };
+                    *last = Bound::Excluded(number);
+                    return Ok(Some((RowId::New(number), row::decode(row)?)));
                 }
             }
         }
     }
-    for (&number, row) in changes.iter().flat_map(|changes| &changes.new) {
-        found(RowId::New(number), row::decode(row)?)?;
-    }
-    Ok(())
 }
 
 /// If the next row that a lookup needs is at most this many ids further, the
@@ -473,25 +532,40 @@ pub fn scan(
 /// tree again.
 const NEAR: u64 = 30;
 
-/// Calls `found` with each row in the file that a part of an index leads to, in
-/// the order of their ids. `root` is the table's root page.
+/// The rows in the file that a part of an index leads to, in the order of their
+/// ids.
 ///
 /// Going through the table in the order of the index would mean reading pages
 /// again and again if there are many rows.
-fn look_up(
-    pager: &mut Pager,
+struct FoundRows {
+    /// The table's root page.
     root: PageNo,
-    lookup: &Lookup,
-    mut found: impl FnMut(u64, Vec<Value>) -> Result<()>,
-) -> Result<()> {
-    let disagrees = || Error::corrupt("an index doesn't agree with its table");
-    let mut ids = find_ids(pager, lookup)?;
-    ids.sort_unstable();
-    let mut rows: Option<(Cursor<u64>, u64)> = None;
-    for id in ids {
-        let mut cursor = match rows.take() {
+    lookup: Lookup,
+    ids: std::vec::IntoIter<u64>,
+    /// Where the last row was, and its id.
+    last: Option<(Cursor<u64>, u64)>,
+}
+
+impl FoundRows {
+    fn new(pager: &mut Pager, root: PageNo, lookup: Lookup) -> Result<FoundRows> {
+        let mut ids = find_ids(pager, &lookup)?;
+        ids.sort_unstable();
+        Ok(FoundRows {
+            root,
+            lookup,
+            ids: ids.into_iter(),
+            last: None,
+        })
+    }
+
+    fn next(&mut self, pager: &mut Pager) -> Result<Option<(u64, Vec<Value>)>> {
+        let disagrees = || Error::corrupt("an index doesn't agree with its table");
+        let Some(id) = self.ids.next() else {
+            return Ok(None);
+        };
+        let mut cursor = match self.last.take() {
             Some((cursor, last)) if id - last <= NEAR => cursor,
-            _ => Cursor::at(pager, root, &id)?,
+            _ => Cursor::at(pager, self.root, &id)?,
         };
         let row = loop {
             match cursor.next(pager)? {
@@ -502,13 +576,12 @@ fn look_up(
             }
         };
         // If the row belongs somewhere else, others may be missing here.
-        if !lookup.contains(&lookup.index.entry(&row, id)?.0) {
+        if !self.lookup.contains(&self.lookup.index.entry(&row, id)?.0) {
             return Err(disagrees());
         }
-        found(id, row)?;
-        rows = Some((cursor, id));
+        self.last = Some((cursor, id));
+        Ok(Some((id, row)))
     }
-    Ok(())
 }
 
 /// The ids of the rows that a part of an index leads to.
@@ -576,13 +649,13 @@ pub mod tests {
             btree::tests::add_pages::<u64>(&mut db.pager, root, &mut pages)?;
             let mut rows = Vec::new();
             let none = Changes::default();
-            scan(&mut db.pager, &none, table.id, None, |id, row| {
+            let mut scan = Scan::new(table.id, None);
+            while let Some((id, row)) = scan.next(&mut db.pager, &none)? {
                 let RowId::Stored(id) = id else {
                     unreachable!()
                 };
                 rows.push((id, row));
-                Ok(())
-            })?;
+            }
             for index in &table.indexes {
                 btree::tests::add_pages::<Vec<u8>>(&mut db.pager, index.root, &mut pages)?;
                 if index.build == Build::Failed {

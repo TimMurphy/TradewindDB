@@ -1,4 +1,6 @@
-use super::ast::{Column, Command, CompareOp, Expr, Statement, UniqueKey};
+use super::ast::{
+    Column, Command, CompareOp, Expr, Function, Item, Operator, Select, Statement, UniqueKey,
+};
 use super::lexer::{Token, syntax_error, tokenize};
 use crate::error::Result;
 use crate::value::{DataType, Value};
@@ -9,8 +11,8 @@ const MAX_DEPTH: usize = 100;
 
 /// Words that can't be used as the name of a table or column.
 const RESERVED: &[&str] = &[
-    "and", "create", "false", "from", "insert", "into", "is", "not", "null", "or", "select",
-    "table", "true", "values", "where",
+    "and", "case", "create", "false", "from", "insert", "into", "is", "not", "null", "or",
+    "select", "table", "true", "values", "where",
 ];
 
 /// Parses exactly one command, which may end with a semicolon.
@@ -152,7 +154,7 @@ impl Parser<'_> {
         } else if self.accept_word("insert") {
             self.insert()
         } else if self.accept_word("select") {
-            self.select()
+            self.select().map(Statement::Select)
         } else if self.accept_word("update") {
             self.update()
         } else if self.accept_word("delete") {
@@ -261,20 +263,65 @@ impl Parser<'_> {
         })
     }
 
-    fn select(&mut self) -> Result<Statement> {
-        let columns = if self.accept(&Token::Star) {
-            None
-        } else {
-            Some(self.list(|p| p.identifier("a column name or '*'"))?)
+    fn select(&mut self) -> Result<Select> {
+        let items = self.list(Self::item)?;
+        let table = match self.accept_word("from") {
+            true => Some(self.identifier("a table name")?),
+            false => {
+                // More likely a mistake in FROM than in what can follow here.
+                if matches!(self.peek(), Token::Word(w) if w != "where") {
+                    return Err(self.expected("FROM"));
+                }
+                None
+            }
         };
-        self.expect_word("from")?;
-        let table = self.identifier("a table name")?;
         let filter = self.filter()?;
-        Ok(Statement::Select {
-            columns,
+        Ok(Select {
+            items,
             table,
             filter,
         })
+    }
+
+    fn item(&mut self) -> Result<Item> {
+        if self.accept(&Token::Star) {
+            return Ok(Item::All);
+        }
+        let start = self.pos;
+        let expr = self.expr()?;
+        let end = self.pos;
+        let has_as = self.accept_word("as");
+        let is_name = matches!(self.peek(), Token::Word(w) if !RESERVED.contains(&w.as_str()));
+        let name = if has_as || is_name {
+            self.identifier("a name for the column")?
+        } else if let Expr::Column(name) = &expr {
+            name.clone()
+        } else {
+            self.text(start, end)
+        };
+        Ok(Item::Expr(expr, name))
+    }
+
+    /// What the statement says from one token up to another, with single spaces
+    /// and without comments.
+    fn text(&self, start: usize, end: usize) -> String {
+        let mut text = String::new();
+        for pos in start..end {
+            let (from, to) = (self.tokens[pos].1, self.tokens[pos + 1].1);
+            // What follows a token can only be spaces and comments.
+            let token = &self.sql[from..to];
+            let length = match &self.tokens[pos].0 {
+                Token::Text(text) => text.len() + text.matches('\'').count() + 2,
+                Token::Word(word) => word.len(),
+                Token::Integer(_) => token.bytes().take_while(u8::is_ascii_digit).count(),
+                other => other.to_string().len() - 2,
+            };
+            text.push_str(&token[..length]);
+            if length < token.len() && pos + 1 < end {
+                text.push(' ');
+            }
+        }
+        text
     }
 
     fn update(&mut self) -> Result<Statement> {
@@ -309,8 +356,9 @@ impl Parser<'_> {
         }
     }
 
-    // Expressions, from the loosest binding operator to the tightest:
-    // OR, AND, NOT, IS NULL, comparison, unary minus.
+    // Expressions, from the loosest binding operator to the tightest: OR, AND,
+    // NOT, IS NULL, comparison, IN and BETWEEN and LIKE, ||, + and -, * and / and
+    // %, unary minus.
 
     fn expr(&mut self) -> Result<Expr> {
         let first = self.and_expr()?;
@@ -369,7 +417,7 @@ impl Parser<'_> {
     }
 
     fn comparison(&mut self) -> Result<Expr> {
-        let left = self.unary()?;
+        let left = self.membership()?;
         let op = match self.peek() {
             Token::Eq => CompareOp::Eq,
             Token::NotEq => CompareOp::NotEq,
@@ -380,8 +428,93 @@ impl Parser<'_> {
             _ => return Ok(left),
         };
         self.advance();
-        let right = self.unary()?;
+        let right = self.membership()?;
         Ok(Expr::Compare(op, Box::new(left), Box::new(right)))
+    }
+
+    fn membership(&mut self) -> Result<Expr> {
+        let operand = self.concatenation()?;
+        let is_operator = |token: &Token| matches!(token, Token::Word(w) if ["in", "between", "like"].contains(&&w[..]));
+        // NOT can't follow an operand in any other way.
+        let negated = matches!(self.peek(), Token::Word(w) if w == "not")
+            && is_operator(&self.tokens[self.pos + 1].0);
+        if negated {
+            self.advance();
+        }
+        if self.accept_word("in") {
+            let list = self.parenthesized_list(|p| p.nested(Self::expr))?;
+            return Ok(Expr::In {
+                operand: Box::new(operand),
+                list,
+                negated,
+            });
+        }
+        if self.accept_word("between") {
+            let low = Box::new(self.concatenation()?);
+            self.expect_word("and")?;
+            let high = Box::new(self.concatenation()?);
+            return Ok(Expr::Between {
+                operand: Box::new(operand),
+                low,
+                high,
+                negated,
+            });
+        }
+        if self.accept_word("like") {
+            let pattern = Box::new(self.concatenation()?);
+            let escape = match self.accept_word("escape") {
+                true => Some(Box::new(self.concatenation()?)),
+                false => None,
+            };
+            return Ok(Expr::Like {
+                operand: Box::new(operand),
+                pattern,
+                escape,
+                negated,
+            });
+        }
+        Ok(operand)
+    }
+
+    fn concatenation(&mut self) -> Result<Expr> {
+        self.calculation(Self::sum, |token| match token {
+            Token::Concat => Some(Operator::Concat),
+            _ => None,
+        })
+    }
+
+    fn sum(&mut self) -> Result<Expr> {
+        self.calculation(Self::product, |token| match token {
+            Token::Plus => Some(Operator::Add),
+            Token::Minus => Some(Operator::Subtract),
+            _ => None,
+        })
+    }
+
+    fn product(&mut self) -> Result<Expr> {
+        self.calculation(Self::unary, |token| match token {
+            Token::Star => Some(Operator::Multiply),
+            Token::Slash => Some(Operator::Divide),
+            Token::Percent => Some(Operator::Remainder),
+            _ => None,
+        })
+    }
+
+    fn calculation(
+        &mut self,
+        operand: fn(&mut Self) -> Result<Expr>,
+        operator: fn(&Token) -> Option<Operator>,
+    ) -> Result<Expr> {
+        let first = operand(self)?;
+        let mut rest = Vec::new();
+        while let Some(operator) = operator(self.peek()) {
+            self.advance();
+            rest.push((operator, operand(self)?));
+        }
+        Ok(match rest.is_empty() {
+            true => first,
+            false => Expr::Calculate(Box::new(first), rest),
+        })
     }
 
     fn unary(&mut self) -> Result<Expr> {
@@ -416,10 +549,59 @@ impl Parser<'_> {
                 self.expect(&Token::RightParen)?;
                 return Ok(expr);
             }
+            Token::Word(w) if w == "case" => {
+                self.advance();
+                return self.case();
+            }
+            Token::Word(_) if self.tokens[self.pos + 1].0 == Token::LeftParen => {
+                return self.call();
+            }
             _ => return self.identifier("an expression").map(Expr::Column),
         };
         self.advance();
         Ok(Expr::Literal(value))
+    }
+
+    fn call(&mut self) -> Result<Expr> {
+        let position = self.pos;
+        let name = self.identifier("an expression")?;
+        let Some(function) = Function::find(&name) else {
+            self.pos = position;
+            return Err(self.error(format!("there is no function '{name}'")));
+        };
+        let arguments = self.parenthesized_list(|p| p.nested(Self::expr))?;
+        Ok(Expr::Call(function, arguments))
+    }
+
+    /// Parses what follows `CASE`.
+    fn case(&mut self) -> Result<Expr> {
+        let operand = match self.accept_word("when") {
+            true => None,
+            false => {
+                let operand = self.nested(Self::expr)?;
+                self.expect_word("when")?;
+                Some(Box::new(operand))
+            }
+        };
+        let mut branches = Vec::new();
+        loop {
+            let condition = self.nested(Self::expr)?;
+            self.expect_word("then")?;
+            branches.push((condition, self.nested(Self::expr)?));
+            if !self.accept_word("when") {
+                break;
+            }
+        }
+        let otherwise = match self.accept_word("else") {
+            true => Some(Box::new(self.nested(Self::expr)?)),
+            false => None,
+        };
+        self.expect_word("end")?;
+        Ok(Expr::Case {
+            operand,
+            branches,
+            otherwise,
+        })
     }
 }
 
@@ -449,9 +631,9 @@ mod tests {
 
     fn filter(condition: &str) -> Expr {
         match parse(&format!("SELECT * FROM t WHERE {condition}")).unwrap() {
-            Statement::Select {
+            Statement::Select(Select {
                 filter: Some(f), ..
-            } => f,
+            }) => f,
             other => panic!("{other:?}"),
         }
     }
@@ -629,12 +811,141 @@ mod tests {
     fn select() {
         assert_eq!(
             parse("SELECT a, b FROM t").unwrap(),
-            Statement::Select {
-                columns: Some(vec!["a".into(), "b".into()]),
-                table: "t".into(),
+            Statement::Select(Select {
+                items: vec![
+                    Item::Expr(col("a"), "a".into()),
+                    Item::Expr(col("b"), "b".into()),
+                ],
+                table: Some("t".into()),
                 filter: None,
+            })
+        );
+    }
+
+    #[test]
+    fn columns_of_the_result_have_names() {
+        let names = |list: &str| -> Vec<String> {
+            let sql = format!("SELECT {list} FROM t");
+            let Statement::Select(Select { items, .. }) = parse(&sql).unwrap() else {
+                unreachable!()
+            };
+            let name = |item| match item {
+                Item::All => "*".to_string(),
+                Item::Expr(_, name) => name,
+            };
+            items.into_iter().map(name).collect()
+        };
+        assert_eq!(
+            names("*, A, a AS B, a c, 1 of, 1 As end"),
+            ["*", "a", "b", "c", "of", "end"]
+        );
+        assert_eq!(
+            names("a  +  B*2, Length( 'it''s' ), a||'x'"),
+            ["a + B*2", "Length( 'it''s' )", "a||'x'"]
+        );
+        assert_eq!(names("a -- one\n <> -- two\n 007"), ["a <> 007"]);
+        assert_eq!(
+            error("SELECT a AS FROM t").0,
+            "expected a name for the column, found 'from'"
+        );
+    }
+
+    #[test]
+    fn calculations() {
+        use Operator::*;
+        let calculate = |first, rest| Expr::Calculate(Box::new(first), rest);
+        assert_eq!(
+            filter("a + 2 * 3 - 4 || b = -5 % 6"),
+            eq(
+                calculate(
+                    calculate(
+                        col("a"),
+                        vec![
+                            (Add, calculate(int(2), vec![(Multiply, int(3))])),
+                            (Subtract, int(4))
+                        ]
+                    ),
+                    vec![(Concat, col("b"))]
+                ),
+                calculate(int(-5), vec![(Remainder, int(6))]),
+            )
+        );
+        // It is a tree of this depth in most languages.
+        let long = filter(&vec!["1"; 100_000].join("-"));
+        assert!(matches!(long, Expr::Calculate(_, rest) if rest.len() == 99_999));
+    }
+
+    #[test]
+    fn membership_and_case() {
+        let boxed = |expr| Box::new(expr);
+        assert_eq!(
+            filter("NOT a NOT IN (1, b) AND a BETWEEN 1 AND 2 AND c"),
+            Expr::And(vec![
+                Expr::Not(boxed(Expr::In {
+                    operand: boxed(col("a")),
+                    list: vec![int(1), col("b")],
+                    negated: true,
+                })),
+                Expr::Between {
+                    operand: boxed(col("a")),
+                    low: boxed(int(1)),
+                    high: boxed(int(2)),
+                    negated: false,
+                },
+                col("c"),
+            ])
+        );
+        assert_eq!(
+            filter("a LIKE b ESCAPE c = d"),
+            eq(
+                Expr::Like {
+                    operand: boxed(col("a")),
+                    pattern: boxed(col("b")),
+                    escape: Some(boxed(col("c"))),
+                    negated: false,
+                },
+                col("d")
+            )
+        );
+        assert_eq!(
+            filter("CASE a WHEN 1 THEN b WHEN 2 THEN c ELSE 3 END"),
+            Expr::Case {
+                operand: Some(boxed(col("a"))),
+                branches: vec![(int(1), col("b")), (int(2), col("c"))],
+                otherwise: Some(boxed(int(3))),
             }
         );
+        assert_eq!(
+            filter("abs(a) = length"),
+            eq(Expr::Call(Function::Abs, vec![col("a")]), col("length"))
+        );
+        for (condition, expected) in [
+            ("a IN ()", "expected an expression, found ')'"),
+            (
+                "a BETWEEN 1",
+                "expected AND, found the end of the statement",
+            ),
+            ("CASE END", "expected WHEN, found the end of the statement"),
+            (
+                "CASE WHEN a THEN b",
+                "expected END, found the end of the statement",
+            ),
+            ("a NOT b", "expected the end of the statement, found 'not'"),
+            ("what(1)", "there is no function 'what'"),
+        ] {
+            assert_eq!(
+                error(&format!("SELECT * FROM t WHERE {condition}")).0,
+                expected
+            );
+        }
+        let deep = format!("{}1{}", "abs(".repeat(1000), ")".repeat(1000));
+        assert!(error(&format!("SELECT {deep}")).0.contains("nested"));
+        let deep = format!(
+            "{}1{}",
+            "case when ".repeat(1000),
+            " then 1 end".repeat(1000)
+        );
+        assert!(error(&format!("SELECT {deep}")).0.contains("nested"));
     }
 
     #[test]

@@ -35,6 +35,9 @@ pub enum Error {
     Semantic(String),
     /// A value or expression has the wrong type.
     Type(String),
+    /// A calculation has no result, such as a division by zero or a number that
+    /// is too large.
+    Arithmetic(String),
     /// A row breaks a rule of its table, such as `NOT NULL` or `UNIQUE`.
     Constraint(String),
     /// An earlier error aborted the transaction, and undid its changes.
@@ -76,6 +79,7 @@ impl fmt::Display for Error {
             } => write!(f, "syntax error at line {line}, column {column}: {message}"),
             Error::Semantic(m) => write!(f, "{m}"),
             Error::Type(m) => write!(f, "type error: {m}"),
+            Error::Arithmetic(m) => write!(f, "{m}"),
             Error::Constraint(m) => write!(f, "constraint violated: {m}"),
             Error::Aborted => write!(
                 f,

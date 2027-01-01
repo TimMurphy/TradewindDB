@@ -262,6 +262,8 @@ fn print(output: &mut impl Write, result: &QueryResult) -> io::Result<()> {
 }
 
 fn print_rows(output: &mut impl Write, columns: &[String], rows: &[Vec<Value>]) -> io::Result<()> {
+    // A column can be called by an expression with any characters in it.
+    let columns: Vec<_> = columns.iter().map(|name| escape(name)).collect();
     let cells: Vec<Vec<String>> = rows
         .iter()
         .map(|row| row.iter().map(|value| escape(&value.to_string())).collect())
@@ -275,7 +277,7 @@ fn print_rows(output: &mut impl Write, columns: &[String], rows: &[Vec<Value>]) 
         })
         .collect();
 
-    print_row(output, columns, &widths)?;
+    print_row(output, &columns, &widths)?;
     let rule: Vec<_> = widths.iter().map(|&width| "-".repeat(width)).collect();
     writeln!(output, "{}", rule.join("-+-"))?;
     for row in &cells {

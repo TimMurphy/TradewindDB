@@ -96,6 +96,190 @@ fn select_columns() {
     );
 }
 
+/// What an expression gives, without a table.
+fn value_of(db: &mut Database, expr: &str) -> Result<Value, Error> {
+    match db.execute(&format!("SELECT {expr}"))? {
+        QueryResult::Rows { mut rows, .. } => {
+            assert_eq!((rows.len(), rows[0].len()), (1, 1), "{expr}");
+            Ok(rows.remove(0).remove(0))
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn expressions_have_the_right_values() {
+    let file = TempFile::new("expressions");
+    let mut db = file.open();
+    let (yes, no, null) = (Value::Boolean(true), Value::Boolean(false), Value::Null);
+    for (expr, expected) in [
+        ("1 + 2 * 3 - 4", int(3)),
+        ("(1 + 2) * 3", int(9)),
+        ("10 - 3 - 2", int(5)),
+        ("7 / 2", int(3)),
+        ("-7 / 2", int(-3)),
+        ("-7 % 2", int(-1)),
+        ("7 % -2", int(1)),
+        ("100 / 10 / 5", int(2)),
+        ("- (1 + 2)", int(-3)),
+        ("-9223372036854775808 % -1", int(0)),
+        ("1 + NULL", null.clone()),
+        ("NULL / 0", null.clone()),
+        ("1 + 1 = 2 AND 2 < 3", yes.clone()),
+        ("'a' || 'b' || 'c'", text("abc")),
+        ("'a' || NULL", null.clone()),
+        ("LENGTH('héllo')", int(5)),
+        ("length('')", int(0)),
+        ("LENGTH(NULL)", null.clone()),
+        ("LOWER('ÀBc') || UPPER('éx')", text("ÀbcéX")),
+        ("SUBSTR('héllo', 2)", text("éllo")),
+        ("SUBSTR('héllo', 2, 3)", text("éll")),
+        ("SUBSTR('abc', 0, 2)", text("a")),
+        ("SUBSTR('abc', -5, 100)", text("abc")),
+        ("SUBSTR('abc', 4)", text("")),
+        ("SUBSTR('abc', -9223372036854775808)", text("abc")),
+        (
+            "SUBSTR('abc', 9223372036854775807, 9223372036854775807)",
+            text(""),
+        ),
+        ("SUBSTR('abc', -9223372036854775808, 3)", text("")),
+        ("ABS(-3) + ABS(3)", int(6)),
+        ("COALESCE(NULL, NULL, 3, 1 / 0)", int(3)),
+        ("COALESCE(NULL)", null.clone()),
+        ("2 IN (1, 2)", yes.clone()),
+        ("2 IN (1, 3)", no.clone()),
+        ("2 IN (1, NULL)", null.clone()),
+        ("2 IN (2, NULL)", yes.clone()),
+        ("2 NOT IN (1, NULL)", null.clone()),
+        ("2 NOT IN (1, 3)", yes.clone()),
+        ("NULL IN (1)", null.clone()),
+        ("2 BETWEEN 2 AND 3", yes.clone()),
+        ("2 BETWEEN 3 AND 1", no.clone()),
+        ("2 NOT BETWEEN 3 AND 4", yes.clone()),
+        ("2 BETWEEN 3 AND NULL", no.clone()),
+        ("2 BETWEEN 1 AND NULL", null.clone()),
+        ("'Lisbon' LIKE 'L%b_n'", yes.clone()),
+        ("'Lisbon' LIKE 'l%'", no.clone()),
+        ("'Lisbon' NOT LIKE '%x%'", yes.clone()),
+        ("'50%' LIKE '%!%' ESCAPE '!'", yes.clone()),
+        ("'505' LIKE '%!%' ESCAPE '!'", no.clone()),
+        ("NULL LIKE 'a'", null.clone()),
+        (
+            "CASE WHEN 1 = 2 THEN 'a' WHEN NULL THEN 'b' ELSE 'c' END",
+            text("c"),
+        ),
+        (
+            "CASE 2 WHEN 1 THEN 'a' WHEN 2 THEN 'b' WHEN 1 / 0 THEN 'c' END",
+            text("b"),
+        ),
+        ("CASE NULL WHEN NULL THEN 1 END", null.clone()),
+    ] {
+        assert_eq!(value_of(&mut db, expr).unwrap(), expected, "{expr}");
+    }
+
+    for expr in [
+        "1 / 0",
+        "1 % 0",
+        "9223372036854775807 + 1",
+        "-9223372036854775808 - 1",
+        "-9223372036854775808 / -1",
+        "9223372036854775807 * 2",
+        "-(-9223372036854775808)",
+        "ABS(-9223372036854775808)",
+        "SUBSTR('a', 1, -1)",
+        "'a' LIKE 'a' ESCAPE 'ab'",
+        "'a' LIKE 'a!' ESCAPE '!'",
+    ] {
+        let result = value_of(&mut db, expr);
+        assert!(
+            matches!(result, Err(Error::Arithmetic(_))),
+            "{expr}: {result:?}"
+        );
+    }
+    for (expr, expected) in [
+        ("1 + 'a'", "'+' needs INTEGER, but was given TEXT"),
+        ("1 || 'a'", "'||' needs TEXT, but was given INTEGER"),
+        ("1 IN (1, 'a')", "INTEGER can't be compared with TEXT"),
+        (
+            "1 BETWEEN 0 AND TRUE",
+            "INTEGER can't be compared with BOOLEAN",
+        ),
+        ("1 LIKE 'a'", "LIKE needs TEXT, but was given INTEGER"),
+        (
+            "COALESCE(1, 'a')",
+            "the results of COALESCE are of different types, INTEGER and TEXT",
+        ),
+        (
+            "CASE WHEN 1 THEN 1 END",
+            "WHEN needs BOOLEAN, but was given INTEGER",
+        ),
+        (
+            "CASE 1 WHEN 'a' THEN 1 END",
+            "INTEGER can't be compared with TEXT",
+        ),
+        (
+            "CASE WHEN TRUE THEN 1 ELSE 'a' END",
+            "the results of CASE are of different types, INTEGER and TEXT",
+        ),
+        (
+            "SUBSTR('a', 'b')",
+            "SUBSTR needs INTEGER, but was given TEXT",
+        ),
+    ] {
+        match value_of(&mut db, expr) {
+            Err(Error::Type(reason)) => assert_eq!(reason, expected, "{expr}"),
+            other => panic!("{expr}: {other:?}"),
+        }
+    }
+    for expr in ["LENGTH('a', 'b')", "SUBSTR('a')", "a", "*"] {
+        let result = value_of(&mut db, expr);
+        assert!(
+            matches!(result, Err(Error::Semantic(_))),
+            "{expr}: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn queries_can_calculate() {
+    let file = TempFile::new("calculate");
+    let mut db = sample(&file);
+    let result = db.execute("SELECT id * 2 AS double, *, name || '!' FROM t WHERE id + 1 > 3");
+    let Ok(QueryResult::Rows {
+        columns,
+        rows: found,
+    }) = result
+    else {
+        panic!("{result:?}");
+    };
+    assert_eq!(columns, ["double", "id", "name", "ok", "name || '!'"]);
+    assert_eq!(
+        found,
+        [[int(6), int(3), Value::Null, Value::Null, Value::Null]]
+    );
+
+    db.execute("UPDATE t SET id = id * 10 + LENGTH(name) WHERE name LIKE 't%'")
+        .unwrap();
+    db.execute("INSERT INTO t VALUES (2 + 3, UPPER('a') || 'b', 1 IN (1))")
+        .unwrap();
+    db.execute("DELETE FROM t WHERE id BETWEEN -4 AND 1")
+        .unwrap();
+    assert_eq!(
+        rows(&mut db, "SELECT id, name FROM t WHERE ok IS NOT NULL"),
+        [[int(23), text("two")], [int(5), text("Ab")],]
+    );
+    // A row that can't be calculated fails the whole statement.
+    let result = db.execute("UPDATE t SET id = 10 / (id - 5)");
+    assert!(matches!(result, Err(Error::Arithmetic(_))), "{result:?}");
+    assert_eq!(rows(&mut db, "SELECT id FROM t WHERE id = 23").len(), 1);
+
+    assert_eq!(
+        rows(&mut db, "SELECT 1, 'a' WHERE 1 = 1"),
+        [[int(1), text("a")]]
+    );
+    assert_eq!(rows(&mut db, "SELECT 1 WHERE 1 = 2").len(), 0);
+}
+
 #[test]
 fn where_uses_three_valued_logic() {
     let file = TempFile::new("where");
@@ -199,13 +383,12 @@ fn invalid_statements_are_refused() {
         check(sql, |e| matches!(e, Error::Constraint(_)));
     }
     let longer = format!("UPDATE t SET name = '{}' WHERE id = 1", "x".repeat(1000));
-    for sql in [
-        &long,
-        &longer,
-        "INSERT INTO t (id) VALUES (-(-9223372036854775808))",
-    ] {
+    for sql in [&long, &longer] {
         check(sql, |e| matches!(e, Error::Limit(_)));
     }
+    check("INSERT INTO t (id) VALUES (-(-9223372036854775808))", |e| {
+        matches!(e, Error::Arithmetic(_))
+    });
     check("SELEC", |e| matches!(e, Error::Syntax { .. }));
 
     assert_eq!(rows(&mut db, "SELECT * FROM t"), before);

@@ -95,6 +95,15 @@ fn indexes_are_reported() {
 }
 
 #[test]
+fn names_of_columns_are_escaped() {
+    let file = TempFile::new("names");
+    let (output, _, success) = shell(&file.0, "SELECT 'a\n\u{1b}[31m', 1;");
+    let expected = "'a\\n\\u{1b}[31m' | 1\n----------------+--\na\\n\\u{1b}[31m   | 1\n(1 row)\n";
+    assert!(success);
+    assert_eq!(output, expected);
+}
+
+#[test]
 fn updates_and_deletes_report_a_count() {
     let file = TempFile::new("counts");
     let script = format!(
