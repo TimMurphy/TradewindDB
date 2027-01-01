@@ -1,7 +1,8 @@
 //! What the sessions that have a database open tell each other.
 //!
 //! It is in a small file in the lock folder: how far each log goes, which one
-//! commits go to, and the header of the newest version of the database. Only
+//! commits go to, how much of it has been synced, and the header of the newest
+//! version of the database. Only
 //! a session that holds [`Lock::Commit`](super::disk::Lock::Commit) changes
 //! it, but any can read it at any time.
 //!
@@ -20,7 +21,7 @@ use super::disk::{Disk, FileId};
 use super::pager::Header;
 
 /// The numbers in a slot, before its checksum.
-const FIELDS: usize = 24;
+const FIELDS: usize = 26;
 const SLOT: usize = FIELDS * 8 + 4;
 
 pub const MAGIC: &[u8; 8] = b"TRADEWST";
@@ -75,22 +76,41 @@ pub struct State {
     /// Set while the current log is being written. If nobody is doing that, a
     /// session was killed, and what it left has to be removed.
     pub busy: bool,
+    /// Set while the current log's commits are being synced. If nobody is doing
+    /// that, a session was killed, or had an error that it couldn't report,
+    /// and nobody knows whether the system still has to write them.
+    pub syncing: bool,
     /// Whether the main file has been synced since the first session opened
     /// the database.
     pub main_synced: bool,
     /// The index of the log that commits go to.
     pub current: usize,
-    /// The number of the last commit.
+    /// The number of the last commit, which may not have been synced yet.
     pub last_commit: u64,
     /// As of the last commit, except that the id is that of the main file as
     /// it is now.
     pub header: Header,
+    /// The last commit that is known to be synced. Snapshots only have commits
+    /// up to this one, so that nobody sees anything that can still be lost.
+    pub synced: u64,
+    /// As of that commit, with the same id as the other header.
+    pub synced_header: Header,
+    /// How much of the current log is known to be synced, at least.
+    pub synced_length: u64,
     pub logs: [LogState; 2],
 }
 
 impl State {
+    /// To be called when all commits have been synced.
+    pub fn all_synced(&mut self) {
+        self.syncing = false;
+        self.synced = self.last_commit;
+        self.synced_header = self.header;
+        self.synced_length = self.logs[self.current].length;
+    }
+
     fn encode(&self) -> [u8; SLOT] {
-        let header = &self.header;
+        let (header, synced) = (&self.header, &self.synced_header);
         let mut fields = vec![
             self.sequence,
             u64::from(self.failed),
@@ -101,6 +121,11 @@ impl State {
             header.id,
             u64::from(header.page_count) << 32 | u64::from(header.catalog_root),
             u64::from(header.first_free) << 32 | u64::from(header.schema_version),
+            u64::from(self.syncing),
+            self.synced,
+            self.synced_length,
+            u64::from(synced.page_count) << 32 | u64::from(synced.catalog_root),
+            u64::from(synced.first_free) << 32 | u64::from(synced.schema_version),
         ];
         for log in &self.logs {
             fields.extend([
@@ -142,6 +167,13 @@ impl State {
         state.header.id = next();
         (state.header.page_count, state.header.catalog_root) = halves(next());
         (state.header.first_free, state.header.schema_version) = halves(next());
+        state.syncing = next() != 0;
+        state.synced = next();
+        state.synced_length = next();
+        let synced = &mut state.synced_header;
+        synced.id = state.header.id;
+        (synced.page_count, synced.catalog_root) = halves(next());
+        (synced.first_free, synced.schema_version) = halves(next());
         for log in &mut state.logs {
             let (version, flags) = halves(next());
             *log = LogState {
@@ -211,6 +243,16 @@ mod tests {
                 first_free: 4,
                 schema_version: 7,
             },
+            syncing: true,
+            synced: 1 << 39,
+            synced_header: Header {
+                page_count: 3,
+                catalog_root: 1,
+                id: u64::MAX,
+                first_free: 2,
+                schema_version: 6,
+            },
+            synced_length: 4000,
             logs: [
                 LogState::default(),
                 LogState {

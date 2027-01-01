@@ -697,3 +697,262 @@ fn a_statement_that_is_run_again_keeps_its_claims() {
     assert_eq!(*refused.lock().unwrap(), Some(true));
     assert_eq!(balances(&mut db).unwrap(), [(0, 1)]);
 }
+
+/// Programs insert rows while the power fails, the disk reports errors and
+/// programs are killed. What one of them was told is saved, or has seen, has to
+/// survive, and what failed for certain must not turn up later.
+#[test]
+fn commits_that_share_a_sync_are_kept_or_refused_together() {
+    let (mut confirmed_by, mut uncertain, mut refused_by) = (0, 0, 0);
+    for seed in 0..1000 {
+        let disk = SimDisk::new();
+        let mut db = session(&disk);
+        db.execute("CREATE TABLE t (n INTEGER)").unwrap();
+        db.close().unwrap();
+        let mut random = Random::new(seed);
+        let faults = [Fault::Crash, Fault::Kill, Fault::Error, Fault::Error];
+        for _ in 0..=random.below(2) {
+            let operation = disk.operations() + random.below(700);
+            // One after the other, so that an error can't be reported either.
+            for next in 0..=random.below(3) {
+                disk.set_fault(operation + next, faults[random.below(4) as usize]);
+            }
+        }
+        // What has to be there in the end, and what must not be.
+        let (kept, refused) = (Mutex::new(Vec::new()), Mutex::new(Vec::new()));
+        let unclear = Mutex::new(0);
+        let outcome = interleave(&disk, seed, 4, |index, disk| {
+            let run = |number: i64| {
+                let mut db = Database::open_on(Box::new(disk.clone()))?;
+                db.pager.set_checkpoint_size(30_000);
+                for number in number..number + 5 {
+                    let seen = numbers(&mut db)?;
+                    kept.lock().unwrap().extend(seen);
+                    db.execute("BEGIN")?;
+                    db.execute(&format!("INSERT INTO t VALUES ({number}), (-{number})"))?;
+                    match db.execute("COMMIT") {
+                        Ok(_) => kept.lock().unwrap().push(number),
+                        Err(e) => {
+                            match e {
+                                Error::Uncertain(_) => *unclear.lock().unwrap() += 1,
+                                _ => refused.lock().unwrap().push(number),
+                            }
+                            return Err(e);
+                        }
+                    }
+                }
+                db.close()
+            };
+            for round in 0..2 {
+                // Errors are expected. The next round opens the database again.
+                let _ = run(index as i64 * 100 + round * 10 + 1);
+            }
+        });
+        assert!(!outcome.deadlock, "seed {seed}");
+        let (kept, refused) = (kept.into_inner().unwrap(), refused.into_inner().unwrap());
+        confirmed_by += kept.len();
+        refused_by += refused.len();
+        uncertain += unclear.into_inner().unwrap();
+        for survival in [
+            Survival::None,
+            Survival::All,
+            Survival::Writes(seed),
+            Survival::Sectors(seed),
+        ] {
+            let mut db = session(&disk.restart(survival));
+            let found = numbers(&mut db).unwrap();
+            for number in &kept {
+                assert!(found.contains(number), "seed {seed}: {number} is missing");
+            }
+            for number in &refused {
+                assert!(!found.contains(number), "seed {seed}: {number} is there");
+            }
+        }
+    }
+    assert!(
+        confirmed_by > 1000 && uncertain > 100 && refused_by > 100,
+        "{confirmed_by}, {uncertain}, {refused_by}"
+    );
+}
+
+#[test]
+fn commits_at_the_same_time_share_a_sync() {
+    let (mut commits, mut syncs) = (0, 0);
+    for seed in 0..50 {
+        let disk = disk_with_accounts(1);
+        let before = disk.log_syncs();
+        interleave(&disk, seed, 6, |index, disk| {
+            let mut db = Database::open_on(Box::new(disk)).unwrap();
+            for _ in 0..10 {
+                let sql = format!("INSERT INTO a VALUES ({index}, 0, 0)");
+                db.execute(&sql).unwrap();
+            }
+        });
+        commits += 60;
+        syncs += disk.log_syncs() - before;
+    }
+    assert!(syncs < commits * 2 / 3, "{syncs} syncs, {commits} commits");
+}
+
+/// Another session syncs a commit before the one that wrote it gets to that.
+#[test]
+fn a_commit_that_somebody_else_has_synced_is_done() {
+    let disk = disk_with_accounts(2);
+    let (mut first, mut second) = (session(&disk), session(&disk));
+    // Starts the log, which takes another sync.
+    set(&mut first, 0, 1).unwrap();
+    let before = disk.log_syncs();
+    disk.interrupt(Lock::Sync, move || {
+        set(&mut second, 1, 2).unwrap();
+        // It has to have both.
+        assert_eq!(balances(&mut second).unwrap(), [(0, 3), (1, 2)]);
+    });
+    set(&mut first, 0, 3).unwrap();
+    assert_eq!(disk.log_syncs(), before + 1);
+    assert_eq!(balances(&mut first).unwrap(), [(0, 3), (1, 2)]);
+    let mut db = session(&disk.restart(Survival::None));
+    assert_eq!(balances(&mut db).unwrap(), [(0, 3), (1, 2)]);
+}
+
+/// Otherwise somebody could act on what a power failure then undoes.
+#[test]
+fn a_commit_is_only_seen_once_it_is_synced() {
+    let disk = disk_with_accounts(1);
+    let (mut writer, mut reader) = (session(&disk), session(&disk));
+    disk.interrupt(Lock::Sync, move || {
+        assert_eq!(balances(&mut reader).unwrap(), [(0, 100)]);
+    });
+    set(&mut writer, 0, 1).unwrap();
+    assert_eq!(balances(&mut session(&disk)).unwrap(), [(0, 1)]);
+}
+
+/// A program is killed at each operation of a commit. If that leaves the
+/// commit in the log, unsynced, the program no longer claims the rows, but
+/// nobody may overwrite them without having seen it.
+#[test]
+fn an_unsynced_commit_of_a_killed_program_is_not_overwritten() {
+    let mut conflicts = 0;
+    for operation in 0.. {
+        let disk = disk_with_accounts(2);
+        let (mut killed, mut other) = (session(&disk), session(&disk));
+        other.execute("BEGIN").unwrap();
+        assert_eq!(balances(&mut other).unwrap(), [(0, 100), (1, 100)]);
+        killed.execute("BEGIN").unwrap();
+        set(&mut killed, 0, 1).unwrap();
+        set(&mut killed, 1, 1).unwrap();
+        disk.set_fault(disk.operations() + operation, Fault::Kill);
+        if killed.execute("COMMIT").is_ok() {
+            break;
+        }
+        let expected = match set(&mut other, 0, 2) {
+            // The other commit isn't there, so nor is its second change.
+            Ok(_) => [(0, 2), (1, 100)],
+            Err(Error::Conflict(_)) => {
+                conflicts += 1;
+                other.execute("ROLLBACK").unwrap();
+                other.execute("BEGIN").unwrap();
+                // Running it again once has to be enough.
+                assert_eq!(balances(&mut other).unwrap(), [(0, 1), (1, 1)]);
+                set(&mut other, 0, 2).unwrap();
+                [(0, 2), (1, 1)]
+            }
+            Err(e) => panic!("operation {operation}: {e}"),
+        };
+        other.execute("COMMIT").unwrap();
+        for survival in [Survival::None, Survival::All] {
+            let mut db = session(&disk.restart(survival));
+            assert_eq!(balances(&mut db).unwrap(), expected, "{operation}");
+        }
+    }
+    assert!(conflicts > 3, "{conflicts}");
+}
+
+/// A sync fails, and the session can't tell others, because it also gets an
+/// error for that, or is killed. The system may not try again to write what it
+/// then takes for written, so the next sync alone wouldn't be enough.
+#[test]
+fn a_failed_sync_that_nobody_heard_of_loses_nothing() {
+    let mut saved = 0;
+    for operation in 0..30 {
+        for then in [Fault::Error, Fault::Kill] {
+            let disk = disk_with_accounts(2);
+            let (mut first, mut second) = (session(&disk), session(&disk));
+            set(&mut first, 0, 1).unwrap();
+            disk.set_fault(disk.operations() + operation, Fault::Error);
+            disk.set_fault(disk.operations() + operation + 1, then);
+            let result = set(&mut first, 0, 2);
+            if set(&mut second, 1, 3).is_err() {
+                continue;
+            }
+            saved += 1;
+            let found = balances(&mut session(&disk.restart(Survival::None))).unwrap();
+            let case = format!("operation {operation}, {then:?}, {result:?}");
+            assert_eq!(found[1], (1, 3), "{case}");
+            match result {
+                Ok(_) => assert_eq!(found[0], (0, 2), "{case}"),
+                Err(Error::Uncertain(_)) => {}
+                // A kill can turn up before the commit, or after it.
+                Err(_) => assert!(then == Fault::Kill || found[0] == (0, 1), "{case}"),
+            }
+        }
+    }
+    assert!(saved > 20, "{saved}");
+}
+
+#[test]
+fn a_failed_sync_stops_every_session() {
+    let disk = disk_with_accounts(1);
+    let (mut first, mut second) = (session(&disk), session(&disk));
+    set(&mut first, 0, 1).unwrap();
+    let faulty = disk.clone();
+    disk.interrupt(Lock::Sync, move || {
+        // It takes this lock and the one for commits, announces the sync,
+        // releases the second lock, and syncs.
+        faulty.set_fault(faulty.operations() + 4, Fault::Error);
+    });
+    let syncs = disk.log_syncs();
+    assert!(matches!(set(&mut first, 0, 2), Err(Error::Uncertain(_))));
+    assert_eq!(disk.log_syncs(), syncs + 1);
+    assert!(matches!(
+        second.execute("SELECT id FROM a"),
+        Err(Error::Io(_))
+    ));
+    drop((first, second));
+    set(&mut session(&disk), 0, 3).unwrap();
+}
+
+/// A program is killed during a sync, and the log goes back to what the disk
+/// has, as after a failed sync on some systems. Nobody can repair that, so
+/// nobody may go on adding commits after the hole.
+#[test]
+fn a_log_that_lost_commits_stops_every_session() {
+    let disk = disk_with_accounts(2);
+    let mut killed = session(&disk);
+    // In a page of its own, so that the hole isn't noticed while changing it.
+    killed.execute("CREATE TABLE b (n INTEGER)").unwrap();
+    let (mut second, mut third) = (session(&disk), session(&disk));
+    set(&mut killed, 0, 1).unwrap();
+    let before = disk.content(FileId::Log);
+    let faulty = disk.clone();
+    disk.interrupt(Lock::Sync, move || {
+        faulty.set_fault(faulty.operations() + 4, Fault::Kill);
+    });
+    assert!(set(&mut killed, 0, 2).is_err());
+    // They know of the commit, but don't show it.
+    for db in [&mut second, &mut third] {
+        assert_eq!(balances(db).unwrap(), [(0, 1), (1, 100)]);
+    }
+    let after = disk.content(FileId::Log);
+    assert!(before != after && before.len() == after.len());
+    for (at, &byte) in before.iter().enumerate() {
+        if after[at] != byte {
+            disk.damage(FileId::Log, at, byte);
+        }
+    }
+    let result = second.execute("INSERT INTO b VALUES (1)");
+    assert!(matches!(result, Err(Error::Uncertain(_))), "{result:?}");
+    assert!(matches!(balances(&mut third), Err(Error::Io(_))));
+    drop((killed, second, third));
+    let found = balances(&mut session(&disk)).unwrap();
+    assert_eq!(found, [(0, 1), (1, 100)]);
+}

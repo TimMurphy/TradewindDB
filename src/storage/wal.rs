@@ -1,7 +1,8 @@
 //! The write-ahead log.
 //!
-//! A commit appends its changed pages to the log and syncs it. Once that is
-//! done, the changes are durable. The main file is only updated later, by a
+//! A commit appends its changed pages to the log, which is then synced. Once
+//! that is done, the changes are durable. Sessions that commit at about the
+//! same time share a sync. The main file is only updated later, by a
 //! checkpoint, which can be repeated from the log if it is interrupted.
 //!
 //! There are two logs, used in turn. While one is being copied to the main
@@ -231,6 +232,7 @@ impl Wal {
     pub fn publish_first(&mut self, disk: &mut dyn Disk, header: MainHeader) -> io::Result<()> {
         self.state.sequence = 1;
         self.state.header = header;
+        self.state.all_synced();
         self.state.write_first(disk)
     }
 
@@ -432,25 +434,19 @@ impl Wal {
         pages
     }
 
-    /// Removes what a session that was killed left at the end of the current
-    /// log. If the sync fails, the logs can't be used any more.
+    /// Removes what a session that failed or was killed left at the end of the
+    /// current log. Needs the locks for syncing and for commits. If the sync
+    /// fails, the logs can't be used any more.
     pub fn clean_up(&mut self, disk: &mut dyn Disk) -> std::result::Result<(), AppendError> {
-        let unchanged = |error| AppendError {
-            error,
-            outcome: Outcome::Unchanged,
-        };
         let index = self.state.current;
         let file = LOGS[index];
         let mut log = self.state.logs[index];
         if log.status == LogStatus::InUse {
-            // Without the sync, the frames could turn up among those of the
+            // Without a sync, the frames could turn up among those of the
             // next commit after a crash, and pass for part of it.
             disk.truncate(file, log.length).map_err(unchanged)?;
-            disk.sync(file).map_err(|error| AppendError {
-                error,
-                outcome: Outcome::Unusable,
-            })?;
             log.file_length = log.length;
+            self.sync_all(disk)?;
         } else if disk.exists(file) {
             if log.status == LogStatus::Absent {
                 // It was created by the session that was killed, or else by
@@ -467,10 +463,73 @@ impl Wal {
         .map_err(unchanged)
     }
 
+    /// Prepares for a sync of all commits so far, and notes that it is about to
+    /// happen. Needs the locks for syncing and for commits. After this, others
+    /// can commit again.
+    pub fn start_sync(&mut self, disk: &mut dyn Disk) -> std::result::Result<(), AppendError> {
+        if self.state.syncing {
+            // The last sync may have failed. The system may then consider the
+            // commits written, so that another sync would do nothing.
+            self.rewrite_unsynced(disk)?;
+        }
+        self.publish(disk, |state| state.syncing = true)
+            .map_err(unchanged)
+    }
+
+    /// Writes the commits that may not have been synced again. If any are gone,
+    /// the logs can't be used any more, because what is added after them would
+    /// be lost too.
+    fn rewrite_unsynced(&self, disk: &mut dyn Disk) -> std::result::Result<(), AppendError> {
+        let (file, log) = (
+            LOGS[self.state.current],
+            &self.state.logs[self.state.current],
+        );
+        let (header_size, frame_header) = header_sizes(log.version);
+        let mut offset = self.state.synced_length.max(header_size as u64);
+        let mut bytes = vec![0; frame_header + PAGE_SIZE];
+        while log.status == LogStatus::InUse && offset < log.length {
+            let intact = match disk.read(file, offset, &mut bytes) {
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => false,
+                result => {
+                    result.map_err(unchanged)?;
+                    decode_frame(log.version, &bytes)
+                        .is_some_and(|frame| frame.generation == log.generation)
+                }
+            };
+            if !intact {
+                // After a failed sync, some systems go back to what the disk
+                // has.
+                return Err(AppendError {
+                    error: io::Error::other(damaged(disk, file)),
+                    outcome: Outcome::Unusable,
+                });
+            }
+            disk.write(file, offset, &bytes).map_err(unchanged)?;
+            offset += bytes.len() as u64;
+        }
+        Ok(())
+    }
+
+    /// Syncs all commits while nobody can add any. Needs the locks for syncing
+    /// and for commits. If the sync fails, the logs can't be used any more.
+    fn sync_all(&mut self, disk: &mut dyn Disk) -> std::result::Result<(), AppendError> {
+        self.start_sync(disk)?;
+        disk.sync(LOGS[self.state.current])
+            .map_err(|error| AppendError {
+                error,
+                outcome: Outcome::Unusable,
+            })?;
+        self.publish(disk, State::all_synced).map_err(unchanged)
+    }
+
     /// Makes commits go to the other log, which must have been copied. Needs
-    /// the lock for commits. If the sync fails, the logs can't be used any
-    /// more.
+    /// the locks for syncing and for commits. If a sync fails, the logs can't
+    /// be used any more.
     pub fn switch(&mut self, disk: &mut dyn Disk) -> std::result::Result<(), AppendError> {
+        // Whoever finds a commit in the next log relies on all in this one.
+        if self.state.syncing || self.state.synced < self.state.last_commit {
+            self.sync_all(disk)?;
+        }
         let next = 1 - self.state.current;
         let mut log = self.state.logs[next];
         if log.status == LogStatus::Retired {
@@ -482,16 +541,16 @@ impl Wal {
         self.publish(disk, |state| {
             state.logs[next] = log;
             state.current = next;
+            state.synced_length = 0;
         })
-        .map_err(|error| AppendError {
-            error,
-            outcome: Outcome::Unchanged,
-        })
+        .map_err(unchanged)
     }
 
     /// Adds a commit that writes `pages`, of which there must be at least
-    /// one, waits until it is on disk, and tells the other sessions. Needs the
+    /// one, and tells the other sessions. It still has to be synced. Needs the
     /// lock for commits. `header` is the database's new one.
+    ///
+    /// If this fails, the log may be left busy, and has to be cleaned up.
     pub fn append(
         &mut self,
         disk: &mut dyn Disk,
@@ -503,17 +562,16 @@ impl Wal {
         if current.status == LogStatus::InUse && current.version != VERSION {
             // Opening a database switches away from a log in an old format, so
             // this is only for when that failed. Older programs have one log,
-            // so the other is free.
+            // so the other is free. What this one has was synced back then.
             state.current = 1 - state.current;
+            state.synced_length = 0;
         }
         let busy = self.publish(disk, |published| {
             published.current = state.current;
+            published.synced_length = state.synced_length;
             published.busy = true;
         });
-        busy.map_err(|error| AppendError {
-            error,
-            outcome: Outcome::Unchanged,
-        })?;
+        busy.map_err(unchanged)?;
 
         let result = write_commit(disk, &mut state, pages);
         // Even if it failed, the log may have been created, for example.
@@ -521,7 +579,9 @@ impl Wal {
         let published = self.publish(disk, |published| {
             *published = State {
                 sequence: published.sequence,
-                busy: false,
+                // Something may have to be removed, unless the log couldn't even
+                // be created.
+                busy: outcome.is_some() && state.logs[state.current].status != LogStatus::Absent,
                 failed: outcome.is_some_and(|outcome| outcome != Outcome::Unchanged),
                 header: match outcome {
                     None => MainHeader {
@@ -552,17 +612,20 @@ impl Wal {
     }
 }
 
-/// Writes a commit to the current log and syncs it. Starts the log if it has
-/// none of its own yet. Keeps `state` up to date.
+fn unchanged(error: io::Error) -> AppendError {
+    AppendError {
+        error,
+        outcome: Outcome::Unchanged,
+    }
+}
+
+/// Writes a commit to the current log. Starts the log if it has none of its own
+/// yet. Keeps `state` up to date.
 fn write_commit(
     disk: &mut dyn Disk,
     state: &mut State,
     pages: &[(PageNo, &Page)],
 ) -> std::result::Result<(), AppendError> {
-    let unchanged = |error| AppendError {
-        error,
-        outcome: Outcome::Unchanged,
-    };
     // After a failed sync, there is no telling what is on the disk.
     let sync_failed = |error| AppendError {
         error,
@@ -614,10 +677,8 @@ fn write_commit(
             generation: random(),
             start: state.last_commit,
         };
-        log.length = 0;
-        if let Err(error) = disk.write(file, 0, &encode_header(&header)) {
-            return Err(trim(disk, file, log, error));
-        }
+        disk.write(file, 0, &encode_header(&header))
+            .map_err(unchanged)?;
         disk.sync(file).map_err(sync_failed)?;
         *log = LogState {
             status: LogStatus::InUse,
@@ -631,27 +692,18 @@ fn write_commit(
     }
 
     let commit = state.last_commit + 1;
-    let mut write = || {
-        for (i, &(page_no, page)) in pages.iter().enumerate() {
-            let frame = Frame {
-                page_no,
-                last: i + 1 == pages.len(),
-                commit,
-                generation: log.generation,
-                synced: state.last_commit,
-            };
-            let offset = start + (i * FRAME) as u64;
-            disk.write(file, offset, &encode_frame(&frame, page))?;
-        }
-        Ok(())
-    };
-    if let Err(error) = write() {
-        return Err(trim(disk, file, log, error));
+    for (i, &(page_no, page)) in pages.iter().enumerate() {
+        let frame = Frame {
+            page_no,
+            last: i + 1 == pages.len(),
+            commit,
+            generation: log.generation,
+            synced: state.synced,
+        };
+        let offset = start + (i * FRAME) as u64;
+        disk.write(file, offset, &encode_frame(&frame, page))
+            .map_err(unchanged)?;
     }
-    disk.sync(file).map_err(|error| AppendError {
-        error,
-        outcome: Outcome::Unknown,
-    })?;
 
     log.last_commit = commit;
     log.length = end;
@@ -681,20 +733,6 @@ fn empty(
     log.status = LogStatus::Empty;
     log.file_length = 0;
     Ok(())
-}
-
-/// Removes what a failed write left at the end of a log.
-fn trim(disk: &mut dyn Disk, file: FileId, log: &mut LogState, error: io::Error) -> AppendError {
-    // The sync is needed for the same reason as in `Wal::clean_up`.
-    let trimmed = disk
-        .truncate(file, log.length)
-        .and_then(|()| disk.sync(file));
-    log.file_length = log.length;
-    let outcome = match trimmed {
-        Ok(()) => Outcome::Unchanged,
-        Err(_) => Outcome::Unusable,
-    };
-    AppendError { error, outcome }
 }
 
 /// Makes a log's file longer than `end`, by more the longer it already is.
