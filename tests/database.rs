@@ -3522,7 +3522,7 @@ fn a_file_of_version_5_is_upgraded() {
     db.execute("CREATE TABLE new (id INTEGER PRIMARY KEY)")
         .unwrap();
     drop(db);
-    assert_eq!(std::fs::read(&file).unwrap()[8], 7);
+    assert_eq!(std::fs::read(&file).unwrap()[8], 8);
     let mut db = file.open();
     let sql = "SELECT s.id, s.name FROM ships s JOIN ports p ON p.id = s.port ORDER BY s.id";
     assert_eq!(
@@ -4338,4 +4338,389 @@ fn numbers_can_be_assigned_always() {
         let error = db.execute(sql).unwrap_err().to_string();
         assert!(error.contains(expected), "{sql}: {error}");
     }
+}
+
+/// The message of the error that a statement gives.
+fn error_of(db: &mut Database, sql: &str) -> String {
+    match db.execute(sql) {
+        Err(e) => e.to_string(),
+        Ok(result) => panic!("{sql}: {result:?}"),
+    }
+}
+
+#[test]
+fn checks_keep_rows_right() {
+    let file = TempFile::new("checks");
+    let mut db = file.open();
+    db.execute(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY CHECK (id > 0), a INTEGER CHECK (a <> 5)
+         CONSTRAINT small CHECK (a < 100), \"The End\" DATE, start DATE,
+         CHECK (start  <= t.\"The End\"), CONSTRAINT \"x y\" CHECK (a IS NOT NULL OR id < 10))",
+    )
+    .unwrap();
+    let sql = "CREATE TABLE t (\n  id INTEGER PRIMARY KEY,\n  a INTEGER,\n  \"the end\" DATE,\n  \
+               start DATE,\n  CONSTRAINT t_id_check CHECK (id > 0),\n  \
+               CONSTRAINT t_a_check CHECK (a <> 5),\n  CONSTRAINT small CHECK (a < 100),\n  \
+               CONSTRAINT t_check CHECK (start <= t.\"The End\"),\n  \
+               CONSTRAINT \"x y\" CHECK (a IS NOT NULL OR id < 10)\n)";
+    for _ in 0..2 {
+        assert_eq!(db.tables().unwrap()[0].sql, sql);
+        db.close().unwrap();
+        db = file.open();
+    }
+
+    db.execute("INSERT INTO t VALUES (1, 4, '2027-01-02', '2027-01-01'), (2, NULL, NULL, NULL)")
+        .unwrap_err();
+    db.execute(
+        "INSERT INTO t VALUES (1, 4, DATE '2027-01-02', DATE '2027-01-01'), (2, NULL, NULL, NULL)",
+    )
+    .unwrap();
+    let broken = |name: &str, sql: &str| {
+        format!("constraint violated: a row of table 't' breaks the rule '{name}': CHECK ({sql})")
+    };
+    for (sql, name, condition) in [
+        ("INSERT INTO t (id) VALUES (3), (0)", "t_id_check", "id > 0"),
+        ("INSERT INTO t (id, a) SELECT 3, 5", "t_a_check", "a <> 5"),
+        ("UPDATE t SET a = a + 1 WHERE id = 1", "t_a_check", "a <> 5"),
+        ("UPDATE t SET a = 100", "small", "a < 100"),
+        (
+            "UPDATE t SET start = start + 2",
+            "t_check",
+            "start <= t.\"The End\"",
+        ),
+        (
+            "UPDATE t SET id = id + 10",
+            "x y",
+            "a IS NOT NULL OR id < 10",
+        ),
+    ] {
+        assert_eq!(error_of(&mut db, sql), broken(name, condition), "{sql}");
+    }
+    assert_eq!(
+        rows(&mut db, "SELECT id, a FROM t ORDER BY id"),
+        [[int(1), int(4)], [int(2), Value::Null]]
+    );
+
+    // New names are put in the conditions.
+    for sql in [
+        "ALTER TABLE t RENAME TO \"Select\"",
+        "ALTER TABLE \"Select\" RENAME \"the end\" TO until",
+        "ALTER TABLE \"Select\" RENAME a TO \"group by\"",
+    ] {
+        db.execute(sql).unwrap();
+    }
+    db.close().unwrap();
+    db = file.open();
+    let found = db.tables().unwrap()[0].sql.clone();
+    for expected in [
+        "CONSTRAINT t_a_check CHECK (\"group by\" <> 5)",
+        "CONSTRAINT t_check CHECK (start <= \"select\".until)",
+    ] {
+        assert!(found.contains(expected), "{found}");
+    }
+    let error = error_of(&mut db, "UPDATE \"select\" SET \"group by\" = 5");
+    assert!(error.contains("CHECK (\"group by\" <> 5)"), "{error}");
+    let error = error_of(&mut db, "ALTER TABLE \"select\" DROP start");
+    assert!(
+        error.ends_with("because the rule 't_check' uses it"),
+        "{error}"
+    );
+
+    // What is called like a column stays.
+    db.execute(
+        "CREATE TABLE u (year INTEGER, date DATE, CHECK (EXTRACT(YEAR FROM date) = year),
+         CHECK (date > DATE '2000-01-01'))",
+    )
+    .unwrap();
+    db.execute("ALTER TABLE u RENAME year TO y").unwrap();
+    db.execute("ALTER TABLE u RENAME date TO d").unwrap();
+    let found = &db.tables().unwrap()[1].sql;
+    assert!(
+        found.contains("u_check CHECK (EXTRACT(YEAR FROM d) = y)")
+            && found.contains("u_check1 CHECK (d > DATE '2000-01-01')"),
+        "{found}"
+    );
+
+    // Names and words needn't have spaces between them.
+    db.execute(
+        "CREATE TABLE w (a BOOLEAN, b TEXT, CHECK (NOT\"a\"OR\"b\"IS NOT NULL), CHECK (1 = 1))",
+    )
+    .unwrap();
+    db.execute("ALTER TABLE w RENAME a TO c").unwrap();
+    db.execute("ALTER TABLE w RENAME b TO d").unwrap();
+    db.execute("INSERT INTO w VALUES (FALSE, NULL), (TRUE, '')")
+        .unwrap();
+    let error = error_of(&mut db, "INSERT INTO w VALUES (TRUE, NULL)");
+    assert!(error.contains("CHECK (NOT c OR d IS NOT NULL)"), "{error}");
+    db.execute("CREATE TABLE x (a INTEGER, CHECK (1 = 2))")
+        .unwrap();
+    assert!(error_of(&mut db, "INSERT INTO x VALUES (1)").contains("x_check"));
+
+    // All of a statement has the same time.
+    db.execute(
+        "CREATE TABLE y (a INTEGER, t TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+         CHECK (t >= CURRENT_TIMESTAMP))",
+    )
+    .unwrap();
+    db.execute("INSERT INTO y (a) VALUES (1)").unwrap();
+    db.execute("UPDATE y SET t = DEFAULT").unwrap();
+    for table in ["w", "x", "y"] {
+        db.execute(&format!("DROP TABLE {table}")).unwrap();
+    }
+
+    // A long one.
+    let terms: Vec<_> = (0..900).map(|i| format!("a <> {i} -- no\n")).collect();
+    db.execute(&format!(
+        "CREATE TABLE v (a INTEGER, CHECK ({}), CHECK (a <> 1000))",
+        terms.join(" AND ")
+    ))
+    .unwrap();
+    db.close().unwrap();
+    db = file.open();
+    db.execute("INSERT INTO v VALUES (900)").unwrap();
+    for a in [899, 1000] {
+        let error = error_of(&mut db, &format!("INSERT INTO v VALUES ({a})"));
+        assert!(error.contains("breaks the rule 'v_check"), "{error}");
+    }
+    db.execute("DROP TABLE v").unwrap();
+    // These words can also be names.
+    db.execute(
+        "CREATE TABLE v (check INTEGER CHECK (check < 3), constraint INTEGER CHECK (constraint < 9), references TEXT,
+         CONSTRAINT check CHECK (constraint > check))",
+    )
+    .unwrap();
+    let error = error_of(&mut db, "INSERT INTO v VALUES (2, 1, '')");
+    assert!(
+        error.contains("'check': CHECK (constraint > check)"),
+        "{error}"
+    );
+}
+
+#[test]
+fn checks_that_make_no_sense_are_refused() {
+    let file = TempFile::new("bad-checks");
+    let mut db = file.open();
+    for (check, expected) in [
+        ("CHECK (b > 0)", "table 't' has no column 'b'"),
+        ("CHECK (a + 1)", "CHECK needs BOOLEAN"),
+        ("CHECK ((SELECT TRUE))", "CHECK can't have a query"),
+        ("CHECK (SUM(a) > 1)", "SUM"),
+        ("CHECK (a > ?)", "a definition can't have parameters"),
+        ("CHECK a > 1", "expected '('"),
+        ("CONSTRAINT x UNIQUE", "expected CHECK"),
+        (
+            "CONSTRAINT x CHECK (a > 1) CONSTRAINT x CHECK (a > 2)",
+            "already has a rule 'x'",
+        ),
+    ] {
+        let error = error_of(&mut db, &format!("CREATE TABLE t (a INTEGER {check})"));
+        assert!(error.contains(expected), "{check}: {error}");
+    }
+    assert!(db.tables().unwrap().is_empty());
+
+    // A new column.
+    db.execute("CREATE TABLE t (a INTEGER)").unwrap();
+    db.execute("INSERT INTO t VALUES (1)").unwrap();
+    for (sql, expected) in [
+        ("b INTEGER DEFAULT 1 CHECK (b > 1)", "its default breaks"),
+        ("b INTEGER CHECK (b > a)", "a CHECK with other columns"),
+    ] {
+        let error = error_of(&mut db, &format!("ALTER TABLE t ADD {sql}"));
+        assert!(error.contains(expected), "{error}");
+    }
+    db.execute("ALTER TABLE t ADD b INTEGER DEFAULT 2 CHECK (b > 1)")
+        .unwrap();
+    db.execute("ALTER TABLE t ADD c INTEGER CHECK (c > 1)")
+        .unwrap();
+    for sql in ["INSERT INTO t VALUES (1, 1, 2)", "UPDATE t SET c = b - 1"] {
+        assert!(error_of(&mut db, sql).contains("breaks the rule"));
+    }
+    db.execute("DELETE FROM t").unwrap();
+    db.execute("ALTER TABLE t ADD d INTEGER DEFAULT 0 CHECK (d > a)")
+        .unwrap();
+    db.execute("INSERT INTO t (a) VALUES (-1)").unwrap();
+    assert!(error_of(&mut db, "INSERT INTO t (a) VALUES (0)").contains("'t_d_check'"));
+}
+
+#[test]
+fn rows_can_replace_others_with_the_same_key() {
+    let file = TempFile::new("conflict");
+    let mut db = file.open();
+    db.execute(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT UNIQUE, n INTEGER DEFAULT 1
+         CHECK (n < 1000))",
+    )
+    .unwrap();
+    let inserted = |db: &mut Database, sql: &str| match db.execute(sql) {
+        Ok(QueryResult::Inserted(count)) => count,
+        other => panic!("{sql}: {other:?}"),
+    };
+    for in_transaction in [false, true] {
+        db.execute("DELETE FROM t").unwrap();
+        if in_transaction {
+            db.execute("BEGIN").unwrap();
+        }
+        let sql = "INSERT INTO t VALUES (1, 'a', 1), (2, 'b', 2)";
+        assert_eq!(inserted(&mut db, sql), 2);
+
+        // Any key, or only that one, and also of a row of the same statement.
+        let sql = "INSERT INTO t VALUES (3, 'a', 9), (2, 'c', 9), (4, 'd', 4), (4, 'e', 9)
+                   ON CONFLICT DO NOTHING";
+        assert_eq!(inserted(&mut db, sql), 1);
+        let sql = "INSERT INTO t (id) VALUES (4), (5) ON CONFLICT (id) DO NOTHING RETURNING id, n";
+        assert_eq!(rows(&mut db, sql), [[int(5), int(1)]]);
+
+        let sql = "INSERT INTO t VALUES (1, 'x', 10), (6, 'f', 6), (2, 'y', 20)
+                   ON CONFLICT (id) DO UPDATE SET n = t.n + excluded.n, name = t.name || '!'
+                   RETURNING id, name, n";
+        assert_eq!(
+            rows(&mut db, sql),
+            [
+                [int(1), text("a!"), int(11)],
+                [int(6), text("f"), int(6)],
+                [int(2), text("b!"), int(22)],
+            ]
+        );
+        let sql = "INSERT INTO t SELECT id, name, 50 FROM t WHERE id < 3
+                   ON CONFLICT (name) DO UPDATE SET n = excluded.n + (SELECT COUNT(*) FROM t)
+                   WHERE t.id > 1";
+        assert_eq!(inserted(&mut db, sql), 1);
+        // Rows can take over each other's keys.
+        let sql = "INSERT INTO t VALUES (1, 'n', 0), (100, 'a!', 1)
+                   ON CONFLICT (id) DO UPDATE SET name = 'new', id = 101, n = DEFAULT";
+        assert_eq!(inserted(&mut db, sql), 2);
+        assert_eq!(
+            rows(&mut db, "SELECT * FROM t ORDER BY id"),
+            [
+                [int(2), text("b!"), int(55)],
+                [int(4), text("d"), int(4)],
+                [int(5), Value::Null, int(1)],
+                [int(6), text("f"), int(6)],
+                [int(100), text("a!"), int(1)],
+                [int(101), text("new"), int(1)],
+            ]
+        );
+        // A key that a row has just lost can be used again, but not the new one.
+        let update = "ON CONFLICT (id) DO UPDATE SET id = 102, name = NULL";
+        let sql = format!("INSERT INTO t VALUES (101, 'p', 1), (101, 'q', 2) {update}");
+        assert_eq!(inserted(&mut db, &sql), 2);
+        let sql = "SELECT id, name FROM t WHERE id > 100 ORDER BY id";
+        let expected = [[int(101), text("q")], [int(102), Value::Null]];
+        assert_eq!(rows(&mut db, sql), expected);
+        db.execute("UPDATE t SET id = 103 WHERE id = 102").unwrap();
+        let sql = "INSERT INTO t (id) VALUES (102), (103) ON CONFLICT DO NOTHING";
+        assert_eq!(inserted(&mut db, sql), 1);
+        if in_transaction {
+            db.execute("COMMIT").unwrap();
+        }
+    }
+    let sql =
+        "INSERT INTO t VALUES (101, 'r', 1), (104, 's', 2) ON CONFLICT (id) DO UPDATE SET id = 104";
+    assert!(error_of(&mut db, sql).contains("twice"));
+
+    // The same for a row that was there before the transaction.
+    db.execute("BEGIN").unwrap();
+    db.execute("UPDATE t SET id = 200 WHERE id = 2").unwrap();
+    let sql = "INSERT INTO t (id) VALUES (2), (200) ON CONFLICT DO NOTHING";
+    assert_eq!(inserted(&mut db, sql), 1);
+    db.execute("ROLLBACK").unwrap();
+
+    // A row that isn't inserted has no influence on the numbers of others.
+    db.execute("CREATE TABLE v (id INTEGER GENERATED BY DEFAULT AS IDENTITY, a INTEGER UNIQUE)")
+        .unwrap();
+    db.execute("INSERT INTO v (a) SELECT 1 ON CONFLICT DO NOTHING")
+        .unwrap();
+    let sql = "INSERT INTO v VALUES (9223372036854775807, 1) ON CONFLICT (a) DO NOTHING";
+    assert_eq!(inserted(&mut db, sql), 0);
+    let sql = "INSERT INTO v (a) VALUES (2) RETURNING id";
+    assert_eq!(rows(&mut db, sql), [[int(2)]]);
+    let sql = "INSERT INTO v VALUES (3, 3), (DEFAULT, 4) ON CONFLICT (a) DO NOTHING RETURNING id";
+    assert_eq!(rows(&mut db, sql), [[int(3)], [int(4)]]);
+
+    for (sql, expected) in [
+        (
+            "INSERT INTO t VALUES (200, '1'), (200, '2') ON CONFLICT (id) DO UPDATE SET n = 1",
+            "expected 3 values",
+        ),
+        (
+            "INSERT INTO t VALUES (200, '1', 1), (200, '2', 1)
+             ON CONFLICT (id) DO UPDATE SET n = 1",
+            "would change a row of table 't' twice",
+        ),
+        (
+            "INSERT INTO t VALUES (2, '1', 1) ON CONFLICT (id) DO UPDATE SET name = 'd'",
+            "the same value in column 'name'",
+        ),
+        (
+            "INSERT INTO t VALUES (2, 'd', 1) ON CONFLICT (name) DO NOTHING",
+            "",
+        ),
+        (
+            "INSERT INTO t VALUES (2, 'zz', 1) ON CONFLICT (name) DO NOTHING",
+            "the same value in column 'id'",
+        ),
+        (
+            "INSERT INTO t VALUES (2, '1', 1) ON CONFLICT (id) DO UPDATE SET n = 1000",
+            "breaks the rule 't_n_check'",
+        ),
+        (
+            "INSERT INTO t VALUES (2, '1', 1000) ON CONFLICT (id) DO NOTHING",
+            "breaks the rule 't_n_check'",
+        ),
+        (
+            "INSERT INTO t VALUES (2, '1', 1) ON CONFLICT (n) DO NOTHING",
+            "exactly these columns: n",
+        ),
+        (
+            "INSERT INTO t VALUES (2, '1', 1) ON CONFLICT (id) DO UPDATE SET n = n + 1",
+            "'n' could be a column of any of these tables: t, excluded",
+        ),
+        (
+            "INSERT INTO t VALUES (2, '1', 1) ON CONFLICT DO UPDATE SET n = 1",
+            "DO UPDATE needs the columns of a key",
+        ),
+    ] {
+        match expected {
+            "" => assert_eq!(inserted(&mut db, sql), 0),
+            _ => assert!(error_of(&mut db, sql).contains(expected), "{sql}"),
+        }
+    }
+    let plan = rows(
+        &mut db,
+        "EXPLAIN INSERT INTO t VALUES (1, '', 1), (2, '', 2) ON CONFLICT (id) DO UPDATE SET n = 1",
+    );
+    assert_eq!(
+        plan,
+        [
+            [text("insert 2 rows into table 't'")],
+            [text("  change those whose key is there already")]
+        ]
+    );
+
+    // With parameters, and large values that stay where they are.
+    db.execute("CREATE TABLE u (a INTEGER, b INTEGER, data TEXT, n INTEGER, UNIQUE (a, b))")
+        .unwrap();
+    let data = "x".repeat(10) + &"data".repeat(5000);
+    let sql = "INSERT INTO u VALUES (?, ?, ?, 1)
+               ON CONFLICT (b, a) DO UPDATE SET n = u.n + ?4 WHERE u.n < ?5"
+        .replace("(?, ?, ?, 1)", "(?1, ?2, ?3, 1)");
+    let values = |a: i64| {
+        [
+            a.into(),
+            2.into(),
+            data.as_str().into(),
+            5.into(),
+            10.into(),
+        ]
+    };
+    for a in [1, 1, 1, 1, 2] {
+        db.execute_with(&sql, &values(a)).unwrap();
+    }
+    let sql = "SELECT a, n FROM u WHERE data = ? ORDER BY a";
+    let result = db.execute_with(sql, &[data.as_str().into()]).unwrap();
+    assert!(
+        matches!(&result, QueryResult::Rows { rows, .. }
+            if *rows == [[int(1), int(11)], [int(2), int(1)]]),
+        "{result:?}"
+    );
 }

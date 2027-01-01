@@ -193,7 +193,7 @@ fn definition_workload() -> Vec<Step> {
             "ALTER INDEX names RENAME TO titles",
         ]),
         Step::Reopen,
-        sql("ALTER TABLE b ADD size INTEGER DEFAULT 7 NOT NULL"),
+        sql("ALTER TABLE b ADD size INTEGER DEFAULT 7 NOT NULL CHECK (size > 0)"),
         sql("INSERT INTO b (name) VALUES ('new')"),
         Step::Hold,
         sql("UPDATE b SET size = id, name = 'short' WHERE id > 3"),
@@ -212,7 +212,7 @@ fn definition_workload() -> Vec<Step> {
         transaction(&[
             "ALTER TABLE b RENAME TO a",
             "ALTER TABLE a RENAME size TO number",
-            "CREATE TABLE b (id INTEGER GENERATED ALWAYS AS IDENTITY, n INTEGER)",
+            "CREATE TABLE b (id INTEGER GENERATED ALWAYS AS IDENTITY, n INTEGER, CHECK (n < 99))",
             "INSERT INTO b (n) SELECT number FROM a",
         ]),
         sql("INSERT INTO b (n) VALUES (0)"),
@@ -994,12 +994,12 @@ fn check_interrupted_upgrades(old: impl Fn() -> SimDisk, expected: &Contents) {
             if let Ok(mut db) = open(&disk) {
                 assert_eq!(contents(&mut db), *expected);
                 // By now an older program has to refuse the database.
-                assert_eq!(disk.content(FileId::Main)[8], 7);
+                assert_eq!(disk.content(FileId::Main)[8], 8);
                 disk.set_fault(disk.operations() + crash, Fault::Crash);
                 committed = db.execute("CREATE TABLE b (id INTEGER)").is_ok();
             }
             if in_use(&disk, FileId::Log2) {
-                assert_eq!(disk.content(FileId::Main)[8], 7);
+                assert_eq!(disk.content(FileId::Main)[8], 8);
                 second_log += 1;
             }
             for _ in 0..6 {
@@ -1043,7 +1043,7 @@ fn version_4_files_are_upgraded() {
     for frame in log[44..].as_chunks_mut::<{ 36 + PAGE_SIZE }>().0 {
         let (header, page) = frame.split_at_mut(36);
         if header[..4] == [0; 4] && page[..8] == *b"TRADEWND" {
-            assert_eq!(page[8], 7);
+            assert_eq!(page[8], 8);
             page[8] = 4;
             seal(0, page.first_chunk_mut().unwrap());
             let checksum = crc32c(&[&header[..32], page]);
@@ -1059,7 +1059,7 @@ fn version_4_files_are_upgraded() {
     assert_eq!(contents(&mut db), expected);
     db.close().unwrap();
     // The log's copy of the header must not bring the old number back.
-    assert_eq!(disk.content(FileId::Main)[8], 7);
+    assert_eq!(disk.content(FileId::Main)[8], 8);
     assert_eq!(contents(&mut open(&disk).unwrap()), expected);
 
     check_interrupted_upgrades(old, &expected);
@@ -1085,7 +1085,7 @@ fn version_2_files_are_upgraded() {
     db.execute("CREATE TABLE b (id INTEGER NOT NULL, name TEXT)")
         .unwrap();
     db.close().unwrap();
-    assert_eq!(disk.content(FileId::Main)[8], 7);
+    assert_eq!(disk.content(FileId::Main)[8], 8);
     assert_eq!(
         contents(&mut open(&disk).unwrap()).tables,
         [Some(vec![1]), Some(vec![]), None]

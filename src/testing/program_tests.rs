@@ -801,6 +801,94 @@ fn count(db: &mut Database, sql: &str) -> usize {
     }
 }
 
+/// Programs count in rows that the first of them adds. Nothing is counted twice, or
+/// not at all, unless nobody was told that it was done.
+#[test]
+fn counters_are_added_or_changed_by_many_programs() {
+    let (mut kills, mut total, mut conflicts) = (0, 0, 0);
+    for seed in 0..200 {
+        let disk = SimDisk::new();
+        let mut db = session(&disk);
+        db.execute("CREATE TABLE t (a INTEGER PRIMARY KEY, n INTEGER CHECK (n > 0))")
+            .unwrap();
+        db.close().unwrap();
+        let mut random = Random::new(seed);
+        for _ in 0..random.below(3) {
+            disk.set_fault(disk.operations() + random.below(1200), Fault::Kill);
+        }
+        let counts = Mutex::new((0, 0));
+        let outcome = interleave(&disk, seed, 4, |index, disk| {
+            let mut random = Random::new(seed * 10 + index as u64);
+            let mut run = || {
+                let mut db = Database::open_on(Box::new(disk.clone()))?;
+                db.pager.set_checkpoint_size(20_000);
+                for _ in 0..8 {
+                    let a = random.below(4);
+                    let sql = match random.below(5) {
+                        0 => format!("INSERT INTO t VALUES ({a}, 1) ON CONFLICT DO NOTHING"),
+                        _ => format!(
+                            "INSERT INTO t VALUES ({a}, 1), ({}, 1)
+                             ON CONFLICT (a) DO UPDATE SET n = t.n + excluded.n",
+                            a + 1
+                        ),
+                    };
+                    let in_transaction = random.below(3) == 0;
+                    if in_transaction {
+                        db.execute("BEGIN")?;
+                        db.execute("SELECT * FROM t")?;
+                    }
+                    let result = db.execute(&sql).and_then(|result| {
+                        if in_transaction {
+                            db.execute("COMMIT")?;
+                        }
+                        Ok(result)
+                    });
+                    match result {
+                        Ok(QueryResult::Inserted(count)) => counts.lock().unwrap().0 += count,
+                        Ok(other) => panic!("{other:?}"),
+                        Err(Error::Conflict(_)) if in_transaction => {
+                            counts.lock().unwrap().1 += 1;
+                            db.execute("ROLLBACK")?;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                db.close()
+            };
+            if let Err(e) = run() {
+                assert!(disk.killed(), "seed {seed}: {e}");
+            }
+            disk.killed()
+        });
+        assert!(!outcome.deadlock, "seed {seed}");
+        let killed = outcome.results.iter().filter(|&&killed| killed).count();
+        kills += killed;
+        let counts = counts.into_inner().unwrap();
+        conflicts += counts.1;
+        for survival in [Survival::None, Survival::All, Survival::Writes(seed)] {
+            let mut db = session(&disk.restart(survival));
+            check_indexes(&mut db);
+            let QueryResult::Rows { rows, .. } = db.execute("SELECT SUM(n) FROM t").unwrap() else {
+                unreachable!()
+            };
+            let sum = match rows[0][0] {
+                Value::Integer(sum) => sum.cast_unsigned(),
+                _ => 0,
+            };
+            let most = counts.0 + 2 * killed as u64;
+            assert!(
+                (counts.0..=most).contains(&sum),
+                "seed {seed}: {sum}, {most}"
+            );
+            total += sum;
+        }
+    }
+    assert!(
+        kills > 60 && total > 10_000 && conflicts > 50,
+        "{kills}, {total}, {conflicts}"
+    );
+}
+
 /// Creates an index, without adding any rows to it yet.
 pub fn begin_build(db: &mut Database, sql: &str) {
     let Ok(Command::Statement(statement)) = parse_command(sql) else {
@@ -1875,7 +1963,7 @@ fn a_database_that_another_version_has_open_is_refused() {
     let mut state = vec![0; length];
     file.read(FileId::State, 0, &mut state).unwrap();
 
-    assert_eq!(state[..12], *b"TRADEWST\x07\0\0\0");
+    assert_eq!(state[..12], *b"TRADEWST\x08\0\0\0");
     // The first version had its slots where the version number is now.
     let mut without_number = state.clone();
     without_number.drain(8..16);

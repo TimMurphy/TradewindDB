@@ -7,7 +7,8 @@ use crate::expr::ExprType;
 use crate::nested::Nested;
 use crate::sql;
 use crate::sql::ast::{
-    Cast, Command, Expr, NewRows, Select, Statement, Subquery, map_items, map_list,
+    Assignments, Cast, Command, Expr, Insert, NewRows, OnConflict, Select, Statement, Subquery,
+    map_items, map_list,
 };
 use crate::time::Timestamp;
 use crate::value::{DataType, Exact, Value};
@@ -72,7 +73,7 @@ pub(crate) fn has_rows(command: &Command) -> bool {
     };
     match statement {
         Statement::Select(_) | Statement::Explain(_) => true,
-        Statement::Insert { returning, .. }
+        Statement::Insert(Insert { returning, .. })
         | Statement::Update { returning, .. }
         | Statement::Delete { returning, .. } => !returning.is_empty(),
         Statement::CreateTable { .. }
@@ -209,7 +210,30 @@ struct Inserter<'v> {
     keep: bool,
 }
 
+fn map_changes(
+    changes: Vec<(String, Expr)>,
+    map: &mut dyn FnMut(Expr) -> Result<Expr>,
+) -> Result<Vec<(String, Expr)>> {
+    let changes = changes.into_iter();
+    changes
+        .map(|(column, value)| Ok((column, map(value)?)))
+        .collect()
+}
+
 impl Inserter<'_> {
+    fn conflict(&mut self, conflict: OnConflict) -> Result<OnConflict> {
+        let update = conflict.update.map(|Assignments { changes, filter }| {
+            Result::Ok(Assignments {
+                changes: map_changes(changes, &mut |expr| self.expr(expr))?,
+                filter: filter.map(|filter| self.expr(filter)).transpose()?,
+            })
+        });
+        Ok(OnConflict {
+            update: update.transpose()?,
+            ..conflict
+        })
+    }
+
     fn query(&mut self, select: Select) -> Result<Select> {
         let select = select.map_queries(&mut |query, _| self.query(query))?;
         select.map(&mut |expr| self.expr(expr))
@@ -273,27 +297,30 @@ fn insert_into_statement(statement: Statement, values: &[Value]) -> Result<State
         | Statement::AlterIndex { .. }
         | Statement::DropTable { .. }
         | Statement::DropIndex { .. } => statement,
-        Statement::Insert {
-            table,
-            columns,
-            rows,
-            overriding,
-            returning,
-            ..
-        } => Statement::Insert {
-            table,
-            columns,
-            now,
-            overriding,
-            rows: match rows {
-                NewRows::Values(rows) => {
-                    let rows = rows.into_iter().map(|row| map_list(row, &mut map));
-                    NewRows::Values(rows.collect::<Result<_>>()?)
-                }
-                NewRows::Query(query) => NewRows::Query(Box::new(inserter.query(*query)?)),
-            },
-            returning: map_items(returning, &mut |expr| inserter.expr(expr))?,
-        },
+        Statement::Insert(statement) => {
+            let Insert {
+                rows,
+                conflict,
+                returning,
+                ..
+            } = statement;
+            Statement::Insert(Insert {
+                now,
+                rows: match rows {
+                    NewRows::Values(rows) => {
+                        let rows = rows.into_iter().map(|row| map_list(row, &mut map));
+                        NewRows::Values(rows.collect::<Result<_>>()?)
+                    }
+                    NewRows::Query(query) => NewRows::Query(Box::new(inserter.query(*query)?)),
+                },
+                conflict: match conflict {
+                    Some(conflict) => Some(Box::new(inserter.conflict(*conflict)?)),
+                    None => None,
+                },
+                returning: map_items(returning, &mut |expr| inserter.expr(expr))?,
+                ..statement
+            })
+        }
         Statement::Select(_) => unreachable!("this is above"),
         Statement::Update {
             table,
@@ -301,17 +328,13 @@ fn insert_into_statement(statement: Statement, values: &[Value]) -> Result<State
             filter,
             returning,
             ..
-        } => {
-            let changes = changes.into_iter();
-            let changes = changes.map(|(column, value)| Ok((column, map(value)?)));
-            Statement::Update {
-                table,
-                now,
-                changes: changes.collect::<Result<_>>()?,
-                filter: filter.map(&mut map).transpose()?,
-                returning: map_items(returning, &mut map)?,
-            }
-        }
+        } => Statement::Update {
+            table,
+            now,
+            changes: map_changes(changes, &mut map)?,
+            filter: filter.map(&mut map).transpose()?,
+            returning: map_items(returning, &mut map)?,
+        },
         Statement::Delete {
             table,
             filter,

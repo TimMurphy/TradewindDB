@@ -1,18 +1,24 @@
 //! Checks statements against the catalog and runs them.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::catalog::{Catalog, Index, Table};
-use crate::changes::{self, Changes, KeyChanges, RowId};
+use crate::changes::{self, Changes, Columns, KeyChanges, KeyFinder, RowId, Scan};
 use crate::error::{Error, Result};
 use crate::expr;
+use crate::identity::Numbers;
 use crate::nested;
 use crate::number;
 use crate::order;
 use crate::prepared;
 use crate::query::{self, Plan, Query, Read, Source};
-use crate::scope::Scope;
-use crate::sql::ast::{Alteration, Column, Expr, Identity, Item, Name, NewRows, Select, Statement};
+use crate::rules::Checks;
+use crate::scope::{Scope, columns_of};
+use crate::sql::ast::{
+    Alteration, Assignments, Column, Expr, Identity, Insert, Item, Name, NewCheck, NewRows,
+    OnConflict, Select, Statement,
+};
 use crate::storage::large::{NewField, NewRow};
 use crate::storage::pager::Pager;
 use crate::time::Timestamp;
@@ -65,14 +71,14 @@ pub fn execute(
         Statement::CreateTable {
             name,
             columns,
-            keys,
+            rules,
             if_missing,
         } => {
             for column in &columns {
                 default_value(column, Timestamp::now())?;
             }
             if !if_missing || catalog.table(&name).is_err() {
-                catalog.create_table(pager, name, columns, keys)?;
+                catalog.create_table(pager, name, columns, rules)?;
             }
             Ok(QueryResult::Created)
         }
@@ -109,16 +115,7 @@ pub fn execute(
             }
             Ok(QueryResult::IndexDropped)
         }
-        Statement::Insert {
-            table,
-            columns,
-            rows,
-            overriding,
-            now,
-            returning,
-        } => insert(
-            pager, changes, catalog, &table, columns, rows, overriding, now, returning,
-        ),
+        Statement::Insert(statement) => insert(pager, changes, catalog, statement),
         Statement::Select(statement) => select(pager, changes, catalog, *statement),
         Statement::Update {
             table,
@@ -163,41 +160,7 @@ fn explain(source: &mut Source, statement: Statement) -> Result<QueryResult> {
                 .step
                 .explain(source, &mut plan)?;
         }
-        Statement::Insert {
-            table,
-            columns,
-            rows,
-            overriding,
-            now,
-            returning,
-        } => {
-            let table = catalog.table(&table)?;
-            let targets = bind_targets(table, columns)?;
-            check_identity(table, &targets, &rows, overriding)?;
-            let defaults = defaults_for_rows(table, now, &targets, &rows)?;
-            let returning = Returning::new(source, table, returning)?;
-            let name = &table.name;
-            let rows = match rows {
-                NewRows::Values(rows) => rows,
-                NewRows::Query(query) => {
-                    let query = plan_new_rows(source, table, &targets, *query)?;
-                    plan.add(format_args!("insert rows into table '{name}'"));
-                    explain_values(&[], &returning, source, &mut plan)?;
-                    query.step.explain(source, &mut plan)?;
-                    return Ok(explained(plan));
-                }
-            };
-            let count = rows.len();
-            let mut values = Vec::new();
-            for row in rows {
-                values.extend(bind_row(source, table, &targets, &defaults, row)?);
-            }
-            let plural = if count == 1 { "" } else { "s" };
-            plan.add(format_args!(
-                "insert {count} row{plural} into table '{name}'"
-            ));
-            explain_values(&values, &returning, source, &mut plan)?;
-        }
+        Statement::Insert(statement) => explain_insert(source, statement, &mut plan)?,
         Statement::Update {
             table,
             changes,
@@ -206,7 +169,9 @@ fn explain(source: &mut Source, statement: Statement) -> Result<QueryResult> {
             returning,
         } => {
             let table = catalog.table(&table)?;
-            let values = bind_assignments(source, table, now, changes)?;
+            let scope = Scope::of_table(table);
+            let now = now.unwrap_or_else(Timestamp::now);
+            let values = bind_assignments(source, table, &scope, now, changes)?;
             let values: Vec<_> = values.into_iter().map(|(_, value)| value).collect();
             let returning = Returning::new(source, table, returning)?;
             plan.add(format_args!("change rows of table '{}'", table.name));
@@ -229,6 +194,58 @@ fn explain(source: &mut Source, statement: Statement) -> Result<QueryResult> {
         _ => unreachable!("the parser only allows the statements above"),
     }
     Ok(explained(plan))
+}
+
+fn explain_insert(source: &mut Source, statement: Insert, plan: &mut Plan) -> Result<()> {
+    let Insert {
+        table,
+        columns,
+        rows,
+        overriding,
+        conflict,
+        now,
+        returning,
+    } = statement;
+    let table = source.catalog.table(&table)?;
+    let now = now.unwrap_or_else(Timestamp::now);
+    let targets = bind_targets(table, columns)?;
+    check_identity(table, &targets, &rows, overriding)?;
+    let defaults = defaults_for_rows(table, now, &targets, &rows)?;
+    let conflict = conflict.map(|conflict| Conflict::new(source, table, *conflict, now));
+    let conflict = conflict.transpose()?;
+    let returning = Returning::new(source, table, returning)?;
+    let (mut values, mut query) = (Vec::new(), None);
+    let what = match rows {
+        NewRows::Values(rows) => {
+            let count = rows.len();
+            for row in rows {
+                values.extend(bind_row(source, table, &targets, &defaults, row)?);
+            }
+            let plural = if count == 1 { "" } else { "s" };
+            format!("{count} row{plural}")
+        }
+        NewRows::Query(select) => {
+            query = Some(plan_new_rows(source, table, &targets, *select)?);
+            "rows".into()
+        }
+    };
+    plan.add(format_args!("insert {what} into table '{}'", table.name));
+    if let Some(conflict) = conflict {
+        let what = match conflict.update {
+            Some(_) => "change",
+            None => "keep",
+        };
+        plan.add(format_args!("{what} those whose key is there already"));
+        if let Some((changes, filter)) = conflict.update {
+            values.extend(changes.into_iter().map(|(_, value)| value));
+            values.extend(filter);
+        }
+    }
+    explain_values(&values, &returning, source, plan)?;
+    match query {
+        Some(query) => query.step.explain(source, plan),
+        None => Ok(()),
+    }
 }
 
 fn explained(plan: Plan) -> QueryResult {
@@ -311,19 +328,37 @@ fn alter_table(
     table: &str,
     change: Alteration,
 ) -> Result<()> {
+    let now = Timestamp::now();
     match change {
         Alteration::Rename(name) => catalog.rename_table(pager, table, name),
         Alteration::RenameColumn(column, name) => {
             catalog.rename_column(pager, table, &column, name)
         }
-        Alteration::AddColumn(mut column, keys) => {
-            let value = default_value(&column, Timestamp::now())?;
+        Alteration::AddColumn(mut column, rules) => {
+            let value = default_value(&column, now)?;
+            let others = |check: &NewCheck| {
+                let mut found = false;
+                let expr = &check.condition.expr;
+                expr.for_each_column(&mut |name| found |= name.column != column.name);
+                found
+            };
+            let altered = catalog
+                .table(table)?
+                .with_column(column.clone(), rules.clone())?;
+            let place = altered.columns.len() - 1;
+            let checks = Checks::new(&altered, now, |other| other == place)?;
+            let mut row = vec![Value::Null; place];
+            row.push(value.clone());
             let problem = if column.identity.is_some() {
                 Some("its numbers are assigned automatically")
-            } else if !keys.is_empty() {
+            } else if !rules.keys.is_empty() {
                 Some("it is a key")
             } else if column.not_null && value == Value::Null {
                 Some("it can't be NULL and has no default")
+            } else if rules.checks.iter().any(others) {
+                Some("it has a CHECK with other columns")
+            } else if checks.test(&row).is_err() {
+                Some("its default breaks its CHECK")
             } else {
                 column.added = Some(value);
                 None
@@ -336,7 +371,7 @@ fn alter_table(
                     column.name
                 )));
             }
-            catalog.add_column(pager, table, column, keys)
+            catalog.add_column(pager, table, column, rules)
         }
         Alteration::DropColumn(column) => catalog.drop_column(pager, table, &column),
     }
@@ -362,13 +397,8 @@ fn default_value(column: &Column, now: Timestamp) -> Result<Value> {
 }
 
 /// A row with the defaults of the columns for which `is_used` says so. `now` is the
-/// time of the statement, if it uses that elsewhere too.
-fn defaults(
-    table: &Table,
-    now: Option<Timestamp>,
-    is_used: impl Fn(usize) -> bool,
-) -> Result<Vec<Value>> {
-    let now = now.unwrap_or_else(Timestamp::now);
+/// time of the statement.
+fn defaults(table: &Table, now: Timestamp, is_used: impl Fn(usize) -> bool) -> Result<Vec<Value>> {
     let columns = table.columns.iter().enumerate();
     let values = columns.map(|(place, column)| match is_used(place) {
         true => default_value(column, now),
@@ -418,7 +448,7 @@ fn check_by_default(column: &Column) -> Result<()> {
 /// it says `DEFAULT`.
 fn defaults_for_rows(
     table: &Table,
-    now: Option<Timestamp>,
+    now: Timestamp,
     targets: &[usize],
     rows: &NewRows,
 ) -> Result<Vec<Value>> {
@@ -435,57 +465,113 @@ fn defaults_for_rows(
     defaults(table, now, |place| is_used[place])
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "they are the parts of a statement"
-)]
+/// The rows that an `INSERT` adds.
+struct Inserter<'t> {
+    table: &'t Table,
+    numbers: Numbers,
+    checks: Checks<'t>,
+    keys: KeyChanges,
+    returning: Option<Returning>,
+    /// Queries don't see any of the new rows, so these are added at the end.
+    rows: Vec<NewRow>,
+    /// Whether rows are only inserted once all of them are complete.
+    waits: bool,
+    /// The numbers that the statement gives such rows, and the others can't get.
+    given: HashSet<i64>,
+}
+
+impl Inserter<'_> {
+    /// Gives a row its number, unless it `has_number`, and checks it.
+    fn complete(&mut self, source: &mut Source, row: &mut [Value], has_number: bool) -> Result<()> {
+        match self.table.identity() {
+            Some(identity) if !has_number => {
+                let number = loop {
+                    let (pager, catalog) = (&mut *source.pager, source.catalog);
+                    let number = self.numbers.next(pager, catalog, self.table)?;
+                    if !self.given.contains(&number) {
+                        break number;
+                    }
+                };
+                row[identity] = Value::Integer(number);
+            }
+            Some(identity) if self.waits => {
+                if let Value::Integer(number) = row[identity] {
+                    self.given.insert(number);
+                }
+            }
+            _ => {}
+        }
+        for (column, value) in row.iter().enumerate() {
+            check_not_null(self.table, column, value)?;
+        }
+        self.checks.test(row)
+    }
+
+    fn insert(&mut self, source: &mut Source, row: &[Value]) -> Result<()> {
+        if let Some(identity) = self.table.identity()
+            && let Value::Integer(number) = row[identity]
+        {
+            self.numbers.add(number);
+        }
+        self.keys.add(self.table, None, Some(row))?;
+        if let Some(returning) = &mut self.returning {
+            returning.add(source, row)?;
+        }
+        self.rows
+            .push(NewRow::new(row.iter().map(NewField::Value))?);
+        Ok(())
+    }
+}
+
 fn insert(
     pager: &mut Pager,
     changes: &mut Changes,
     catalog: &Catalog,
-    table: &str,
-    columns: Option<Vec<String>>,
-    rows: NewRows,
-    overriding: bool,
-    now: Option<Timestamp>,
-    returning: Vec<Item>,
+    statement: Insert,
 ) -> Result<QueryResult> {
-    let table = catalog.table(table)?;
-    let mut numbers = changes.take_numbers(table);
-    let identity = table.identity();
+    let Insert {
+        table,
+        columns,
+        rows,
+        overriding,
+        conflict,
+        now,
+        returning,
+    } = statement;
+    let table = catalog.table(&table)?;
+    let numbers = changes.take_numbers(table);
     let source = &mut Source {
         pager,
         changes,
         catalog,
         is_sample: false,
     };
-    let mut returning = Returning::new(source, table, returning)?;
+    let now = now.unwrap_or_else(Timestamp::now);
+    let mut inserter = Inserter {
+        table,
+        numbers,
+        checks: Checks::new(table, now, |_| true)?,
+        keys: KeyChanges::default(),
+        returning: Returning::new(source, table, returning)?,
+        rows: Vec::new(),
+        waits: conflict.is_some(),
+        given: HashSet::new(),
+    };
     let targets = bind_targets(table, columns)?;
     check_identity(table, &targets, &rows, overriding)?;
     let defaults = defaults_for_rows(table, now, &targets, &rows)?;
-    let place = identity.and_then(|column| targets.iter().position(|&target| target == column));
-    let mut keys = KeyChanges::default();
-    // Queries don't see any of the new rows, so these are added at the end.
-    let mut encoded = Vec::new();
+    let conflict = conflict.map(|conflict| Conflict::new(source, table, *conflict, now));
+    let conflict = conflict.transpose()?;
+    let place = table.identity();
+    let place = place.and_then(|column| targets.iter().position(|&target| target == column));
+    // With `ON CONFLICT`, all of them are needed before the first one is added.
+    let mut waiting = Vec::new();
     let mut add = |source: &mut Source, mut row: Vec<Value>, has_number: bool| {
-        if let Some(identity) = identity {
-            match row[identity] {
-                _ if !has_number => {
-                    let number = numbers.next(source.pager, catalog, table)?;
-                    row[identity] = Value::Integer(number);
-                }
-                Value::Integer(number) => numbers.add(number),
-                _ => {}
-            }
+        inserter.complete(source, &mut row, has_number)?;
+        match conflict {
+            Some(_) => waiting.push(row),
+            None => inserter.insert(source, &row)?,
         }
-        for (column, value) in row.iter().enumerate() {
-            check_not_null(table, column, value)?;
-        }
-        keys.add(table, None, Some(&row))?;
-        if let Some(returning) = &mut returning {
-            returning.add(source, &row)?;
-        }
-        encoded.push(NewRow::new(row.iter().map(NewField::Value))?);
         Result::Ok(())
     };
     match rows {
@@ -509,16 +595,177 @@ fn insert(
             }
         }
     }
+    let changed = match conflict {
+        Some(conflict) => conflict.resolve(source, &mut inserter, waiting)?,
+        None => Vec::new(),
+    };
     source.pager.remove_temporary();
-    let count = encoded.len() as u64;
+    let Inserter {
+        mut numbers,
+        keys,
+        returning,
+        rows,
+        ..
+    } = inserter;
+    let count = (rows.len() + changed.len()) as u64;
+    let ids: Vec<_> = changed.iter().map(|(id, _)| *id).collect();
+    changes::claim(pager, catalog, table, &ids)?;
     numbers.claim(pager, catalog, table)?;
     changes.put_numbers(table, numbers);
-    for row in encoded {
+    for (id, row) in changed {
+        changes.replace(table.id, id, row)?;
+    }
+    for row in rows {
         changes.insert(table.id, row);
     }
     changes::check_unique(pager, changes, catalog, table, &keys)?;
     let result = QueryResult::Inserted(count);
     Ok(Returning::finish(returning, result))
+}
+
+/// What to do with rows whose key is there already.
+struct Conflict<'t> {
+    table: &'t Table,
+    /// For the indexes of the keys that count.
+    finders: Vec<KeyFinder<'t>>,
+    /// The new values of such a row, and whether it gets them. They can use the
+    /// values that are there, and after them those of the row that isn't inserted.
+    update: Option<(NewValues, Option<Expr<usize>>)>,
+    now: Timestamp,
+}
+
+/// The places of columns that get new values.
+type NewValues = Vec<(usize, Expr<usize>)>;
+
+impl<'t> Conflict<'t> {
+    fn new(
+        source: &mut Source,
+        table: &'t Table,
+        conflict: OnConflict,
+        now: Timestamp,
+    ) -> Result<Conflict<'t>> {
+        let mut wanted = conflict.columns.as_ref().map(|names| {
+            let places = names.iter().map(|name| table.column_index(name));
+            places.collect::<Result<Vec<_>>>()
+        });
+        if let Some(Ok(wanted)) = &mut wanted {
+            wanted.sort_unstable();
+        }
+        let wanted = wanted.transpose()?;
+        let indexes = table.indexes.iter().enumerate();
+        let indexes = indexes.filter(|(_, index)| index.unique && index.is_usable());
+        let indexes = indexes.filter(|(_, index)| {
+            wanted.as_ref().is_none_or(|wanted| {
+                let mut columns = index.columns.clone();
+                columns.sort_unstable();
+                columns == *wanted
+            })
+        });
+        let mut finders: Vec<_> = indexes
+            .map(|(number, _)| KeyFinder::new(table, number))
+            .collect();
+        if let Some(names) = &conflict.columns {
+            if finders.is_empty() {
+                return Err(Error::Semantic(format!(
+                    "ON CONFLICT needs a primary key, UNIQUE or unique index of table '{}' with \
+                     exactly these columns: {}",
+                    table.name,
+                    names.join(", ")
+                )));
+            }
+            finders.truncate(1);
+        }
+        let update = match conflict.update {
+            Some(Assignments { changes, filter }) => {
+                let mut scope = Scope::of_table(table);
+                scope.add(columns_of(table), "excluded")?;
+                let changes = bind_assignments(source, table, &scope, now, changes)?;
+                let filter = filter.map(|filter| {
+                    let filter = nested::prepare(source, filter, &scope)?;
+                    let resolve = |name: &Name| scope.resolve(name);
+                    expr::bind_as(filter, DataType::Boolean, "WHERE", &resolve)
+                });
+                Some((changes, filter.transpose()?))
+            }
+            None => None,
+        };
+        Ok(Conflict {
+            table,
+            finders,
+            update,
+            now,
+        })
+    }
+
+    /// Inserts the rows whose keys are new, and returns what the others change.
+    fn resolve(
+        mut self,
+        source: &mut Source,
+        inserter: &mut Inserter,
+        rows: Vec<Vec<Value>>,
+    ) -> Result<Vec<(RowId, NewRow)>> {
+        let table = self.table;
+        let update = self.update.take();
+        let update = update.map(|(values, filter)| {
+            let width = table.columns.len();
+            let mut used = vec![false; 2 * width];
+            for expr in values.iter().map(|(_, value)| value).chain(&filter) {
+                expr::add_columns(expr, &mut used);
+            }
+            used.truncate(width);
+            let updater = Updater::new(table, values, self.now, used, &inserter.returning)?;
+            Result::Ok((updater, filter))
+        });
+        let mut update = update.transpose()?;
+        // The keys of the rows that the statement has added or changed.
+        let mut seen: Vec<HashSet<Vec<u8>>> = vec![HashSet::new(); self.finders.len()];
+        let (mut changed, mut ids) = (Vec::new(), HashSet::new());
+        for row in rows {
+            source.pager.interrupter().check()?;
+            let keys = self
+                .finders
+                .iter()
+                .map(|finder| finder.index().unique_key(&row));
+            let keys: Vec<Option<Vec<u8>>> = keys.collect::<Result<_>>()?;
+            let (mut is_seen, mut found) = (false, None);
+            for ((finder, seen), key) in self.finders.iter_mut().zip(&seen).zip(&keys) {
+                if let Some(key) = key {
+                    is_seen = is_seen || seen.contains(key);
+                    found = match finder.find(source, key)? {
+                        // Otherwise, it has got another key.
+                        Some(id) if !ids.contains(&id) => found.or(Some(id)),
+                        _ => found,
+                    };
+                }
+            }
+            match (&mut update, found) {
+                (None, _) if is_seen || found.is_some() => {}
+                (Some(_), _) if is_seen => {
+                    return Err(Error::Constraint(format!(
+                        "ON CONFLICT DO UPDATE would change a row of table '{}' twice, because two \
+                         new rows have the same key",
+                        table.name
+                    )));
+                }
+                (Some((updater, filter)), Some(id)) => {
+                    let Some(new) = updater.update_row(source, inserter, id, &row, filter)? else {
+                        continue;
+                    };
+                    let key = self.finders[0].index().unique_key(&new.0)?;
+                    seen[0].extend(key);
+                    ids.insert(id);
+                    changed.push((id, new.1));
+                }
+                _ => {
+                    for (seen, key) in seen.iter_mut().zip(keys) {
+                        seen.extend(key);
+                    }
+                    inserter.insert(source, &row)?;
+                }
+            }
+        }
+        Ok(changed)
+    }
 }
 
 /// The place in the table of each value in VALUES.
@@ -656,6 +903,124 @@ fn select(
     result
 }
 
+/// Gives rows of a table new values.
+struct Updater<'t> {
+    table: &'t Table,
+    values: NewValues,
+    /// Whether each column gets one.
+    is_set: Vec<bool>,
+    checks: Checks<'t>,
+    /// The columns that are needed of what rows were before.
+    used: Vec<bool>,
+}
+
+impl Updater<'_> {
+    /// `used` has the columns that the new values need.
+    fn new<'t>(
+        table: &'t Table,
+        values: NewValues,
+        now: Timestamp,
+        mut used: Vec<bool>,
+        returning: &Option<Returning>,
+    ) -> Result<Updater<'t>> {
+        let mut is_set = vec![false; table.columns.len()];
+        for (index, _) in &values {
+            is_set[*index] = true;
+        }
+        let checks = Checks::new(table, now, |place| is_set[place])?;
+        checks.add_columns(&mut used);
+        for (used, needed) in used.iter_mut().zip(used_columns(table, returning)) {
+            *used |= needed;
+        }
+        Ok(Updater {
+            table,
+            values,
+            is_set,
+            checks,
+            used,
+        })
+    }
+
+    /// The new version of a row. `row` is what the new values are calculated from,
+    /// and begins with the old version.
+    fn change(
+        &self,
+        source: &mut Source,
+        numbers: &mut Numbers,
+        row: &[Value],
+    ) -> Result<Vec<Value>> {
+        let table = self.table;
+        let mut new = row[..table.columns.len()].to_vec();
+        for (index, value) in &self.values {
+            let value = match value {
+                Expr::Default => {
+                    Value::Integer(numbers.next(source.pager, source.catalog, table)?)
+                }
+                value => expr::evaluate(value, row, source)?,
+            };
+            new[*index] = number::widen(value, table.columns[*index].data_type)?;
+            if let Value::Integer(number) = new[*index]
+                && table.identity() == Some(*index)
+            {
+                numbers.add(number);
+            }
+            check_not_null(table, *index, &new[*index])?;
+        }
+        self.checks.test(&new)?;
+        Ok(new)
+    }
+
+    /// The row as it is saved. What stays the same is taken as it is, which leaves
+    /// large values where they are.
+    fn encode(&self, new: &[Value], encoded: &[&[u8]]) -> Result<NewRow> {
+        let fields = self.table.columns.iter().enumerate();
+        let fields = fields.map(|(place, column)| match encoded.get(place) {
+            _ if self.is_set[place] => NewField::Value(&new[place]),
+            _ if column.is_dropped() => NewField::Value(&Value::Null),
+            Some(field) => NewField::Encoded(field),
+            None => NewField::Value(column.added.as_ref().unwrap_or(&Value::Null)),
+        });
+        NewRow::new(fields)
+    }
+
+    /// Changes the row that is in the way of a new one, if it meets the condition.
+    /// Returns its new values, and how they are saved.
+    fn update_row(
+        &self,
+        source: &mut Source,
+        inserter: &mut Inserter,
+        id: RowId,
+        excluded: &[Value],
+        filter: &Option<Expr<usize>>,
+    ) -> Result<Option<(Vec<Value>, NewRow)>> {
+        let columns = Columns {
+            first: self.used.clone(),
+            all: self.used.clone(),
+        };
+        let mut scan = Scan::of_rows(self.table, columns, vec![id]);
+        scan.keep_encoded();
+        let Some((_, mut row)) = scan.next(source.pager, source.changes)? else {
+            return Ok(None);
+        };
+        let width = row.len();
+        row.extend_from_slice(excluded);
+        if let Some(filter) = filter
+            && !expr::is_true(filter, &row, source)?
+        {
+            return Ok(None);
+        }
+        let new = self.change(source, &mut inserter.numbers, &row)?;
+        inserter
+            .keys
+            .add(self.table, Some(&row[..width]), Some(&new))?;
+        if let Some(returning) = &mut inserter.returning {
+            returning.add(source, &new)?;
+        }
+        let encoded = self.encode(&new, &scan.encoded()?)?;
+        Ok(Some((new, encoded)))
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "they are the parts of a statement"
@@ -672,53 +1037,31 @@ fn update(
 ) -> Result<QueryResult> {
     let table = catalog.table(table)?;
     let mut numbers = changes.take_numbers(table);
-    let identity = table.identity();
     let source = &mut Source {
         pager,
         changes,
         catalog,
         is_sample: false,
     };
+    let now = now.unwrap_or_else(Timestamp::now);
     let mut returning = Returning::new(source, table, returning)?;
-    let bound = bind_assignments(source, table, now, assignments)?;
+    let values = bind_assignments(source, table, &Scope::of_table(table), now, assignments)?;
+    let mut used = vec![false; table.columns.len()];
+    for (_, value) in &values {
+        expr::add_columns(value, &mut used);
+    }
+    let updater = Updater::new(table, values, now, used, &returning)?;
 
     // Changed only after the scan, which reads `changes`.
     let (mut rows, mut keys) = (Vec::new(), KeyChanges::default());
-    let mut used = used_columns(table, &returning);
-    let mut is_set = vec![false; table.columns.len()];
-    for (index, value) in &bound {
-        is_set[*index] = true;
-        expr::add_columns(value, &mut used);
-    }
+    let used = updater.used.clone();
     scan(source, table, filter, used, |source, id, row, encoded| {
-        let mut new = row.to_vec();
-        for (index, value) in &bound {
-            let value = match value {
-                Expr::Default => Value::Integer(numbers.next(source.pager, catalog, table)?),
-                value => expr::evaluate(value, row, source)?,
-            };
-            new[*index] = number::widen(value, table.columns[*index].data_type)?;
-            if let Value::Integer(number) = new[*index]
-                && identity == Some(*index)
-            {
-                numbers.add(number);
-            }
-            check_not_null(table, *index, &new[*index])?;
-        }
+        let new = updater.change(source, &mut numbers, row)?;
         keys.add(table, Some(row), Some(&new))?;
         if let Some(returning) = &mut returning {
             returning.add(source, &new)?;
         }
-        // What stays the same is taken as it is, which leaves large values where
-        // they are.
-        let fields = table.columns.iter().enumerate();
-        let fields = fields.map(|(place, column)| match encoded.get(place) {
-            _ if is_set[place] => NewField::Value(&new[place]),
-            _ if column.is_dropped() => NewField::Value(&Value::Null),
-            Some(field) => NewField::Encoded(field),
-            None => NewField::Value(column.added.as_ref().unwrap_or(&Value::Null)),
-        });
-        rows.push((id, NewRow::new(fields)?));
+        rows.push((id, updater.encode(&new, encoded)?));
         Ok(())
     })?;
     source.pager.remove_temporary();
@@ -740,16 +1083,16 @@ fn update(
 fn bind_assignments(
     source: &mut Source,
     table: &Table,
-    now: Option<Timestamp>,
+    scope: &Scope,
+    now: Timestamp,
     assignments: Vec<(String, Expr)>,
-) -> Result<Vec<(usize, Expr<usize>)>> {
-    let scope = Scope::of_table(table);
+) -> Result<NewValues> {
     let defaults = defaults(table, now, |place| {
         let mut changes = assignments.iter();
         let column = &table.columns[place].name;
         changes.any(|(name, value)| *value == Expr::Default && name == column)
     })?;
-    let mut bound: Vec<(usize, Expr<usize>)> = Vec::with_capacity(assignments.len());
+    let mut bound = NewValues::with_capacity(assignments.len());
     for (name, value) in assignments {
         let index = table.column_index(&name)?;
         if bound.iter().any(|&(i, _)| i == index) {
@@ -766,7 +1109,7 @@ fn bind_assignments(
             check_by_default(column)?;
         }
         let value = or_default(value, &defaults[index]);
-        let value = nested::prepare(source, value, &scope)?;
+        let value = nested::prepare(source, value, scope)?;
         let value = expr::bind_as(value, data_type, &user, &|name| scope.resolve(name))?;
         bound.push((index, value));
     }

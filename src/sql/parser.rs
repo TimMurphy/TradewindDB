@@ -3,9 +3,10 @@ use std::ops::{Range, RangeInclusive};
 use std::sync::Arc;
 
 use super::ast::{
-    Aggregate, Alteration, Cast, Column, ColumnDefault, Command, CompareOp, Expr, From, Function,
-    Identity, Item, JoinCondition, Joined, Kind, Name, NewRows, Operator, OrderBy, Select,
-    SetOperator, Statement, Subquery, Summary, UniqueKey,
+    Aggregate, Alteration, Assignments, Cast, Column, ColumnDefault, Command, CompareOp, Condition,
+    Expr, From, Function, Identity, Insert, Item, JoinCondition, Joined, Kind, Name, NewCheck,
+    NewRows, OnConflict, Operator, OrderBy, Rules, Select, SetOperator, Statement, Subquery,
+    Summary, UniqueKey,
 };
 use super::lexer::{MAX_PARAMETERS, Token, is_word_byte, syntax_error, tokenize};
 use crate::decimal::{Decimal, MAX_DIGITS};
@@ -59,10 +60,24 @@ const CLAUSES: &[&str] = &[
     "intersect",
     "limit",
     "offset",
+    "on",
     "order",
     "returning",
     "union",
     "where",
+];
+
+/// The words that are types.
+const TYPES: &[&str] = &[
+    "blob",
+    "boolean",
+    "date",
+    "decimal",
+    "integer",
+    "numeric",
+    "real",
+    "text",
+    "timestamp",
 ];
 
 /// Words that go on after a query in parentheses.
@@ -169,6 +184,51 @@ pub fn parse_default(sql: &str) -> Result<Expr> {
     }
 }
 
+/// Parses the condition of a `CHECK`, without its parentheses.
+pub fn parse_condition(sql: &str) -> Result<Condition> {
+    let mut parser = Parser::new(sql)?;
+    let condition = parser.condition()?;
+    match parser.peek() {
+        Token::End => Ok(condition),
+        _ => Err(parser.expected("the end of the condition")),
+    }
+}
+
+/// Something that gets another name.
+#[derive(Clone, Copy)]
+pub enum Renamed {
+    Table,
+    Column,
+}
+
+/// Puts a new name in such a condition, which is only about one table.
+pub fn rename_in_condition(sql: &str, what: Renamed, old: &str, new: &str) -> Result<Condition> {
+    let mut parser = Parser::new(sql)?;
+    parser.condition()?;
+    let mut renamed = sql.to_string();
+    for &(table, column) in parser.columns_at.iter().rev() {
+        let place = match what {
+            Renamed::Table => table,
+            Renamed::Column => Some(column),
+        };
+        if let Some(place) = place
+            && let (Token::Word(name) | Token::Name(name), start) = &parser.tokens[place]
+            && name == old
+        {
+            let end = start + parser.token(place).len();
+            // There can be a word right before or after quotes.
+            let is_apart = |byte: Option<&u8>| !byte.is_some_and(|&byte| is_word_byte(byte));
+            let bytes = sql.as_bytes();
+            let before = is_apart(start.checked_sub(1).and_then(|place| bytes.get(place)));
+            let after = is_apart(bytes.get(end));
+            let space = |is_apart: bool| if is_apart { "" } else { " " };
+            let name = format!("{}{}{}", space(before), quoted(new), space(after));
+            renamed.replace_range(*start..end, &name);
+        }
+    }
+    parse_condition(&renamed)
+}
+
 /// A name as it has to be written in a statement, in quotes if necessary.
 pub fn quoted(name: &str) -> Cow<'_, str> {
     let is_plain = name.starts_with(|c: char| c == '_' || c.is_ascii_lowercase())
@@ -210,6 +270,8 @@ struct Parser<'a> {
     is_script: bool,
     /// Whether the command uses the current time.
     uses_time: bool,
+    /// The tokens that are names of columns, each with that of its table's name.
+    columns_at: Vec<(Option<usize>, usize)>,
 }
 
 impl<'a> Parser<'a> {
@@ -228,6 +290,7 @@ impl<'a> Parser<'a> {
             numbered: None,
             is_script: false,
             uses_time: false,
+            columns_at: Vec::new(),
         })
     }
 
@@ -460,11 +523,21 @@ impl<'a> Parser<'a> {
     fn create_table(&mut self) -> Result<Statement> {
         let if_missing = self.if_missing()?;
         let name = self.identifier("a table name")?;
-        let (mut columns, mut keys) = (Vec::new(), Vec::new());
+        let (mut columns, mut rules) = (Vec::new(), Rules::default());
         self.parenthesized_list(|p| {
             // These words can also be names of columns, but then a type follows.
             let next = p.tokens.get(p.pos + 1).map(|(token, _)| token);
             let primary = p.next_is_word("key");
+            let after = p.tokens.get(p.pos + 2).map(|(token, _)| token);
+            let is_rule = match p.peek() {
+                Token::Word(w) if w == "check" => next == Some(&Token::LeftParen),
+                // Before a type, it is the name of a column.
+                Token::Word(w) if w == "constraint" => {
+                    matches!(after, Some(Token::Word(w)) if w == "check")
+                        && !matches!(next, Some(Token::Word(w)) if TYPES.contains(&&w[..]))
+                }
+                _ => false,
+            };
             let is_key = match p.peek() {
                 Token::Word(w) if w == "primary" => primary,
                 Token::Word(w) if w == "unique" => next == Some(&Token::LeftParen),
@@ -476,16 +549,18 @@ impl<'a> Parser<'a> {
                     p.advance();
                 }
                 let columns = p.parenthesized_list(|p| p.identifier("a column name"))?;
-                keys.push(UniqueKey { columns, primary });
+                rules.keys.push(UniqueKey { columns, primary });
+            } else if is_rule && !columns.is_empty() {
+                rules.checks.push(p.check(None)?);
             } else {
-                columns.push(p.column(&mut keys)?);
+                columns.push(p.column(&mut rules)?);
             }
             Ok(())
         })?;
         Ok(Statement::CreateTable {
             name,
             columns,
-            keys,
+            rules,
             if_missing,
         })
     }
@@ -503,8 +578,8 @@ impl<'a> Parser<'a> {
             }
         } else if self.accept_word("add") {
             self.accept_word("column");
-            let mut keys = Vec::new();
-            Alteration::AddColumn(self.column(&mut keys)?, keys)
+            let mut rules = Rules::default();
+            Alteration::AddColumn(self.column(&mut rules)?, rules)
         } else if self.accept_word("drop") {
             self.accept_word("column");
             Alteration::DropColumn(self.identifier("a column name")?)
@@ -514,8 +589,44 @@ impl<'a> Parser<'a> {
         Ok(Statement::AlterTable { name, change })
     }
 
-    /// Parses a column. If it is a key by itself, adds that to `keys`.
-    fn column(&mut self, keys: &mut Vec<UniqueKey>) -> Result<Column> {
+    /// Parses `CHECK (...)`, maybe with a name.
+    fn check(&mut self, column: Option<&str>) -> Result<NewCheck> {
+        let name = match self.accept_word("constraint") {
+            true => Some(self.identifier("a name for the rule")?),
+            false => None,
+        };
+        self.expect_word("check")?;
+        self.expect(&Token::LeftParen)?;
+        let condition = self.condition()?;
+        self.expect(&Token::RightParen)?;
+        Ok(NewCheck {
+            name,
+            column: column.map(String::from),
+            condition,
+        })
+    }
+
+    fn condition(&mut self) -> Result<Condition> {
+        let start = self.pos;
+        let expr = self.expr()?;
+        self.check_no_parameters(start)?;
+        Ok(Condition {
+            expr,
+            sql: self.text(start, self.pos),
+        })
+    }
+
+    /// Makes sure that what has been parsed since `start` can be kept.
+    fn check_no_parameters(&mut self, start: usize) -> Result<()> {
+        if self.numbered.is_some() {
+            self.pos = start;
+            return Err(self.error("a definition can't have parameters"));
+        }
+        Ok(())
+    }
+
+    /// Parses a column. Adds what it asks of the rows to `rules`.
+    fn column(&mut self, rules: &mut Rules) -> Result<Column> {
         let name = self.identifier("a column name")?;
         let data_type = self.data_type()?;
         let (mut not_null, mut has_key, mut default) = (false, false, None);
@@ -540,10 +651,7 @@ impl<'a> Parser<'a> {
             if default.is_none() && identity.is_none() && self.accept_word("default") {
                 let start = self.pos;
                 let expr = self.unary()?;
-                if self.numbered.is_some() {
-                    self.pos = start;
-                    return Err(self.error("a definition can't have parameters"));
-                }
+                self.check_no_parameters(start)?;
                 default = Some(ColumnDefault {
                     expr,
                     sql: self.text(start, self.pos),
@@ -555,6 +663,10 @@ impl<'a> Parser<'a> {
                 not_null = true;
                 continue;
             }
+            if self.is_word(&["check", "constraint"]) {
+                rules.checks.push(self.check(Some(&name))?);
+                continue;
+            }
             let primary = !has_key && self.accept_word("primary");
             if primary {
                 self.expect_word("key")?;
@@ -562,7 +674,7 @@ impl<'a> Parser<'a> {
                 break;
             }
             has_key = true;
-            keys.push(UniqueKey {
+            rules.keys.push(UniqueKey {
                 columns: vec![name.clone()],
                 primary,
             });
@@ -652,13 +764,56 @@ impl<'a> Parser<'a> {
         } else {
             return Err(self.expected("VALUES or SELECT"));
         };
-        Ok(Statement::Insert {
+        Ok(Statement::Insert(Insert {
             table,
             columns,
             rows,
             overriding,
+            conflict: self.on_conflict()?.map(Box::new),
             now: None,
             returning: self.returning()?,
+        }))
+    }
+
+    /// Parses `ON CONFLICT ...`, if it is there.
+    fn on_conflict(&mut self) -> Result<Option<OnConflict>> {
+        if !self.accept_word("on") {
+            return Ok(None);
+        }
+        self.expect_word("conflict")?;
+        let columns = match *self.peek() == Token::LeftParen {
+            true => Some(self.parenthesized_list(|p| p.identifier("a column name"))?),
+            false => None,
+        };
+        self.expect_word("do")?;
+        if self.accept_word("nothing") {
+            return Ok(Some(OnConflict {
+                columns,
+                update: None,
+            }));
+        }
+        if columns.is_none() {
+            return Err(self.error(
+                "DO UPDATE needs the columns of a key, as in ON CONFLICT (id) DO UPDATE SET ...",
+            ));
+        }
+        if !self.accept_word("update") {
+            return Err(self.expected("NOTHING or UPDATE"));
+        }
+        let update = Some(Assignments {
+            changes: self.assignments()?,
+            filter: self.filter()?,
+        });
+        Ok(Some(OnConflict { columns, update }))
+    }
+
+    /// Parses `SET column = value, ...`.
+    fn assignments(&mut self) -> Result<Vec<(String, Expr)>> {
+        self.expect_word("set")?;
+        self.list(|p| {
+            let column = p.identifier("a column name")?;
+            p.expect(&Token::Eq)?;
+            Ok((column, p.new_value()?))
         })
     }
 
@@ -1065,29 +1220,36 @@ impl<'a> Parser<'a> {
         Ok(Item::Expr(expr, name))
     }
 
+    /// A token as it is written in the statement.
+    fn token(&self, pos: usize) -> &str {
+        let (from, to) = (self.tokens[pos].1, self.tokens[pos + 1].1);
+        // What follows a token can only be spaces and comments.
+        let token = &self.sql[from..to];
+        let length = match &self.tokens[pos].0 {
+            Token::Text(text) => text.len() + text.matches('\'').count() + 2,
+            Token::Blob(bytes) => 2 * bytes.len() + 3,
+            Token::Word(word) => word.len(),
+            Token::Name(name) => name.len() + name.matches('"').count() + 2,
+            Token::Number(number) => number.len(),
+            Token::Integer(_) => token.bytes().take_while(u8::is_ascii_digit).count(),
+            Token::Parameter(_) => {
+                let digits = token.bytes().skip(1).take_while(u8::is_ascii_digit);
+                1 + digits.count()
+            }
+            other => other.to_string().len() - 2,
+        };
+        &token[..length]
+    }
+
     /// What the statement says from one token up to another, with single spaces
     /// and without comments.
     fn text(&self, start: usize, end: usize) -> String {
         let mut text = String::new();
         for pos in start..end {
-            let (from, to) = (self.tokens[pos].1, self.tokens[pos + 1].1);
-            // What follows a token can only be spaces and comments.
-            let token = &self.sql[from..to];
-            let length = match &self.tokens[pos].0 {
-                Token::Text(text) => text.len() + text.matches('\'').count() + 2,
-                Token::Blob(bytes) => 2 * bytes.len() + 3,
-                Token::Word(word) => word.len(),
-                Token::Name(name) => name.len() + name.matches('"').count() + 2,
-                Token::Number(number) => number.len(),
-                Token::Integer(_) => token.bytes().take_while(u8::is_ascii_digit).count(),
-                Token::Parameter(_) => {
-                    let digits = token.bytes().skip(1).take_while(u8::is_ascii_digit);
-                    1 + digits.count()
-                }
-                other => other.to_string().len() - 2,
-            };
-            text.push_str(&token[..length]);
-            if length < token.len() && pos + 1 < end {
+            let token = self.token(pos);
+            text.push_str(token);
+            let has_space = self.tokens[pos].1 + token.len() < self.tokens[pos + 1].1;
+            if has_space && pos + 1 < end {
                 text.push(' ');
             }
         }
@@ -1096,12 +1258,7 @@ impl<'a> Parser<'a> {
 
     fn update(&mut self) -> Result<Statement> {
         let table = self.identifier("a table name")?;
-        self.expect_word("set")?;
-        let changes = self.list(|p| {
-            let column = p.identifier("a column name")?;
-            p.expect(&Token::Eq)?;
-            Ok((column, p.new_value()?))
-        })?;
+        let changes = self.assignments()?;
         let filter = self.filter()?;
         Ok(Statement::Update {
             table,
@@ -1413,6 +1570,7 @@ impl<'a> Parser<'a> {
     }
 
     fn column_name(&mut self) -> Result<Name> {
+        let start = self.pos;
         let mut name = Name {
             table: None,
             column: self.identifier("an expression")?,
@@ -1421,6 +1579,8 @@ impl<'a> Parser<'a> {
             let column = self.identifier("a column name")?;
             name.table = Some(std::mem::replace(&mut name.column, column));
         }
+        let table = name.table.is_some().then_some(start);
+        self.columns_at.push((table, self.pos - 1));
         Ok(name)
     }
 
@@ -1645,7 +1805,7 @@ mod tests {
                     column("text", DataType::Text, false),
                     column("ok", DataType::Boolean, false),
                 ],
-                keys: vec![],
+                rules: Rules::default(),
                 if_missing: false,
             }
         );
@@ -1701,14 +1861,15 @@ mod tests {
     fn keys_of_a_table() {
         let keys = |definition: &str| {
             let sql = format!("CREATE TABLE t ({definition})");
-            let Statement::CreateTable { columns, keys, .. } = parse(&sql).unwrap() else {
+            let Statement::CreateTable { columns, rules, .. } = parse(&sql).unwrap() else {
                 unreachable!()
             };
             let names: Vec<_> = columns
                 .iter()
                 .map(|c| (c.name.clone(), c.not_null))
                 .collect();
-            let keys: Vec<_> = keys
+            let keys: Vec<_> = rules
+                .keys
                 .iter()
                 .map(|k| (k.primary, k.columns.join(" ")))
                 .collect();
@@ -1793,7 +1954,8 @@ mod tests {
     fn insert() {
         assert_eq!(
             parse("INSERT INTO t (a, b) VALUES (1, 'it''s'), (NULL, '') -- done").unwrap(),
-            Statement::Insert {
+            Statement::Insert(Insert {
+                conflict: None,
                 now: None,
                 overriding: false,
                 table: "t".into(),
@@ -1806,7 +1968,7 @@ mod tests {
                         Expr::Literal(Exact(Value::Text(String::new())))
                     ],
                 ]),
-            }
+            })
         );
     }
 
@@ -2211,7 +2373,7 @@ mod tests {
             ("DELETE FROM t RETURNING *, a AS b", &items),
             ("DELETE FROM t WHERE returning RETURNING a", &items[..0]),
         ] {
-            let (Statement::Insert { returning, .. }
+            let (Statement::Insert(Insert { returning, .. })
             | Statement::Update { returning, .. }
             | Statement::Delete { returning, .. }) = parse(sql).unwrap()
             else {
