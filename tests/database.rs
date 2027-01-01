@@ -2206,12 +2206,25 @@ fn explain_says_how_a_statement_works() {
         ),
         (
             "SELECT t.b FROM t, t u LEFT JOIN t v ON u.b = v.b WHERE t.b = 'x'",
-            "keep the rows that meet WHERE
-  compare each row with each row, join those that fit, and keep the rest of the first
-    join each row with each row
+            "find what fits to each row, or, if that takes too long, use a hash table, and keep \
+             the rest of the first
+  join each row with each row
+    find rows of table 't' through 1 part of index 'i', and check the condition
+    read all of table 't'
+  find rows of table 't' through 1 part of index 'i'",
+        ),
+        (
+            "SELECT 1 FROM t JOIN t u ON t.b < u.b LEFT JOIN t v ON v.a + 1 = u.a WHERE v.a < 9",
+            "keep the rows that meet the condition
+  join with a hash table, and keep the rest of the first
+    find what fits to each row, or, if that takes too long, compare each row with each row
       read all of table 't'
-      read all of table 't'
+      find rows of table 't' through 1 part of index 'i'
     read all of table 't'",
+        ),
+        (
+            "SELECT 1 FROM t WHERE a = NULL",
+            "read nothing of table 't', because no row can meet the condition",
         ),
     ] {
         let plan = read(&mut db, &format!("EXPLAIN {sql}"));

@@ -110,7 +110,8 @@ type Term = (usize, Test);
 /// few ranges there are.
 type Rank = (bool, usize, bool, Reverse<usize>);
 
-/// Picks the best indexes for a condition, if any fit.
+/// Picks the best indexes for a condition, if any fit. The list is empty if no row
+/// can meet the condition.
 pub fn find(table: &Table, condition: &Expr<usize>) -> Option<Vec<Lookup>> {
     find_best(table, &[], condition).map(|(_, lookups)| lookups)
 }
@@ -125,6 +126,9 @@ fn find_best(
     let (mut terms, mut choices) = (Vec::new(), Vec::new());
     collect_terms(condition, &mut terms, &mut choices);
     let terms: Vec<&Term> = outer.iter().copied().chain(&terms).collect();
+    if let Some(rank) = find_impossible(&terms) {
+        return Some((rank, Vec::new()));
+    }
     let mut best = find_index(table, &terms);
     for parts in choices {
         let found = find_for_each(table, &terms, parts);
@@ -135,6 +139,15 @@ fn find_best(
         }
     }
     best
+}
+
+/// The best rank, if one of the terms can't be true for any row.
+fn find_impossible(terms: &[&Term]) -> Option<Rank> {
+    let is_impossible =
+        |(_, test): &&Term| matches!(test, Test::OneOf(values) if values.is_empty());
+    let mut terms = terms.iter();
+    let found = terms.any(is_impossible);
+    found.then_some((true, usize::MAX, true, Reverse(0)))
 }
 
 /// Finds indexes for terms that are joined by `OR`. The result is as good as the
@@ -390,8 +403,9 @@ fn collect_terms<'e>(
                 _ => return,
             };
             match constant(value) {
-                // No comparison with NULL is true. The condition finds that out.
-                None | Some(Value::Null) => {}
+                None => {}
+                // No comparison with NULL is true.
+                Some(Value::Null) => terms.push((column, Test::OneOf(Vec::new()))),
                 Some(value) if op == CompareOp::Eq => {
                     terms.push((column, Test::OneOf(vec![value])));
                 }
@@ -407,8 +421,10 @@ fn collect_terms<'e>(
         } => {
             if let Expr::Column(column) = **operand {
                 for (op, value) in [(CompareOp::GreaterEq, low), (CompareOp::LessEq, high)] {
-                    if let Some(value) = constant(value).filter(|value| *value != Value::Null) {
-                        terms.push((column, Test::Compare(op, value)));
+                    match constant(value) {
+                        None => {}
+                        Some(Value::Null) => terms.push((column, Test::OneOf(Vec::new()))),
+                        Some(value) => terms.push((column, Test::Compare(op, value))),
                     }
                 }
             }
@@ -565,7 +581,6 @@ mod tests {
             ("a NOT IN (1, 2)", None),
             ("a IN (1, b)", None),
             ("a IN (1, 1 / 0)", None),
-            ("a = NULL", None),
             ("a = b", None),
             ("1 = 1", None),
             ("a = -(-9223372036854775808)", None),
@@ -594,6 +609,16 @@ mod tests {
             });
             assert_eq!(found, expected, "{sql}");
         }
+        for sql in [
+            "a = NULL",
+            "c > NULL AND a = 1",
+            "b IN (NULL)",
+            "c BETWEEN 1 AND NULL",
+            "a = NULL OR (b = 1 AND c <> NULL)",
+        ] {
+            let found = find(&table, &condition(&table, sql));
+            assert_eq!(found, Some(Vec::new()), "{sql}");
+        }
         let many = (0..200)
             .map(|i| i.to_string())
             .collect::<Vec<_>>()
@@ -607,7 +632,7 @@ mod tests {
                 vec![(2, 1), (0, 2)],
             ),
             ("a IN (1, 2, 3, 2, NULL)", vec![(0, 3)]),
-            ("a IN (NULL)", vec![(0, 0)]),
+            ("a IN (NULL)", vec![]),
             ("b IN (1, 2) AND c IN (1, 2, 3)", vec![(3, 6)]),
             ("a < 5 OR a > 7 OR a BETWEEN 4 AND 6", vec![(0, 2)]),
             // The values of d lead to one row each, but they are many.

@@ -1,187 +1,892 @@
-//! Joins tables.
+//! Joins the rows so far, which are on the left, with those of another table.
+//!
+//! There are three ways to find the rows that fit together:
+//!
+//! - If an index fits the condition, the partners of each row are looked up.
+//!   That is the fastest way for a few rows. How many there are isn't known, so
+//!   this goes on until reading the whole table would have taken less time.
+//! - If the condition has an `=` between both sides, the rows of one side go into
+//!   a hash table. If neither side fits in memory, both are first divided by
+//!   their hashes, into parts that can be joined by themselves.
+//! - Otherwise, each row is compared with each row. As many from the left as fit
+//!   in memory are taken at once, so that the table is read less often.
 
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use crate::catalog::{Catalog, Table};
+use crate::catalog::Table;
+use crate::changes::{self, TableId};
 use crate::error::Result;
 use crate::expr;
+use crate::lookup;
+use crate::order::{all, can_fail};
 use crate::query::{Plan, Read, Row, Source, Step};
-use crate::runs;
-use crate::scope::Scope;
-use crate::sql::ast::{CompareOp, Expr, JoinCondition, Joined};
+use crate::runs::{self, Run};
+use crate::sql::ast::{CompareOp, Expr};
 use crate::value::{DataType, Value};
 
-/// A table of a query, and how it is joined with the ones before it.
-pub struct Part {
-    pub table: Arc<Table>,
-    /// Is about the columns of all tables up to this one.
+/// Reads the first table. Its rows get space for the columns of all others,
+/// which have `NULL` until they are joined.
+pub struct Spread {
+    pub read: Read,
+    /// The place of the table's first column.
+    pub start: usize,
+    /// The number of columns of all tables.
+    pub width: usize,
+}
+
+impl Step for Spread {
+    fn next(&mut self, source: &mut Source) -> Result<Option<Row>> {
+        let Some(row) = self.read.next(source)? else {
+            return Ok(None);
+        };
+        let mut wide = vec![Value::Null; self.width];
+        for (place, value) in wide[self.start..].iter_mut().zip(row) {
+            *place = value;
+        }
+        Ok(Some(wide))
+    }
+
+    fn explain(&self, source: &mut Source, plan: &mut Plan) -> Result<()> {
+        self.read.explain(source, plan)
+    }
+}
+
+/// The table on the right, and which of its rows are of interest at all.
+pub struct Right {
+    table: Arc<Table>,
+    filter: Option<Arc<Expr<usize>>>,
+    /// The same as terms, as far as they can help to find rows.
+    terms: Vec<Expr<usize>>,
+    /// The place of its first column in the joined rows.
+    start: usize,
+}
+
+/// A term with more parts than this isn't used to look up rows, because that
+/// takes time for each row on the left.
+const LARGE_TERM: usize = 50;
+
+fn is_small(expr: &Expr<usize>) -> bool {
+    fn count(expr: &Expr<usize>) -> usize {
+        let mut sum = 1;
+        expr.for_each_child(&mut |child| sum += count(child));
+        sum
+    }
+    count(expr) <= LARGE_TERM
+}
+
+impl Right {
+    /// `filter` has terms that are only about the columns of the table.
+    pub fn new(table: Arc<Table>, filter: Vec<Expr<usize>>, start: usize) -> Right {
+        Right {
+            table,
+            terms: filter.iter().filter(|t| is_small(t)).cloned().collect(),
+            filter: all(filter).map(Arc::new),
+            start,
+        }
+    }
+
+    fn read(&self) -> Read {
+        Read::filtered(&self.table, self.filter.clone())
+    }
+}
+
+/// What the rows have to fulfil.
+struct Rules {
+    right: Right,
+    /// Is about the joined row.
     condition: Option<Expr<usize>>,
-    /// Whether rows stay that have no partner in this table.
+    /// Pairs of expressions that the condition demands to be equal: one for the
+    /// joined row, of which only the left side is used, and one for the rows of
+    /// the table.
+    keys: Vec<(Expr<usize>, Expr<usize>)>,
+    /// What to look up in an index, if one fits: a condition for the rows of the
+    /// table, in which the columns of the left side still have to be replaced.
+    probe: Option<Expr<Side>>,
+    /// Whether rows on the left stay that have no partner.
     keep: bool,
 }
 
-/// Finds the tables in `FROM`, and the columns that their conditions are about.
-pub fn bind(catalog: &Catalog, tables: Vec<Joined>) -> Result<(Scope, Vec<Part>)> {
-    let mut scope = Scope::default();
-    let mut parts = Vec::with_capacity(tables.len());
-    for joined in tables {
-        let table = catalog.table(&joined.table)?.clone();
-        scope.add(&table, &joined.name)?;
-        let condition = match joined.condition {
-            JoinCondition::None => None,
-            JoinCondition::On(condition) => Some(expr::bind_as(
-                condition,
-                DataType::Boolean,
-                "ON",
-                &|name| scope.resolve(name),
-            )?),
-            JoinCondition::Using(names) => {
-                let mut terms = Vec::with_capacity(names.len());
-                for (left, right) in scope.join_using(&names)? {
-                    expr::check_comparable(scope.data_type(left), scope.data_type(right))?;
-                    let [left, right] = [left, right].map(|place| Box::new(Expr::Column(place)));
-                    terms.push(Expr::Compare(CompareOp::Eq, left, right));
-                }
-                Some(Expr::And(terms))
+/// A column of the joined row, or of the table on the right.
+#[derive(Debug, Clone, PartialEq)]
+enum Side {
+    Left(usize),
+    Right(usize),
+}
+
+impl Rules {
+    /// Joins a row on the left with one on the right, if they fit together. The
+    /// values are only lent to the left row at first, because most don't fit, and
+    /// copying takes time.
+    fn fit(&self, left: &mut Row, right: &mut Row) -> Result<Option<Row>> {
+        let start = self.right.start;
+        let Some(condition) = &self.condition else {
+            let mut row = left.clone();
+            row[start..start + right.len()].clone_from_slice(right);
+            return Ok(Some(row));
+        };
+        let places = start..start + right.len();
+        left[places.clone()].swap_with_slice(right);
+        let fits = expr::is_true(condition, left);
+        let row = matches!(fits, Ok(true)).then(|| left.clone());
+        left[places].swap_with_slice(right);
+        fits?;
+        Ok(row)
+    }
+
+    /// The hash of a row's keys. Without one, it has no partner, because a key
+    /// is `NULL`.
+    fn hash(&self, is_left: bool, row: &[Value]) -> Result<Option<u64>> {
+        let mut hasher = DefaultHasher::new();
+        for (left, right) in &self.keys {
+            let key = expr::value(if is_left { left } else { right }, row)?;
+            if *key == Value::Null {
+                return Ok(None);
+            }
+            key.hash(&mut hasher);
+        }
+        Ok(Some(hasher.finish()))
+    }
+
+    /// What to look up for a row on the left.
+    fn probe(&self, row: &[Value]) -> Result<Option<Expr<usize>>> {
+        let probe = self.probe.clone();
+        probe.map(|probe| replace(probe, row)).transpose()
+    }
+}
+
+/// Replaces the columns of the left side by their values.
+fn replace(expr: Expr<Side>, row: &[Value]) -> Result<Expr<usize>> {
+    if let Expr::Column(Side::Left(column)) = expr {
+        return Ok(Expr::Literal(row[column].clone()));
+    }
+    expr.map_children(
+        &mut |column| match column {
+            Side::Right(column) => Ok(column),
+            Side::Left(_) => unreachable!("these are replaced above"),
+        },
+        &mut |child| replace(child, row),
+    )
+}
+
+/// Tells the columns of the two sides apart.
+fn sides(expr: Expr<usize>, right: &std::ops::Range<usize>) -> Result<Expr<Side>> {
+    expr.map_children(
+        &mut |column| {
+            Ok(match right.contains(&column) {
+                true => Side::Right(column - right.start),
+                false => Side::Left(column),
+            })
+        },
+        &mut |child| sides(child, right),
+    )
+}
+
+/// Whether an expression has columns of the left side, and of the right one.
+fn sides_of(expr: &Expr<Side>) -> (bool, bool) {
+    let mut found = match expr {
+        Expr::Column(Side::Left(_)) => (true, false),
+        Expr::Column(Side::Right(_)) => (false, true),
+        _ => (false, false),
+    };
+    expr.for_each_child(&mut |child| {
+        let (left, right) = sides_of(child);
+        found = (found.0 || left, found.1 || right);
+    });
+    found
+}
+
+/// The two sides of a term that demands that they are equal, the left one first.
+fn key(term: &Expr<Side>) -> Option<(&Expr<Side>, &Expr<Side>)> {
+    let Expr::Compare(CompareOp::Eq, a, b) = term else {
+        return None;
+    };
+    match (sides_of(a), sides_of(b)) {
+        ((true, false), (false, true)) => Some((a, b)),
+        ((false, true), (true, false)) => Some((b, a)),
+        _ => None,
+    }
+}
+
+/// For an expression about only one side, makes it one for the rows of that side.
+fn one_side(expr: &Expr<Side>) -> Result<Expr<usize>> {
+    expr.clone().map_children(
+        &mut |column| match column {
+            Side::Left(column) | Side::Right(column) => Ok(column),
+        },
+        &mut |child| one_side(&child),
+    )
+}
+
+pub struct Join {
+    rules: Rules,
+    /// Values like those on the left, for finding out how this will work.
+    sample: Row,
+    state: State,
+    /// Parts of both sides that still have to be joined.
+    waiting: Vec<Start>,
+}
+
+/// Up to 64 joins are nested in each other, so what they have is on the heap, and
+/// their functions are kept small, to take up little of the stack.
+enum State {
+    Lookup(Box<Lookup>),
+    Start(Box<Start>),
+    LeftInMemory(Box<LeftInMemory>),
+    RightInMemory(Box<RightInMemory>),
+    Done,
+}
+
+/// Rows of both sides of which nothing has been read yet.
+struct Start {
+    /// How often they have been divided.
+    level: u32,
+    left: LeftRows,
+    right: RightRows,
+}
+
+impl Join {
+    /// The rows on the left have space for the columns of the table. `terms` are
+    /// about both sides. `types` has those of all columns.
+    pub fn new(
+        left: Box<dyn Step>,
+        right: Right,
+        terms: Vec<Expr<usize>>,
+        keep: bool,
+        types: &[DataType],
+    ) -> Result<Join> {
+        let places = right.start..right.start + right.table.columns.len();
+        let (mut keys, mut probe) = (Vec::new(), Vec::new());
+        for term in &right.terms {
+            probe.push(sides(shift_back(term.clone(), right.start)?, &places)?);
+        }
+        for (place, term) in terms.iter().enumerate() {
+            let small = is_small(term);
+            let can_fail = can_fail(term);
+            let term = sides(term.clone(), &places)?;
+            // An error must not come up in a row that earlier terms rule out.
+            if let Some((left, right)) = key(&term)
+                && (place == 0 || !can_fail)
+            {
+                keys.push((one_side(left)?, one_side(right)?));
+            }
+            if small {
+                probe.push(term);
+            }
+        }
+        let sample = types.iter().map(|data_type| match data_type {
+            DataType::Integer => Value::Integer(0),
+            DataType::Text => Value::Text(String::new()),
+            DataType::Boolean => Value::Boolean(false),
+        });
+        let mut join = Join {
+            rules: Rules {
+                right,
+                condition: all(terms),
+                keys,
+                probe: (!probe.is_empty()).then_some(Expr::And(probe)),
+                keep,
+            },
+            sample: sample.collect(),
+            state: State::Done,
+            waiting: Vec::new(),
+        };
+        join.state = match join.look_up_sample()? {
+            Some(_) => State::Lookup(Box::new(Lookup::new(left))),
+            None => {
+                join.rules.probe = None;
+                State::start(&join.rules, LeftRows::new(left))
             }
         };
-        parts.push(Part {
-            table,
-            condition,
-            keep: joined.keep,
-        });
+        Ok(join)
     }
-    Ok((scope, parts))
-}
 
-/// Joins tables in the order in which they are given. The rows have the columns
-/// of all of them.
-pub fn join(parts: Vec<Part>) -> Option<Box<dyn Step>> {
-    let mut parts = parts.into_iter();
-    let mut step: Box<dyn Step> = Box::new(Read::new(&parts.next()?.table, None));
-    for part in parts {
-        step = Box::new(Pairs::new(step, part));
+    /// How rows are looked up, if an index helps for each row on the left.
+    fn look_up_sample(&self) -> Result<Option<Read>> {
+        // Rows that only this transaction can see aren't in an index.
+        let table = &self.rules.right.table;
+        let TableId::Stored(_) = table.id else {
+            return Ok(None);
+        };
+        let probe = self.rules.probe(&self.sample)?;
+        let lookups = probe.and_then(|probe| lookup::find(table, &probe));
+        // An index that helps without the left side doesn't lead to partners.
+        let alone = self.rules.right.filter.as_deref();
+        let alone = alone.and_then(|filter| lookup::find(table, filter));
+        Ok((lookups.is_some() && lookups != alone).then(|| self.rules.right.look_up(lookups)))
     }
-    Some(step)
 }
 
-/// Compares each row so far with each row of another table.
-///
-/// It takes as many of the rows so far as fit in memory, and then goes through
-/// the other table once for all of them.
-struct Pairs {
-    /// The rows so far. `None` once all have been read.
-    left: Option<Box<dyn Step>>,
-    right: Part,
-    /// Rows so far, and whether they have had a partner. They have space for the
-    /// columns of the other table, which is filled with `NULL`.
-    block: Vec<(Row, bool)>,
-    /// Goes through the other table. `None` once that is done for this block.
-    scan: Option<Read>,
-    /// The row of the other table that is being compared.
-    current: Row,
-    /// Which row of the block comes next.
-    next: usize,
+/// The opposite of taking away the place of a table's first column.
+fn shift_back(expr: Expr<usize>, start: usize) -> Result<Expr<usize>> {
+    expr.map_children(&mut |column| Ok(column + start), &mut |child| {
+        shift_back(child, start)
+    })
 }
 
-impl Pairs {
-    fn new(left: Box<dyn Step>, right: Part) -> Pairs {
-        Pairs {
-            left: Some(left),
+impl Right {
+    fn look_up(&self, lookups: Option<Vec<lookup::Lookup>>) -> Read {
+        Read::with_lookups(&self.table, self.filter.clone(), lookups)
+    }
+}
+
+impl State {
+    fn start(rules: &Rules, left: LeftRows) -> State {
+        let right = RightRows::Table(Box::new(rules.right.read()));
+        State::Start(Box::new(Start {
+            level: 0,
+            left,
             right,
-            block: Vec::new(),
-            scan: None,
-            current: Row::new(),
-            next: 0,
-        }
-    }
-
-    /// Takes the next rows. Returns whether there were any.
-    fn fill(&mut self, source: &mut Source) -> Result<bool> {
-        self.block.clear();
-        let mut used = 0;
-        while let Some(left) = &mut self.left
-            && used <= source.pager.memory()
-        {
-            match left.next(source)? {
-                Some(mut row) => {
-                    row.resize(row.len() + self.right.table.columns.len(), Value::Null);
-                    used += runs::size(&row);
-                    self.block.push((row, false));
-                }
-                None => self.left = None,
-            }
-        }
-        self.next = self.block.len();
-        self.scan = Some(Read::new(&self.right.table, None));
-        Ok(!self.block.is_empty())
+        }))
     }
 }
 
-impl Step for Pairs {
+impl Step for Join {
     fn next(&mut self, source: &mut Source) -> Result<Option<Row>> {
-        let width = self.right.table.columns.len();
         loop {
-            // Each row of the block with the current one of the other table.
-            if self.scan.is_some() {
-                while let Some((row, has_partner)) = self.block.get_mut(self.next) {
-                    self.next += 1;
-                    let Some(condition) = &self.right.condition else {
-                        let mut row = row.clone();
-                        let start = row.len() - width;
-                        row[start..].clone_from_slice(&self.current);
-                        return Ok(Some(row));
-                    };
-                    // The values are only lent to the row, because most don't
-                    // fit, and copying them takes time.
-                    let start = row.len() - width;
-                    row[start..].swap_with_slice(&mut self.current);
-                    let fits = expr::truth(condition, row);
-                    let found = matches!(fits, Ok(Some(true))).then(|| row.clone());
-                    row[start..].swap_with_slice(&mut self.current);
-                    fits?;
-                    if let Some(row) = found {
+            let row = match &mut self.state {
+                State::Lookup(lookup) => lookup.next(source, &self.rules)?,
+                State::Start(_) => None,
+                State::LeftInMemory(state) => state.next(source, &self.rules)?,
+                State::RightInMemory(state) => state.next(source, &self.rules)?,
+                State::Done => return Ok(None),
+            };
+            if row.is_some() {
+                return Ok(row);
+            }
+            self.go_on(source)?;
+        }
+    }
+
+    fn explain(&self, source: &mut Source, plan: &mut Plan) -> Result<()> {
+        let Rules { keep, .. } = self.rules;
+        let has_condition = self.rules.condition.is_some();
+        let keeping = if keep {
+            ", and keep the rest of the first"
+        } else {
+            ""
+        };
+        let how = match (&self.state, self.rules.keys.is_empty()) {
+            (State::Lookup(_), true) => {
+                "find what fits to each row, or, if that takes too long, compare each row with each row"
+            }
+            (State::Lookup(_), false) => {
+                "find what fits to each row, or, if that takes too long, use a hash table"
+            }
+            (_, false) => "join with a hash table",
+            (_, true) if !has_condition => "join each row with each row",
+            (_, true) => "compare each row with each row, and join those that fit",
+        };
+        plan.add(format_args!("{how}{keeping}"));
+        let left = match &self.state {
+            State::Lookup(lookup) => lookup.left.as_ref(),
+            State::Start(start) => start.left.rest.as_ref(),
+            _ => None,
+        };
+        if let Some(left) = left {
+            plan.branch(|plan| left.explain(source, plan))?;
+        }
+        match self.look_up_sample()? {
+            Some(read) if matches!(self.state, State::Lookup(_)) => read.explain(source, plan),
+            _ => self.rules.right.read().explain(source, plan),
+        }
+    }
+}
+
+/// How many rows could be read one after the other in the time that it takes to
+/// look something up in an index, and to get one row through it.
+const LOOKUP: u64 = 8;
+const LOOKED_UP_ROW: u64 = 8;
+
+/// Looks up the partners of each row.
+struct Lookup {
+    /// `None` at the end.
+    left: Option<Box<dyn Step>>,
+    /// The row whose partners are being read, and whether it has had any.
+    current: Option<(Row, bool, Read)>,
+    /// How many rows the table has, once that has been estimated.
+    size: Option<u64>,
+    /// How many rows could have been read in the time that this took.
+    work: u64,
+    /// For how many rows partners have been looked up.
+    count: u64,
+}
+
+impl Lookup {
+    fn new(left: Box<dyn Step>) -> Lookup {
+        Lookup {
+            left: Some(left),
+            current: None,
+            size: None,
+            work: 0,
+            count: 0,
+        }
+    }
+
+    /// Whether it is better to read the whole table for the rest of the rows.
+    fn is_slow(&self, size: u64, rules: &Rules) -> bool {
+        if !rules.keys.is_empty() {
+            return self.work > size;
+        }
+        // Without a hash table, each row would have to be compared with the whole
+        // table, which takes about a quarter of the time that reading it does. A
+        // single row that fits to most of the table doesn't decide that.
+        self.work / LOOKED_UP_ROW > size && self.work / self.count > size / 4
+    }
+
+    /// Returns `None` at the end, and also when this is slow. Then `left` has the
+    /// other rows.
+    fn next(&mut self, source: &mut Source, rules: &Rules) -> Result<Option<Row>> {
+        loop {
+            if let Some((left, has_partner, read)) = &mut self.current {
+                while let Some(mut right) = read.next(source)? {
+                    if let Some(row) = rules.fit(left, &mut right)? {
                         *has_partner = true;
                         return Ok(Some(row));
                     }
                 }
+                self.work += LOOKED_UP_ROW * read.count();
+                self.count += 1;
+                if let Some((row, false, _)) = self.current.take()
+                    && rules.keep
+                {
+                    return Ok(Some(row));
+                }
             }
-            if let Some(scan) = &mut self.scan {
+            let size = match self.size {
+                Some(size) => size,
+                None => *self
+                    .size
+                    .insert(changes::estimate_rows(source, rules.right.table.id)?),
+            };
+            if self.is_slow(size, rules) {
+                return Ok(None);
+            }
+            let Some(left) = &mut self.left else {
+                return Ok(None);
+            };
+            let Some(row) = left.next(source)? else {
+                self.left = None;
+                return Ok(None);
+            };
+            if let Some(probe) = rules.probe(&row)? {
+                let lookups = lookup::find(&rules.right.table, &probe);
+                let ranges = lookups.iter().flatten().map(|lookup| lookup.ranges.len());
+                self.work += LOOKUP * (1 + ranges.sum::<usize>() as u64);
+                let read = rules.right.look_up(lookups);
+                self.current = Some((row, false, read));
+            }
+        }
+    }
+}
+
+/// Where the rows on the left come from.
+struct LeftRows {
+    /// Rows that have been read already, and come first.
+    first: std::vec::IntoIter<Row>,
+    /// `None` at the end.
+    rest: Option<Box<dyn Step>>,
+    run: Run,
+}
+
+impl LeftRows {
+    fn new(step: Box<dyn Step>) -> LeftRows {
+        LeftRows {
+            first: Vec::new().into_iter(),
+            rest: Some(step),
+            run: Run::default(),
+        }
+    }
+
+    fn of_run(run: Run) -> LeftRows {
+        LeftRows {
+            first: Vec::new().into_iter(),
+            rest: None,
+            run,
+        }
+    }
+
+    fn next(&mut self, source: &mut Source) -> Result<Option<Row>> {
+        if let Some(row) = self.first.next() {
+            return Ok(Some(row));
+        }
+        if let Some(rest) = &mut self.rest {
+            let row = rest.next(source)?;
+            if row.is_some() {
+                return Ok(row);
+            }
+            self.rest = None;
+        }
+        self.run.next(source.pager)
+    }
+}
+
+/// Where the rows on the right come from.
+enum RightRows {
+    Table(Box<Read>),
+    Run(Run),
+}
+
+impl RightRows {
+    fn next(&mut self, source: &mut Source) -> Result<Option<Row>> {
+        match self {
+            RightRows::Table(read) => read.next(source),
+            RightRows::Run(run) => run.next(source.pager),
+        }
+    }
+}
+
+/// Stands for no row.
+const NONE: usize = usize::MAX;
+
+/// Rows in memory, which can be found by the hashes of their keys.
+#[derive(Default)]
+struct Block {
+    rows: Vec<BlockRow>,
+    /// For the lowest bits of a hash, the first row that has them. Their number
+    /// is a power of two.
+    heads: Vec<usize>,
+}
+
+struct BlockRow {
+    row: Row,
+    hash: Option<u64>,
+    has_partner: bool,
+    /// The next row whose hash has the same lowest bits.
+    next: usize,
+}
+
+impl Block {
+    /// Takes as many rows as fit in memory, but at least one if there is any.
+    /// Returns whether these were all. Rows that can't have a partner are left
+    /// out, unless they are needed.
+    fn read(
+        source: &mut Source,
+        rules: &Rules,
+        is_left: bool,
+        next: &mut dyn FnMut(&mut Source) -> Result<Option<Row>>,
+    ) -> Result<(Block, bool)> {
+        // The rows of both sides can be in memory for a moment.
+        let memory = source.pager.memory() / 2;
+        let mut rows = Vec::new();
+        let mut used = 0;
+        let is_all = loop {
+            if used > memory {
+                break false;
+            }
+            let Some(row) = next(source)? else {
+                break true;
+            };
+            let hash = rules.hash(is_left, &row)?;
+            if hash.is_some() || is_left && rules.keep {
+                used += runs::size(&row) + size_of::<BlockRow>();
+                rows.push(BlockRow {
+                    row,
+                    hash,
+                    has_partner: false,
+                    next: NONE,
+                });
+            }
+        };
+        let heads = vec![NONE; rows.len().next_power_of_two()];
+        let mut block = Block { rows, heads };
+        // From the last one, so that they are found in their order.
+        for place in (0..block.rows.len()).rev() {
+            if let Some(hash) = block.rows[place].hash {
+                let head = hash as usize & (block.heads.len() - 1);
+                block.rows[place].next = std::mem::replace(&mut block.heads[head], place);
+            }
+        }
+        Ok((block, is_all))
+    }
+
+    fn into_rows(self) -> impl Iterator<Item = Row> {
+        self.rows.into_iter().map(|row| row.row)
+    }
+
+    /// The first row at or after the one at `place` in its chain with this hash.
+    fn find_from(&self, mut place: usize, hash: u64) -> usize {
+        while place != NONE && self.rows[place].hash != Some(hash) {
+            place = self.rows[place].next;
+        }
+        place
+    }
+
+    /// The first row with this hash.
+    fn first(&self, hash: Option<u64>) -> usize {
+        match hash {
+            Some(hash) => self.find_from(self.heads[hash as usize & (self.heads.len() - 1)], hash),
+            None => NONE,
+        }
+    }
+
+    /// The next row with the same hash.
+    fn after(&self, place: usize) -> usize {
+        match self.rows[place].hash {
+            Some(hash) => self.find_from(self.rows[place].next, hash),
+            None => NONE,
+        }
+    }
+}
+
+/// Goes through the right side, with rows of the left side in memory. Without
+/// keys, all of them have the same hash.
+struct LeftInMemory {
+    block: Block,
+    right: RightRows,
+    /// The row of the right side whose partners are being looked for, and the
+    /// place of the next row that could be one.
+    current: Row,
+    place: usize,
+    /// Whether the right side has been read.
+    done: bool,
+    /// The rows on the left for which there was no space.
+    rest: Option<LeftRows>,
+    /// If there are such rows, those on the right that have been read, unless
+    /// they are in a table.
+    copy: Run,
+}
+
+impl LeftInMemory {
+    fn new(block: Block, right: RightRows, rest: Option<LeftRows>) -> LeftInMemory {
+        LeftInMemory {
+            block,
+            right,
+            current: Row::new(),
+            place: NONE,
+            done: false,
+            rest,
+            copy: Run::default(),
+        }
+    }
+
+    fn next(&mut self, source: &mut Source, rules: &Rules) -> Result<Option<Row>> {
+        loop {
+            while self.place != NONE && !self.done {
+                let place = self.place;
+                self.place = self.block.after(place);
+                let left = &mut self.block.rows[place];
+                if let Some(row) = rules.fit(&mut left.row, &mut self.current)? {
+                    left.has_partner = true;
+                    return Ok(Some(row));
+                }
+            }
+            if !self.done {
                 source.pager.interrupter().check()?;
-                self.next = 0;
-                match scan.next(source)? {
-                    Some(row) => self.current = row,
-                    None => self.scan = None,
+                let right = match self.block.rows.is_empty() {
+                    true => None,
+                    false => self.right.next(source)?,
+                };
+                match right {
+                    Some(row) => {
+                        if self.rest.is_some()
+                            && let RightRows::Run(_) = self.right
+                        {
+                            self.copy.push(source.pager, &row)?;
+                        }
+                        self.place = self.block.first(rules.hash(false, &row)?);
+                        self.current = row;
+                    }
+                    None => {
+                        self.done = true;
+                        self.place = 0;
+                    }
                 }
                 continue;
             }
-            // At the end of a block, the rows without a partner.
-            if self.right.keep {
-                while let Some((row, has_partner)) = self.block.get_mut(self.next) {
-                    self.next += 1;
-                    if !*has_partner {
-                        return Ok(Some(std::mem::take(row)));
+            if rules.keep {
+                while let Some(left) = self.block.rows.get_mut(self.place) {
+                    self.place += 1;
+                    if !left.has_partner {
+                        return Ok(Some(std::mem::take(&mut left.row)));
                     }
                 }
             }
-            if self.left.is_none() || !self.fill(source)? {
-                self.block.clear();
+            if !self.read_block(source, rules)? {
                 return Ok(None);
             }
         }
     }
 
-    fn explain(&self, source: &mut Source, plan: &mut Plan) -> Result<()> {
-        plan.add(match (self.right.keep, &self.right.condition) {
-            (false, None) => "join each row with each row",
-            (false, Some(_)) => "compare each row with each row, and join those that fit",
-            (true, _) => {
-                "compare each row with each row, join those that fit, and keep the rest of the first"
+    /// Takes the next rows on the left, and starts again with the right side.
+    /// Returns whether there were any rows left.
+    fn read_block(&mut self, source: &mut Source, rules: &Rules) -> Result<bool> {
+        self.block = Block::default();
+        let Some(mut rest) = self.rest.take() else {
+            return Ok(false);
+        };
+        let (block, is_all) = Block::read(source, rules, true, &mut |s| rest.next(s))?;
+        let right = match self.right {
+            RightRows::Table(_) => RightRows::Table(Box::new(rules.right.read())),
+            RightRows::Run(_) => {
+                let mut copy = std::mem::take(&mut self.copy);
+                copy.finish(source.pager)?;
+                RightRows::Run(copy)
             }
-        });
-        if let Some(left) = &self.left {
-            plan.branch(|plan| left.explain(source, plan))?;
+        };
+        *self = LeftInMemory::new(block, right, (!is_all).then_some(rest));
+        Ok(true)
+    }
+}
+
+/// Goes through the left side, with all rows of the right side in memory.
+struct RightInMemory {
+    block: Block,
+    left: LeftRows,
+    /// The row of the left side whose partners are being looked for, and whether
+    /// it has had any.
+    current: Option<(Row, bool)>,
+    /// The place of the next row that could be one.
+    place: usize,
+}
+
+impl RightInMemory {
+    fn next(&mut self, source: &mut Source, rules: &Rules) -> Result<Option<Row>> {
+        loop {
+            if let Some((left, has_partner)) = &mut self.current {
+                while self.place != NONE {
+                    let place = self.place;
+                    self.place = self.block.after(place);
+                    let right = &mut self.block.rows[place].row;
+                    if let Some(row) = rules.fit(left, right)? {
+                        *has_partner = true;
+                        return Ok(Some(row));
+                    }
+                }
+                if let Some((row, false)) = self.current.take()
+                    && rules.keep
+                {
+                    return Ok(Some(row));
+                }
+            }
+            source.pager.interrupter().check()?;
+            let Some(row) = self.left.next(source)? else {
+                return Ok(None);
+            };
+            self.place = self.block.first(rules.hash(true, &row)?);
+            self.current = Some((row, false));
         }
-        Read::new(&self.right.table, None).explain(source, plan)
+    }
+}
+
+/// Into how many parts both sides are divided if neither fits in memory. This
+/// takes [`PART_BITS`] bits of a hash, and can be done [`MAX_LEVEL`] times.
+const PARTS: usize = 1 << PART_BITS;
+const PART_BITS: u32 = 4;
+
+/// Rows that are still too many after this probably have the same key, so that
+/// dividing them doesn't help.
+const MAX_LEVEL: u32 = 4;
+
+/// The part for a hash, by its highest bits that haven't been used for that yet.
+fn part(hash: u64, level: u32) -> usize {
+    (hash >> (u64::BITS - PART_BITS * (level + 1))) as usize % PARTS
+}
+
+impl Join {
+    /// Changes to the next state when there are no more rows in this one.
+    fn go_on(&mut self, source: &mut Source) -> Result<()> {
+        let rules = &self.rules;
+        self.state = match std::mem::replace(&mut self.state, State::Done) {
+            State::Start(start) => start.read_left(source, rules, &mut self.waiting)?,
+            State::Lookup(mut lookup) if lookup.left.is_some() => {
+                let left = lookup.left.take().expect("this has just been checked");
+                State::start(rules, LeftRows::new(left))
+            }
+            _ => State::Done,
+        };
+        if let State::Done = self.state
+            && let Some(start) = self.waiting.pop()
+        {
+            self.state = State::Start(Box::new(start));
+        }
+        Ok(())
+    }
+}
+
+/// Decides which side to keep in memory, and divides both if neither fits.
+impl Start {
+    fn read_left(
+        mut self,
+        source: &mut Source,
+        rules: &Rules,
+        waiting: &mut Vec<Start>,
+    ) -> Result<State> {
+        let left = &mut self.left;
+        let (block, is_all) = Block::read(source, rules, true, &mut |s| left.next(s))?;
+        if is_all || rules.keys.is_empty() || self.level == MAX_LEVEL {
+            return Ok(self.keep_left(block, is_all));
+        }
+        let first: Vec<Row> = block.into_rows().collect();
+        self.left.first = first.into_iter();
+        self.read_right(source, rules, waiting)
+    }
+
+    fn keep_left(self, block: Block, is_all: bool) -> State {
+        let rest = (!is_all).then_some(self.left);
+        State::LeftInMemory(Box::new(LeftInMemory::new(block, self.right, rest)))
+    }
+
+    fn read_right(
+        mut self,
+        source: &mut Source,
+        rules: &Rules,
+        waiting: &mut Vec<Start>,
+    ) -> Result<State> {
+        let right = &mut self.right;
+        let (block, is_all) = Block::read(source, rules, false, &mut |s| right.next(s))?;
+        if !is_all {
+            return self.divide(source, rules, block, waiting);
+        }
+        Ok(State::RightInMemory(Box::new(RightInMemory {
+            block,
+            left: self.left,
+            current: None,
+            place: NONE,
+        })))
+    }
+
+    /// `block` has the first rows of the right side.
+    fn divide(
+        mut self,
+        source: &mut Source,
+        rules: &Rules,
+        block: Block,
+        waiting: &mut Vec<Start>,
+    ) -> Result<State> {
+        let level = self.level;
+        let new = || -> Vec<Run> { (0..PARTS).map(|_| Run::default()).collect() };
+        let (mut lefts, mut rights) = (new(), new());
+        for BlockRow { row, hash, .. } in block.rows {
+            if let Some(hash) = hash {
+                rights[part(hash, level)].push(source.pager, &row)?;
+            }
+        }
+        while let Some(row) = self.right.next(source)? {
+            if let Some(hash) = rules.hash(false, &row)? {
+                rights[part(hash, level)].push(source.pager, &row)?;
+            }
+        }
+        while let Some(row) = self.left.next(source)? {
+            match rules.hash(true, &row)? {
+                Some(hash) => lefts[part(hash, level)].push(source.pager, &row)?,
+                // It has no partner anywhere.
+                None if rules.keep => lefts[0].push(source.pager, &row)?,
+                None => {}
+            }
+        }
+        for (mut left, mut right) in lefts.into_iter().zip(rights) {
+            if !left.is_empty() && (rules.keep || !right.is_empty()) {
+                left.finish(source.pager)?;
+                right.finish(source.pager)?;
+                waiting.push(Start {
+                    level: level + 1,
+                    left: LeftRows::of_run(left),
+                    right: RightRows::Run(right),
+                });
+            }
+        }
+        Ok(State::Done)
     }
 }

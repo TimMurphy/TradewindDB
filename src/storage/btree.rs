@@ -57,11 +57,20 @@ fn wrong_kind() -> Error {
 pub fn estimate_leaves<K: Key>(pager: &mut Pager, root: PageNo) -> Result<u64> {
     let mut path = Vec::new();
     descend::<K>(pager, root, &mut path, |page| Ok(node::count(page)? / 2))?;
-    let mut leaves = 1;
+    let mut leaves: u64 = 1;
     for (no, _) in path {
-        leaves *= node::count(pager.page(no)?)? as u64 + 1;
+        leaves = leaves.saturating_mul(node::count(pager.page(no)?)? as u64 + 1);
     }
     Ok(leaves)
+}
+
+/// About how many entries a tree has, in the same way.
+pub fn estimate_entries<K: Key>(pager: &mut Pager, root: PageNo) -> Result<u64> {
+    let leaves = estimate_leaves::<K>(pager, root)?;
+    let leaf = descend::<K>(pager, root, &mut Vec::new(), |page| {
+        Ok(node::count(page)? / 2)
+    })?;
+    Ok(leaves.saturating_mul(node::count(pager.page(leaf)?)? as u64))
 }
 
 /// The largest key in the tree.

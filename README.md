@@ -121,6 +121,8 @@ Expressions can use:
 
 `SELECT`, `UPDATE` and `DELETE` only read the rows that they need if the condition compares the first columns of a key or an index with constants. With an index on `(port, berth)`, that is the case for `port = 'Lisbon'`, `port IN ('Lisbon', 'Porto')`, `port IS NULL`, and `port = 'Lisbon' AND berth > 3`, but not for `berth > 3`. Comparisons can be joined by `AND` with any other conditions, and by `OR` if each side has an index. If these are different ones, each side has to use `=`, `IN` or `IS NULL`. Otherwise, the whole table is read.
 
+Joins look up rows in an index in the same way, for each row of the tables before, as long as that is faster than reading the whole table. Otherwise, conditions with `=` between two tables use a hash table, and others compare each row with each row. The order of the tables in the statement makes no difference, except for `LEFT JOIN`. `EXPLAIN` shows how a query is going to work.
+
 `ORDER BY` with a `LIMIT`, and `MIN` and `MAX`, only read the first rows if there is an index with the same order: here `ORDER BY port, berth`, the same with `DESC` for both, or `WHERE port = 'Lisbon' ORDER BY berth`.
 
 Without `ORDER BY`, the order of the rows in a result isn't specified. `NULL` comes first when sorting, or last with `DESC`.

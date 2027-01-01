@@ -260,7 +260,7 @@ pub fn evaluate(expr: &Expr<usize>, row: &[Value]) -> Result<Value> {
 /// Each kind of expression has a function of its own, because without
 /// optimizations, a function takes as much of the stack as all of its branches
 /// together.
-fn value<'a>(expr: &'a Expr<usize>, row: &'a [Value]) -> Result<Cow<'a, Value>> {
+pub fn value<'a>(expr: &'a Expr<usize>, row: &'a [Value]) -> Result<Cow<'a, Value>> {
     match expr {
         Expr::Literal(value) => Ok(Cow::Borrowed(value)),
         Expr::Column(index) => Ok(Cow::Borrowed(&row[*index])),
@@ -607,6 +607,20 @@ pub fn truth(expr: &Expr<usize>, row: &[Value]) -> Result<Option<bool>> {
         Value::Boolean(b) => Some(b),
         _ => None,
     })
+}
+
+/// Whether a condition is true. Unlike [`truth`], this doesn't go on after a term
+/// that is unknown, which makes no difference for rows that are kept only then.
+pub fn is_true(expr: &Expr<usize>, row: &[Value]) -> Result<bool> {
+    let Expr::And(terms) = expr else {
+        return Ok(truth(expr, row)? == Some(true));
+    };
+    for term in terms {
+        if !is_true(term, row)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Evaluates AND or OR. One term equal to `decisive` (false for AND, true for
