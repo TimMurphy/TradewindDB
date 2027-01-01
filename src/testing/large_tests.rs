@@ -1,5 +1,6 @@
 //! Large values in transactions, crashes and sessions at the same time.
 
+use crate::catalog::Catalog;
 use crate::changes::tests::check_indexes;
 use crate::testing::Random;
 use crate::testing::sim_disk::SimDisk;
@@ -16,6 +17,11 @@ fn rows(db: &mut Database, sql: &str) -> Vec<Vec<Value>> {
 fn text(random: &mut Random) -> String {
     let lengths = [0, 5, 300, 600, 990, 1000, 1001, 2500, 9000, 40_000];
     let length = lengths[random.below(10) as usize];
+    match random.below(4) {
+        0 => return random.noise(length),
+        1 => return random.noise(length / 3) + &"x".repeat(length - length / 3),
+        _ => {}
+    }
     let start = random.below(1000);
     let words = (start..).map(|i| format!("{i} "));
     let mut text = String::new();
@@ -141,6 +147,41 @@ fn check(db: &mut Database, expected: &[Row], seed: u64) {
     );
 }
 
+/// Values are compressed if they are too large for their row, and moved out if
+/// they still are.
+#[test]
+fn large_values_are_compressed() {
+    let pages = |values: &[Value]| {
+        let disk = SimDisk::new();
+        let mut db = Database::open_on(Box::new(disk.clone())).unwrap();
+        db.execute("CREATE TABLE t (a TEXT, b TEXT)").unwrap();
+        for _ in 0..30 {
+            db.execute_with("INSERT INTO t VALUES (?, ?)", values)
+                .unwrap();
+        }
+        let found = rows(&mut db, "SELECT * FROM t WHERE b <> 'c'");
+        assert!(found == vec![values.to_vec(); 30]);
+        check_indexes(&mut db);
+        let catalog = Catalog::load(&mut db.pager).unwrap();
+        let has_moved = catalog.table("t").unwrap().values != 0;
+        (has_moved, db.pager.page_count())
+    };
+    let noise = |length| Random::new(length as u64).noise(length);
+    let list: String = (0..3000).map(|i| format!("{{\"id\": {i}}}, ")).collect();
+    for (a, b, moved, most) in [
+        (noise(400), noise(500), false, 20),
+        ("x".repeat(50_000), "y".repeat(50_000), false, 20),
+        (noise(700), "y".repeat(600), false, 20),
+        (noise(700), noise(600), true, 30),
+        // With about 40,000 bytes of text, and 15,000 once it is compressed.
+        (list, noise(10), true, 180),
+    ] {
+        let (has_moved, count) = pages(&[a.into(), b.into()]);
+        assert_eq!(has_moved, moved);
+        assert!(count <= most, "{count} rather than {most}");
+    }
+}
+
 /// Large values are only read if a statement needs them, and only written if they
 /// change.
 #[test]
@@ -150,7 +191,7 @@ fn large_values_are_left_alone() {
     db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, b INTEGER, c TEXT)")
         .unwrap();
     for id in 0..20 {
-        let long = id.to_string().repeat(200_000);
+        let long = Random::new(id as u64).noise(200_000);
         let values = [
             id.into(),
             long.into(),
@@ -196,7 +237,7 @@ fn sessions_share_large_values() {
         .unwrap();
     a.execute("INSERT INTO t VALUES (0, 'short')").unwrap();
     let insert = |db: &mut Database, id: i64| {
-        let name = id.to_string().repeat(5000);
+        let name = Random::new(id as u64).noise(5000);
         db.execute_with("INSERT INTO t VALUES (?, ?)", &[id.into(), name.into()])
             .unwrap();
     };
@@ -239,7 +280,7 @@ fn a_table_with_the_longest_name_can_have_large_values() {
     let name = "n".repeat(986);
     db.execute(&format!("CREATE TABLE {name} (a TEXT)"))
         .unwrap();
-    let long = Value::from("x".repeat(3000));
+    let long = Value::from(Random::new(1).noise(3000));
     let insert = format!("INSERT INTO {name} VALUES (?)");
     db.execute_with(&insert, std::slice::from_ref(&long))
         .unwrap();

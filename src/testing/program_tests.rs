@@ -694,7 +694,7 @@ fn unfinished(disk: &SimDisk) -> Vec<String> {
 fn a_build_finds_new_large_values() {
     let disk = SimDisk::new();
     let (mut db, mut other) = (session(&disk), session(&disk));
-    let text = "x".repeat(900);
+    let text = Random::new(1).noise(900);
     other.execute("CREATE TABLE u (a TEXT, b TEXT)").unwrap();
     for i in 0..4 {
         other
@@ -703,7 +703,7 @@ fn a_build_finds_new_large_values() {
     }
     begin_build(&mut db, "CREATE INDEX j ON u (a)");
     assert!(!db.build_step("j").unwrap());
-    let values = [text.clone().into(), "z".repeat(800).into()];
+    let values = [text.clone().into(), Random::new(2).noise(800).into()];
     other
         .execute_with("INSERT INTO u VALUES (?, ?)", &values)
         .unwrap();

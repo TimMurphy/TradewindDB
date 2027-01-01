@@ -15,6 +15,12 @@ impl Random {
         (z ^ (z >> 31)) % limit
     }
 
+    /// A text that can't be compressed.
+    pub fn noise(&mut self, length: usize) -> String {
+        let letters = (0..length).map(|_| char::from(b'?' + self.below(64) as u8));
+        letters.collect()
+    }
+
     pub fn shuffle<T>(&mut self, items: &mut [T]) {
         for i in (1..items.len()).rev() {
             items.swap(i, self.below(i as u64 + 1) as usize);
