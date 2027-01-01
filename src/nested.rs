@@ -12,6 +12,7 @@ use crate::catalog::Table;
 use crate::error::{Error, Result};
 use crate::expr::{self, ExprType, Runner};
 use crate::lookup;
+use crate::number;
 use crate::order;
 use crate::prepared;
 use crate::query::{self, Plan, Query, Row, Source};
@@ -43,7 +44,8 @@ struct Cache {
 
 enum Found {
     Value(Value),
-    /// The values of all rows other than `NULL`, and whether there was one.
+    /// The values of all rows other than `NULL`, normalized, and whether there was
+    /// one.
     Values(HashSet<Value>, bool),
 }
 
@@ -62,7 +64,7 @@ impl Nested {
     /// The query with values like those of its parameters.
     fn sample(&self) -> Result<Select> {
         let values: Vec<_> = self.types.iter().map(|t| sample(*t)).collect();
-        prepared::insert_into_query(self.select.clone(), &values)
+        prepared::insert_into_query(self.select.clone(), &values, &self.types)
     }
 
     /// Plans the query with such values.
@@ -93,6 +95,7 @@ pub fn sample(data_type: ExprType) -> Value {
         Some(DataType::Text) => Value::Text(String::new()),
         Some(DataType::Boolean) => Value::Boolean(false),
         Some(DataType::Integer) => Value::Integer(0),
+        Some(DataType::Real) => Value::Real(0.0),
         None => Value::Null,
     }
 }
@@ -317,7 +320,7 @@ impl Runner for Source<'_> {
             (Found::Values(values, false), _) if values.is_empty() => Value::Boolean(false),
             (Found::Values(..), None | Some(Value::Null)) => Value::Null,
             (Found::Values(values, has_null), Some(operand)) => {
-                match (values.contains(&operand), has_null) {
+                match (values.contains(&*number::normalize(&operand)), has_null) {
                     (false, true) => Value::Null,
                     (found, _) => Value::Boolean(found),
                 }
@@ -336,7 +339,8 @@ fn find(source: &mut Source, subquery: &Subquery<usize>, values: Row) -> Result<
         return Ok(found.clone());
     }
     source.pager.interrupter().check()?;
-    let select = prepared::insert_into_query(subquery.query.select.clone(), &values)?;
+    let Nested { select, types, .. } = &*subquery.query;
+    let select = prepared::insert_into_query(select.clone(), &values, types)?;
     let mut step = query::plan(source, select)?.step;
     let mut used = runs::size(&values);
     let found = match subquery.kind {
@@ -358,6 +362,7 @@ fn find(source: &mut Source, subquery: &Subquery<usize>, values: Row) -> Result<
                 match row.pop() {
                     None | Some(Value::Null) => has_null = true,
                     Some(value) => {
+                        let value = number::normalize(&value).into_owned();
                         let size = runs::size(std::slice::from_ref(&value));
                         if found.insert(value) {
                             used += size;

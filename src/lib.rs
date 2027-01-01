@@ -35,6 +35,7 @@ mod interrupt;
 mod join;
 mod lookup;
 mod nested;
+mod number;
 mod order;
 mod prepared;
 mod query;

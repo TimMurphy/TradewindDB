@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use crate::error::{Error, Result};
 use crate::expr;
 use crate::nested;
+use crate::number;
 use crate::query::{Plan, Row, Source};
 use crate::runs::{Parts, Run, size};
 use crate::sql::ast::{Aggregate, Expr, Summary};
@@ -236,6 +237,9 @@ struct Total {
     /// Is wider than the result, so that the order of the values doesn't decide
     /// whether they fit.
     sum: i128,
+    /// The sum of values of type `REAL`, if they are of that type. It fails if it
+    /// is ever too large, for which the order of the values can matter.
+    real: Option<f64>,
     /// The smallest or largest value, if that is wanted.
     extreme: Option<(Ordering, Value)>,
 }
@@ -245,6 +249,7 @@ impl Total {
         Total {
             count: 0,
             sum: 0,
+            real: None,
             extreme: match aggregate.function {
                 Summary::Min => Some((Ordering::Less, Value::Null)),
                 Summary::Max => Some((Ordering::Greater, Value::Null)),
@@ -259,8 +264,10 @@ impl Total {
             return 0;
         }
         self.count += 1;
-        if let Value::Integer(number) = value {
-            self.sum += i128::from(number);
+        match value {
+            Value::Integer(number) => self.sum += i128::from(number),
+            Value::Real(number) => *self.real.get_or_insert(0.0) += number,
+            _ => {}
         }
         if let Some((wanted, extreme)) = &mut self.extreme
             && (*extreme == Value::Null || value.sort_cmp(extreme) == *wanted)
@@ -281,6 +288,7 @@ impl Total {
             (Summary::Count, _) => Value::Integer(self.count),
             (_, Some((_, extreme))) => extreme,
             _ if self.count == 0 => Value::Null,
+            _ if let Some(sum) = self.real => number::real(sum, || "a SUM".into())?,
             _ => Value::Integer(i64::try_from(self.sum).map_err(|_| {
                 Error::Arithmetic(format!("a SUM of {} is out of range", self.sum))
             })?),

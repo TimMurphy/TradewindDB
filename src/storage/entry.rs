@@ -6,6 +6,9 @@
 //!
 //! - An integer is 8 bytes, the highest first, with the sign bit flipped so that
 //!   negative ones come before the others.
+//! - A real number is its 8 bytes, the highest first, with the sign bit flipped.
+//!   If it is negative, all other bits are flipped too, because a larger exponent
+//!   makes it less.
 //! - Text is its UTF-8 bytes, which are in the order of the code points, and two
 //!   zeros to mark the end. A zero in the text itself is followed by 255.
 //! - The rest has no content.
@@ -24,6 +27,7 @@ const INTEGER: u8 = 1;
 const TEXT: u8 = 2;
 const FALSE: u8 = 3;
 const TRUE: u8 = 4;
+const REAL: u8 = 5;
 
 /// The part of a key that stands for these values, which may be only those of
 /// the first columns of an index. Keys with these values start with it.
@@ -35,6 +39,15 @@ pub fn encode(values: &[Value]) -> Vec<u8> {
             Value::Integer(i) => {
                 bytes.push(INTEGER);
                 bytes.extend((i ^ i64::MIN).to_be_bytes());
+            }
+            Value::Real(r) => {
+                bytes.push(REAL);
+                let bits = (r + 0.0).to_bits();
+                let flipped = match r.is_sign_negative() && *r != 0.0 {
+                    true => !bits,
+                    false => bits ^ 1 << 63,
+                };
+                bytes.extend(flipped.to_be_bytes());
             }
             Value::Text(s) => {
                 bytes.push(TEXT);
@@ -118,6 +131,14 @@ mod tests {
         values
     }
 
+    fn reals() -> Vec<Value> {
+        let positive = [0.0, 5e-324, 1e-300, 0.5, 1.0, 1.5, 2.0, 1e300, f64::MAX];
+        let all = positive.iter().flat_map(|real| [-real, *real]);
+        let mut values = vec![Value::Null];
+        values.extend(all.map(Value::Real));
+        values
+    }
+
     fn texts() -> Vec<Value> {
         let texts = [
             "",
@@ -144,7 +165,7 @@ mod tests {
     #[test]
     fn keys_are_in_the_order_of_the_values() {
         let booleans = vec![Value::Null, Value::Boolean(false), Value::Boolean(true)];
-        for kind in [integers(), texts(), booleans] {
+        for kind in [integers(), reals(), texts(), booleans] {
             for a in &kind {
                 for b in &kind {
                     let (a, b) = (std::slice::from_ref(a), std::slice::from_ref(b));

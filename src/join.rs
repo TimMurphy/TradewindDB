@@ -22,6 +22,7 @@ use crate::error::Result;
 use crate::expr::{self, ExprType};
 use crate::lookup;
 use crate::nested;
+use crate::number;
 use crate::order::{all, can_fail};
 use crate::query::{Plan, Read, Row, Source, Step};
 use crate::runs::{self, Run};
@@ -174,7 +175,7 @@ impl Rules {
             if *key == Value::Null {
                 return Ok(None);
             }
-            key.hash(&mut hasher);
+            number::normalize(&key).hash(&mut hasher);
         }
         Ok(Some(hasher.finish()))
     }

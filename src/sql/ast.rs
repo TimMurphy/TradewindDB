@@ -315,6 +315,7 @@ pub enum Expr<C = Name> {
     /// A first operand, and what is done with it, from left to right.
     Calculate(Box<Expr<C>>, Vec<(Operator, Expr<C>)>),
     Call(Function, Vec<Expr<C>>),
+    Cast(Box<Cast<C>>),
     Aggregate(Box<Aggregate<C>>),
     In {
         operand: Box<Expr<C>>,
@@ -341,6 +342,16 @@ pub enum Expr<C = Name> {
         otherwise: Option<Box<Expr<C>>>,
     },
     Subquery(Box<Subquery<C>>),
+}
+
+/// A value that is converted to another type.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Cast<C = Name> {
+    pub operand: Expr<C>,
+    pub data_type: DataType,
+    /// Whether the statement asks for this. Otherwise, the value has to fit the
+    /// type as it is.
+    pub is_explicit: bool,
 }
 
 /// A query in an expression.
@@ -389,6 +400,7 @@ impl<C> Expr<C> {
                 terms.iter().for_each(visit);
             }
             Expr::Aggregate(aggregate) => aggregate.operand.iter().for_each(visit),
+            Expr::Cast(cast) => visit(&cast.operand),
             Expr::Calculate(first, rest) => {
                 visit(first);
                 rest.iter().for_each(|(_, operand)| visit(operand));
@@ -527,6 +539,7 @@ fn map_subquery<C, D>(subquery: Subquery<C>, map: Map<C, D>) -> Result<Expr<D>> 
 fn map_others<C, D>(expr: Expr<C>, map: Map<C, D>) -> Result<Expr<D>> {
     Ok(match expr {
         Expr::Aggregate(aggregate) => map_aggregate(*aggregate, map)?,
+        Expr::Cast(cast) => map_cast(*cast, map)?,
         Expr::Subquery(subquery) => map_subquery(*subquery, map)?,
         Expr::In {
             operand,
@@ -577,6 +590,14 @@ fn map_aggregate<C, D>(aggregate: Aggregate<C>, map: Map<C, D>) -> Result<Expr<D
         function: aggregate.function,
         distinct: aggregate.distinct,
         operand: aggregate.operand.map(map).transpose()?,
+    })))
+}
+
+fn map_cast<C, D>(cast: Cast<C>, map: Map<C, D>) -> Result<Expr<D>> {
+    Ok(Expr::Cast(Box::new(Cast {
+        operand: map(cast.operand)?,
+        data_type: cast.data_type,
+        is_explicit: cast.is_explicit,
     })))
 }
 

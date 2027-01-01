@@ -868,6 +868,25 @@ fn meets<E: Borrow<Expr<usize>>>(
     })
 }
 
+/// Converts the values of a query to types that they can be used for.
+pub fn widen(step: Box<dyn Step>, types: &[ExprType], wanted: &[ExprType]) -> Box<dyn Step> {
+    let is_same = |(actual, wanted): (&ExprType, &ExprType)| actual.is_none() || actual == wanted;
+    if types.iter().zip(wanted).all(is_same) {
+        return step;
+    }
+    let columns = types.iter().zip(wanted).enumerate();
+    let exprs = columns.map(|(place, (actual, wanted))| match wanted {
+        Some(wanted) if !is_same((actual, &Some(*wanted))) => {
+            expr::widen(Expr::Column(place), *wanted)
+        }
+        _ => Expr::Column(place),
+    });
+    Box::new(Calculate {
+        exprs: exprs.collect(),
+        input: step,
+    })
+}
+
 /// Makes a row out of expressions.
 struct Calculate {
     input: Box<dyn Step>,

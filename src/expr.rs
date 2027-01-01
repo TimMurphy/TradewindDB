@@ -4,8 +4,9 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 
 use crate::error::{Error, Result};
+use crate::number;
 use crate::sql::ast::{
-    Aggregate, CompareOp, Expr, Function, Kind, Name, Operator, Subquery, Summary,
+    Aggregate, Cast, CompareOp, Expr, Function, Kind, Name, Operator, Subquery, Summary,
 };
 use crate::value::{DataType, Value};
 
@@ -65,7 +66,7 @@ pub fn bind_with_aggregates(expr: Expr, resolve: &Resolve) -> Result<(Expr<usize
     // The types of the operands, or of the column if it is one.
     let mut types = Vec::new();
     let mut column_type = None;
-    let bound = expr.map_children(
+    let mut bound = expr.map_children(
         &mut |name| {
             let (index, data_type) = resolve(&name)?;
             column_type = Some(data_type);
@@ -81,7 +82,49 @@ pub fn bind_with_aggregates(expr: Expr, resolve: &Resolve) -> Result<(Expr<usize
         Some(data_type) => data_type,
         None => type_of(&bound, &types)?,
     };
+    convert_results(&mut bound, &types, data_type);
     Ok((bound, data_type))
+}
+
+/// Gives all results of `CASE` and `COALESCE` the same type. `types` has those of
+/// the operands.
+fn convert_results(expr: &mut Expr<usize>, types: &[ExprType], common: ExprType) {
+    let Some(common) = common else {
+        return;
+    };
+    // Each with the place of its type.
+    let results: Vec<(usize, &mut Expr<usize>)> = match expr {
+        Expr::Call(Function::Coalesce, arguments) => arguments.iter_mut().enumerate().collect(),
+        Expr::Case {
+            operand,
+            branches,
+            otherwise,
+        } => {
+            let first = usize::from(operand.is_some());
+            let last = first + 2 * branches.len();
+            let results = branches.iter_mut().enumerate();
+            let results = results.map(|(number, (_, result))| (first + 2 * number + 1, result));
+            results
+                .chain(otherwise.as_deref_mut().map(|result| (last, result)))
+                .collect()
+        }
+        _ => return,
+    };
+    for (place, result) in results {
+        if types[place].is_some_and(|data_type| data_type != common) {
+            let operand = std::mem::replace(result, Expr::Literal(Value::Null));
+            *result = widen(operand, common);
+        }
+    }
+}
+
+/// Converts the value of an expression to a type that it can be used for.
+pub fn widen(operand: Expr<usize>, data_type: DataType) -> Expr<usize> {
+    Expr::Cast(Box::new(Cast {
+        operand,
+        data_type,
+        is_explicit: false,
+    }))
 }
 
 /// The type of an expression that isn't a column, whose direct operands have
@@ -102,8 +145,8 @@ fn type_of(expr: &Expr<usize>, types: &[ExprType]) -> Result<ExprType> {
         Expr::Parameter(_) => unreachable!("values have taken their place"),
         Expr::Column(_) => unreachable!("only the table knows its type"),
         Expr::Negate(_) => {
-            all(types, DataType::Integer, "'-'")?;
-            Some(DataType::Integer)
+            check_number(types[0], "'-'")?;
+            types[0].or(Some(DataType::Integer))
         }
         Expr::Not(_) => {
             all(types, DataType::Boolean, "NOT")?;
@@ -124,16 +167,23 @@ fn type_of(expr: &Expr<usize>, types: &[ExprType]) -> Result<ExprType> {
         }
         Expr::Calculate(_, rest) => {
             // All of a chain is either text or numbers, by how it is parsed.
-            let data_type = match rest[0].0 {
-                Operator::Concat => DataType::Text,
-                _ => DataType::Integer,
+            let is_text = rest[0].0 == Operator::Concat;
+            let mut result = match is_text {
+                true => DataType::Text,
+                false => DataType::Integer,
             };
             // The first operand belongs to the first operator too.
             let operators = rest[..1].iter().chain(rest).map(|(operator, _)| *operator);
             for (operator, operand_type) in operators.zip(types) {
-                check_type(*operand_type, data_type, &format!("'{}'", symbol(operator)))?;
+                let user = format!("'{}'", symbol(operator));
+                match is_text {
+                    true => check_type(*operand_type, DataType::Text, &user)?,
+                    false => check_number(*operand_type, &user)?,
+                }
+                let common = operand_type.and_then(|other| number::common(result, other));
+                result = common.unwrap_or(result);
             }
-            Some(data_type)
+            Some(result)
         }
         Expr::Subquery(subquery) => match subquery.kind {
             Kind::Exists => boolean,
@@ -143,6 +193,17 @@ fn type_of(expr: &Expr<usize>, types: &[ExprType]) -> Result<ExprType> {
                 boolean
             }
         },
+        Expr::Cast(cast) => {
+            if let Some(from) = types[0]
+                && !number::can_cast(from, cast.data_type)
+            {
+                return Err(Error::Type(format!(
+                    "{from} can't be converted to {}",
+                    cast.data_type
+                )));
+            }
+            Some(cast.data_type)
+        }
         Expr::Call(function, _) => type_of_call(*function, types)?,
         Expr::Aggregate(aggregate) => type_of_aggregate(aggregate, types)?,
         Expr::Like { escape, .. } => {
@@ -183,8 +244,8 @@ fn type_of_aggregate(aggregate: &Aggregate<usize>, types: &[ExprType]) -> Result
     Ok(match aggregate.function {
         Summary::Count => Some(DataType::Integer),
         Summary::Sum => {
-            check_type(types[0], DataType::Integer, name)?;
-            Some(DataType::Integer)
+            check_number(types[0], name)?;
+            types[0].or(Some(DataType::Integer))
         }
         Summary::Min | Summary::Max => types[0],
     })
@@ -212,8 +273,8 @@ fn type_of_call(function: Function, types: &[ExprType]) -> Result<ExprType> {
             common
         }
         Function::Abs => {
-            check_type(types[0], DataType::Integer, name)?;
-            Some(DataType::Integer)
+            check_number(types[0], name)?;
+            types[0].or(Some(DataType::Integer))
         }
         Function::Length => {
             check_type(types[0], DataType::Text, name)?;
@@ -242,35 +303,45 @@ pub fn bind_as(
     Ok(expr)
 }
 
+fn check_number(actual: ExprType, user: &str) -> Result<()> {
+    match actual {
+        Some(actual) if !number::is_number(actual) => Err(Error::Type(format!(
+            "{user} needs a number, but was given {actual}"
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// Checks that a value can be used for a type, maybe after [`number::widen`].
 pub fn check_type(actual: ExprType, expected: DataType, user: &str) -> Result<()> {
     match actual {
-        Some(actual) if actual != expected => Err(Error::Type(format!(
-            "{user} needs {expected}, but was given {actual}"
-        ))),
+        Some(actual) if number::common(actual, expected) != Some(expected) => Err(Error::Type(
+            format!("{user} needs {expected}, but was given {actual}"),
+        )),
         _ => Ok(()),
     }
 }
 
 pub fn check_comparable(left: ExprType, right: ExprType) -> Result<()> {
     match (left, right) {
-        (Some(left), Some(right)) if left != right => Err(Error::Type(format!(
-            "{left} can't be compared with {right}"
-        ))),
+        (Some(left), Some(right)) if number::common(left, right).is_none() => Err(Error::Type(
+            format!("{left} can't be compared with {right}"),
+        )),
         _ => Ok(()),
     }
 }
 
 /// Adds another type to what the results of `what` have in common.
 fn unify(common: &mut ExprType, other: ExprType, what: &str) -> Result<()> {
-    match (*common, other) {
-        (Some(common), Some(other)) if common != other => Err(Error::Type(format!(
-            "the results of {what} are of different types, {common} and {other}"
-        ))),
-        _ => {
-            *common = common.or(other);
-            Ok(())
-        }
-    }
+    *common = match (*common, other) {
+        (Some(first), Some(other)) => Some(number::common(first, other).ok_or_else(|| {
+            Error::Type(format!(
+                "the results of {what} are of different types, {first} and {other}"
+            ))
+        })?),
+        (common, other) => common.or(other),
+    };
+    Ok(())
 }
 
 /// Whether an expression has the same value for every row, and can be evaluated
@@ -318,6 +389,7 @@ pub fn value<'a>(
             runner,
         ),
         Expr::Negate(operand) => negate(operand, row, runner).map(Cow::Owned),
+        Expr::Cast(cast) => convert(cast, row, runner).map(Cow::Owned),
         Expr::Subquery(subquery) => runner.run(subquery, row).map(Cow::Owned),
         _ => truth_value(expr, row, runner),
     }
@@ -365,8 +437,17 @@ fn negate(operand: &Expr<usize>, row: &[Value], runner: &mut dyn Runner) -> Resu
             let negated = i.checked_neg();
             Value::Integer(negated.ok_or_else(|| out_of_range(format_args!("-({i})")))?)
         }
+        Value::Real(r) => Value::Real(0.0 - r),
         _ => Value::Null,
     })
+}
+
+fn convert(cast: &Cast<usize>, row: &[Value], runner: &mut dyn Runner) -> Result<Value> {
+    let value = evaluate(&cast.operand, row, runner)?;
+    match cast.is_explicit {
+        true => number::cast(value, cast.data_type),
+        false => number::widen(value, cast.data_type),
+    }
 }
 
 fn is_null(operand: &Expr<usize>, row: &[Value], runner: &mut dyn Runner) -> Result<Option<bool>> {
@@ -531,6 +612,14 @@ fn calculate(operator: Operator, left: Cow<Value>, right: &Value) -> Result<Valu
             text.push_str(b);
             return Ok(Value::Text(text));
         }
+        (Value::Real(a), Value::Real(b)) => return calculate_real(operator, *a, *b),
+        (Value::Integer(_), Value::Real(b)) => {
+            let a = to_real(&left)?;
+            return calculate_real(operator, a, *b);
+        }
+        (Value::Real(a), Value::Integer(_)) => {
+            return calculate_real(operator, *a, to_real(right)?);
+        }
         _ => return Ok(Value::Null),
     };
     let result = match operator {
@@ -549,6 +638,28 @@ fn calculate(operator: Operator, left: Cow<Value>, right: &Value) -> Result<Valu
     let result =
         result.ok_or_else(|| out_of_range(format_args!("{a} {} {b}", symbol(operator))))?;
     Ok(Value::Integer(result))
+}
+
+fn to_real(integer: &Value) -> Result<f64> {
+    match number::widen(integer.clone(), DataType::Real)? {
+        Value::Real(real) => Ok(real),
+        _ => unreachable!("this is an integer"),
+    }
+}
+
+fn calculate_real(operator: Operator, a: f64, b: f64) -> Result<Value> {
+    let result = match operator {
+        Operator::Add => a + b,
+        Operator::Subtract => a - b,
+        Operator::Multiply => a * b,
+        Operator::Divide | Operator::Remainder if b == 0.0 => {
+            return Err(Error::Arithmetic(format!("{a:?} can't be divided by zero")));
+        }
+        Operator::Divide => a / b,
+        Operator::Remainder => a % b,
+        Operator::Concat => unreachable!("this is for texts"),
+    };
+    number::real(result, || format!("{a:?} {} {b:?}", symbol(operator)))
 }
 
 /// Calls any function but `COALESCE`. All of these give `NULL` for a `NULL`.
@@ -572,6 +683,7 @@ fn apply(function: Function, arguments: &[Cow<Value>]) -> Result<Value> {
             i.checked_abs()
                 .ok_or_else(|| out_of_range(format_args!("ABS({i})")))?,
         ),
+        (Function::Abs, [Value::Real(r)]) => Value::Real(r.abs()),
         (Function::Length, [Value::Text(text)]) => Value::Integer(text.chars().count() as i64),
         (Function::Lower, [Value::Text(text)]) => Value::Text(text.to_ascii_lowercase()),
         (Function::Upper, [Value::Text(text)]) => Value::Text(text.to_ascii_uppercase()),
