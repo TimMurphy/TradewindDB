@@ -25,15 +25,24 @@ pub enum Statement {
         name: String,
         columns: Vec<Column>,
         keys: Vec<UniqueKey>,
+        /// Whether to do nothing if there is one.
+        if_missing: bool,
+    },
+    DropTable {
+        name: String,
+        /// Whether to do nothing if there is none.
+        if_exists: bool,
     },
     CreateIndex {
         name: String,
         table: String,
         columns: Vec<String>,
         unique: bool,
+        if_missing: bool,
     },
     DropIndex {
         name: String,
+        if_exists: bool,
     },
     Insert {
         table: String,

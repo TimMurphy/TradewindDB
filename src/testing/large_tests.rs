@@ -272,10 +272,10 @@ fn a_table_with_the_longest_name_can_have_large_values() {
     let disk = SimDisk::new();
     let mut db = Database::open_on(Box::new(disk.clone())).unwrap();
     assert!(
-        db.execute(&format!("CREATE TABLE {} (a TEXT)", "n".repeat(987)))
+        db.execute(&format!("CREATE TABLE {} (a TEXT)", "n".repeat(978)))
             .is_err()
     );
-    let name = "n".repeat(986);
+    let name = "n".repeat(977);
     db.execute(&format!("CREATE TABLE {name} (a TEXT)"))
         .unwrap();
     let long = Value::from(Random::new(1).noise(3000));

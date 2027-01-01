@@ -496,7 +496,7 @@ impl Lookup {
             }
             let size = match self.size {
                 Some(size) => size,
-                None => *self.size.insert(changes::estimate_rows(source, table.id)?),
+                None => *self.size.insert(changes::estimate_rows(source, table)?),
             };
             if self.is_slow(size, rules) {
                 return Ok(None);

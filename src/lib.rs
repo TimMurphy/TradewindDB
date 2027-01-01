@@ -731,13 +731,17 @@ impl Database {
             return Ok(());
         }
         self.pager.start_writing()?;
-        let is_current = self.catalog.is_current(&self.pager);
-        self.catalog.apply(&mut self.pager)?;
-        // This also has what was just applied.
-        let newest = match is_current {
+        let mut newest = match self.catalog.is_current(&self.pager) {
             true => None,
             false => Some(Catalog::load(&mut self.pager)?),
         };
+        if self.catalog.has_changes() {
+            self.catalog.apply(&mut self.pager, newest.as_ref())?;
+            if newest.is_some() {
+                // This also has what was just applied.
+                newest = Some(Catalog::load(&mut self.pager)?);
+            }
+        }
         let version = self.pager.schema_version();
         // If this makes an index fail, the version changes once more, and the
         // next transaction reads the catalog again.

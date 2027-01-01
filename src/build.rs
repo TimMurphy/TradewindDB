@@ -9,7 +9,6 @@
 use std::time::Duration;
 
 use crate::catalog::{self, Build, Index, Table};
-use crate::changes::TableId;
 use crate::error::{Error, Result};
 use crate::storage::btree::{self, Cursor};
 use crate::storage::large::Values;
@@ -68,7 +67,7 @@ fn add_rows(
         Build::Failed => return Ok(Ok(Build::Failed)),
         Build::Finished => return Err(Error::corrupt("an index was finished by somebody else")),
     };
-    let (TableId::Stored(root), Some(first)) = (table.id, last.checked_add(1)) else {
+    let Some(first) = last.checked_add(1) else {
         return Ok(Ok(Build::Finished));
     };
     let columns = table.columns_in([&index.columns[..]].into_iter());
@@ -76,7 +75,7 @@ fn add_rows(
         root: table.values,
         pending: None,
     };
-    let mut cursor = Cursor::at(pager, root, &first)?;
+    let mut cursor = Cursor::at(pager, table.root, &first)?;
     for _ in 0..rows {
         let Some((id, row)) = cursor.next(pager)? else {
             return Ok(Ok(Build::Finished));

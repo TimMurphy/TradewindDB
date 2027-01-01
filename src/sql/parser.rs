@@ -322,9 +322,17 @@ impl<'a> Parser<'a> {
                 Err(self.expected("TABLE or INDEX"))
             }
         } else if self.accept_word("drop") {
-            self.expect_word("index")?;
-            let name = self.identifier("an index name")?;
-            Ok(Statement::DropIndex { name })
+            if self.accept_word("table") {
+                let if_exists = self.if_exists()?;
+                let name = self.identifier("a table name")?;
+                Ok(Statement::DropTable { name, if_exists })
+            } else if self.accept_word("index") {
+                let if_exists = self.if_exists()?;
+                let name = self.identifier("an index name")?;
+                Ok(Statement::DropIndex { name, if_exists })
+            } else {
+                Err(self.expected("TABLE or INDEX"))
+            }
         } else if self.is_word(&["with"]) {
             self.named_queries()?;
             if !self.is_query_or_change() {
@@ -361,7 +369,34 @@ impl<'a> Parser<'a> {
         *self.peek() == Token::LeftParen || self.is_word(&["select", "insert", "update", "delete"])
     }
 
+    /// Whether the token after the current one is this word.
+    fn next_is_word(&self, word: &str) -> bool {
+        matches!(self.tokens.get(self.pos + 1), Some((Token::Word(w), _)) if w == word)
+    }
+
+    /// Parses `IF EXISTS`, if it is there. A name can also be `if`.
+    fn if_exists(&mut self) -> Result<bool> {
+        let found = self.is_word(&["if"]) && self.next_is_word("exists");
+        if found {
+            self.advance();
+            self.advance();
+        }
+        Ok(found)
+    }
+
+    /// Parses `IF NOT EXISTS`, if it is there.
+    fn if_missing(&mut self) -> Result<bool> {
+        let found = self.is_word(&["if"]) && self.next_is_word("not");
+        if found {
+            self.advance();
+            self.advance();
+            self.expect_word("exists")?;
+        }
+        Ok(found)
+    }
+
     fn create_index(&mut self, unique: bool) -> Result<Statement> {
+        let if_missing = self.if_missing()?;
         let name = self.identifier("an index name")?;
         self.expect_word("on")?;
         let table = self.identifier("a table name")?;
@@ -371,16 +406,18 @@ impl<'a> Parser<'a> {
             table,
             columns,
             unique,
+            if_missing,
         })
     }
 
     fn create_table(&mut self) -> Result<Statement> {
+        let if_missing = self.if_missing()?;
         let name = self.identifier("a table name")?;
         let (mut columns, mut keys) = (Vec::new(), Vec::new());
         self.parenthesized_list(|p| {
             // These words can also be names of columns, but then a type follows.
             let next = p.tokens.get(p.pos + 1).map(|(token, _)| token);
-            let primary = matches!(next, Some(Token::Word(w)) if w == "key");
+            let primary = p.next_is_word("key");
             let is_key = match p.peek() {
                 Token::Word(w) if w == "primary" => primary,
                 Token::Word(w) if w == "unique" => next == Some(&Token::LeftParen),
@@ -402,6 +439,7 @@ impl<'a> Parser<'a> {
             name,
             columns,
             keys,
+            if_missing,
         })
     }
 
@@ -1479,8 +1517,55 @@ mod tests {
                     column("ok", DataType::Boolean, false),
                 ],
                 keys: vec![],
+                if_missing: false,
             }
         );
+    }
+
+    #[test]
+    fn if_it_exists() {
+        for (sql, expected) in [
+            ("DROP TABLE t", false),
+            ("DROP TABLE IF EXISTS t", true),
+            ("DROP TABLE if", false),
+            ("DROP TABLE IF EXISTS if", true),
+        ] {
+            let Statement::DropTable { name, if_exists } = parse(sql).unwrap() else {
+                panic!("{sql}");
+            };
+            assert_eq!((if_exists, sql.ends_with(&name)), (expected, true), "{sql}");
+        }
+        for (sql, expected) in [
+            ("CREATE TABLE IF NOT EXISTS t (a INTEGER)", true),
+            ("CREATE TABLE if (a INTEGER)", false),
+        ] {
+            let Statement::CreateTable { if_missing, .. } = parse(sql).unwrap() else {
+                panic!("{sql}");
+            };
+            assert_eq!(if_missing, expected);
+        }
+        for (sql, expected) in [
+            ("CREATE UNIQUE INDEX IF NOT EXISTS i ON t (a)", true),
+            ("CREATE INDEX if ON t (a)", false),
+        ] {
+            let Statement::CreateIndex { if_missing, .. } = parse(sql).unwrap() else {
+                panic!("{sql}");
+            };
+            assert_eq!(if_missing, expected);
+        }
+        parse("DROP INDEX IF EXISTS i").unwrap();
+        for (sql, expected) in [
+            (
+                "DROP TABLE IF NOT EXISTS t",
+                "expected the end of the statement, found 'not'",
+            ),
+            (
+                "CREATE TABLE IF NOT t (a INTEGER)",
+                "expected EXISTS, found 't'",
+            ),
+        ] {
+            assert_eq!(error(sql).0, expected);
+        }
     }
 
     #[test]
@@ -1554,10 +1639,14 @@ mod tests {
                 table: "t".into(),
                 columns: vec!["a".into(), "b".into()],
                 unique,
+                if_missing: false,
             };
             assert_eq!(parse(sql).unwrap(), expected);
         }
-        let expected = Statement::DropIndex { name: "i".into() };
+        let expected = Statement::DropIndex {
+            name: "i".into(),
+            if_exists: false,
+        };
         assert_eq!(parse("DROP INDEX i").unwrap(), expected);
         // These words can still be names.
         parse("CREATE INDEX index ON on (drop)").unwrap();
@@ -1565,7 +1654,7 @@ mod tests {
             ("CREATE i", "expected TABLE or INDEX, found 'i'"),
             ("CREATE UNIQUE TABLE t", "expected INDEX, found 'table'"),
             ("CREATE INDEX i (a)", "expected ON, found '('"),
-            ("DROP TABLE t", "expected INDEX, found 'table'"),
+            ("DROP t", "expected TABLE or INDEX, found 't'"),
         ] {
             assert_eq!(error(sql).0, expected);
         }

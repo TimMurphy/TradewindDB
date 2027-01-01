@@ -444,6 +444,7 @@ fn print(output: &mut impl Write, result: &QueryResult) -> io::Result<()> {
         QueryResult::Committed => writeln!(output, "Transaction committed."),
         QueryResult::RolledBack => writeln!(output, "Transaction rolled back."),
         QueryResult::Created => writeln!(output, "Table created."),
+        QueryResult::Dropped => writeln!(output, "Table dropped."),
         QueryResult::IndexCreated => writeln!(output, "Index created."),
         QueryResult::IndexDropped => writeln!(output, "Index dropped."),
         QueryResult::Inserted(count) => writeln!(output, "Inserted {}.", plural(*count)),

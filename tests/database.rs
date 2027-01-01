@@ -756,6 +756,72 @@ fn indexes_can_be_created_and_dropped() {
 }
 
 #[test]
+fn tables_can_be_dropped() {
+    let file = TempFile::new("drop-table");
+    let mut db = sample(&file);
+    db.execute("CREATE INDEX names ON t (name)").unwrap();
+    let missing = |db: &mut Database, sql: &str| match db.execute(sql) {
+        Err(Error::Semantic(reason)) => assert!(reason.contains("there is no"), "{reason}"),
+        other => panic!("{sql}: {other:?}"),
+    };
+    assert_eq!(db.execute("DROP TABLE t").unwrap(), QueryResult::Dropped);
+    missing(&mut db, "SELECT * FROM t");
+    missing(&mut db, "DROP TABLE t");
+    missing(&mut db, "DROP INDEX names");
+
+    let create = "CREATE TABLE IF NOT EXISTS t (a INTEGER PRIMARY KEY)";
+    for _ in 0..2 {
+        assert_eq!(db.execute(create).unwrap(), QueryResult::Created);
+        let sql = "CREATE INDEX IF NOT EXISTS names ON t (a)";
+        assert_eq!(db.execute(sql).unwrap(), QueryResult::IndexCreated);
+    }
+    db.execute("INSERT INTO t VALUES (1), (2)").unwrap();
+    db.close().unwrap();
+
+    let mut db = file.open();
+    for sql in [
+        "BEGIN",
+        "INSERT INTO t VALUES (3)",
+        "DROP TABLE t",
+        "CREATE TABLE t (b TEXT UNIQUE)",
+        "INSERT INTO t VALUES ('x')",
+        "DROP TABLE t",
+        "CREATE TABLE t (b TEXT UNIQUE)",
+        "INSERT INTO t VALUES ('y')",
+        "CREATE TABLE u (a INTEGER)",
+        "INSERT INTO u VALUES (1)",
+        "DROP TABLE u",
+    ] {
+        db.execute(sql).unwrap();
+    }
+    assert_eq!(rows(&mut db, "SELECT * FROM t"), [[text("y")]]);
+    missing(&mut db, "SELECT * FROM u");
+    db.execute("ROLLBACK").unwrap();
+    assert_eq!(rows(&mut db, "SELECT * FROM t"), [[int(1)], [int(2)]]);
+    db.execute("DROP INDEX names").unwrap();
+
+    for sql in [
+        "BEGIN",
+        "DROP TABLE t",
+        "CREATE TABLE t (b TEXT UNIQUE)",
+        "INSERT INTO t VALUES ('y')",
+        "COMMIT",
+    ] {
+        db.execute(sql).unwrap();
+    }
+    db.close().unwrap();
+    let mut db = file.open();
+    assert_eq!(rows(&mut db, "SELECT * FROM t"), [[text("y")]]);
+    for _ in 0..2 {
+        let dropped = db.execute("DROP TABLE IF EXISTS t").unwrap();
+        assert_eq!(dropped, QueryResult::Dropped);
+        let dropped = db.execute("DROP INDEX IF EXISTS i").unwrap();
+        assert_eq!(dropped, QueryResult::IndexDropped);
+    }
+    assert!(db.tables().unwrap().is_empty());
+}
+
+#[test]
 fn only_drop_index_can_be_part_of_a_transaction() {
     let file = TempFile::new("indexes-transaction");
     let mut db = sample(&file);
@@ -3169,7 +3235,7 @@ fn a_file_of_version_5_is_upgraded() {
     db.execute("CREATE TABLE new (id INTEGER PRIMARY KEY)")
         .unwrap();
     drop(db);
-    assert_eq!(std::fs::read(&file).unwrap()[8], 6);
+    assert_eq!(std::fs::read(&file).unwrap()[8], 7);
     let mut db = file.open();
     let sql = "SELECT s.id, s.name FROM ships s JOIN ports p ON p.id = s.port ORDER BY s.id";
     assert_eq!(

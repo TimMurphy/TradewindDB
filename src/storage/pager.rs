@@ -30,10 +30,10 @@ pub type Page = [u8; PAGE_SIZE];
 pub type PageNo = u32;
 
 const MAGIC: &[u8; 8] = b"TRADEWND";
-const VERSION: u32 = 6;
+const VERSION: u32 = 7;
 /// The oldest version that can still be opened. It has zeros in place of the
 /// fields that were added in version 3. Version 4 added the second log,
-/// version 5 indexes, and version 6 large values.
+/// version 5 indexes, version 6 large values, and version 7 numbers for tables.
 const OLDEST_VERSION: u32 = 2;
 
 /// How much memory each step of a query can use before it uses a file.
@@ -478,7 +478,7 @@ impl Pager {
     /// page, until [`Pager::end`]. Waits while any of them have changed one.
     /// Returns the keys that weren't claimed already. These may have been
     /// changed since the snapshot, which the caller has to check.
-    pub fn claim(&mut self, table: PageNo, keys: &[u64]) -> Result<Vec<u64>> {
+    pub fn claim(&mut self, table: u32, keys: &[u64]) -> Result<Vec<u64>> {
         self.claims.claim(
             self.disk.as_mut(),
             table,
@@ -759,7 +759,6 @@ impl Pager {
         }
     }
 
-    #[cfg(test)]
     pub fn page_count(&self) -> u32 {
         self.header.page_count
     }
