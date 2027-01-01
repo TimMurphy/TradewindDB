@@ -6,6 +6,7 @@
 mod crash_tests;
 pub mod interleave;
 mod program_tests;
+mod query_tests;
 mod random;
 pub mod sim_disk;
 mod simulation_tests;
