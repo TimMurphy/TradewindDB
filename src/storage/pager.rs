@@ -21,7 +21,10 @@ pub type Page = [u8; PAGE_SIZE];
 pub type PageNo = u32;
 
 const MAGIC: &[u8; 8] = b"TRADEWND";
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
+/// The oldest version that can still be opened. It has zeros in place of the
+/// fields that were added since.
+const OLDEST_VERSION: u32 = 2;
 
 /// How long the log can get before it is copied to the main file.
 const CHECKPOINT_SIZE: u64 = 4 * 1024 * 1024;
@@ -38,7 +41,8 @@ const HEADER_CHECKSUM: usize = 32;
 ///
 /// Page 0 holds, in order: the magic bytes, then as `u32`s the format
 /// version, the page size, the page count and the catalog's root page, then
-/// an id as a `u64`, and a checksum.
+/// an id as a `u64`, a checksum, and as `u32`s the first free page and the
+/// number of changes to the catalog.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Header {
     page_count: u32,
@@ -47,6 +51,10 @@ struct Header {
     /// Tells apart databases, and versions of one database's main file. It is
     /// random, and every checkpoint changes it.
     id: u64,
+    /// The first in the list of unused pages, or 0 if there are none.
+    first_free: PageNo,
+    /// Changes whenever a table definition does. It wraps around.
+    schema_version: u32,
 }
 
 impl Header {
@@ -63,6 +71,8 @@ impl Header {
             *chunk = field.to_le_bytes();
         }
         page[24..32].copy_from_slice(&self.id.to_le_bytes());
+        page[36..40].copy_from_slice(&self.first_free.to_le_bytes());
+        page[40..44].copy_from_slice(&self.schema_version.to_le_bytes());
         seal(0, &mut page);
         page
     }
@@ -77,7 +87,7 @@ impl Header {
                 "it was made by an early version of TradewindDB, and has to be recreated",
             ));
         }
-        if field(0) != VERSION {
+        if !(OLDEST_VERSION..=VERSION).contains(&field(0)) {
             return Err(Error::corrupt(format!(
                 "format version {} is not supported",
                 field(0)
@@ -96,6 +106,8 @@ impl Header {
             page_count: field(2),
             catalog_root: field(3),
             id: u64::from_le_bytes(id),
+            first_free: read_u32(page, 36),
+            schema_version: read_u32(page, 40),
         };
         if header.catalog_root == 0 || header.catalog_root >= header.page_count {
             return Err(Error::corrupt("the catalog's page number is invalid"));
@@ -175,6 +187,8 @@ impl Pager {
                 page_count: 1,
                 catalog_root: 0,
                 id: random(),
+                first_free: 0,
+                schema_version: 0,
             };
             Wal::open(disk.as_mut(), None)?;
             (header, Wal::new(header.id))
@@ -211,6 +225,16 @@ impl Pager {
     }
 
     #[cfg(test)]
+    pub fn page_count(&self) -> u32 {
+        self.header.page_count
+    }
+
+    #[cfg(test)]
+    pub fn first_free(&self) -> PageNo {
+        self.header.first_free
+    }
+
+    #[cfg(test)]
     pub fn set_checkpoint_size(&mut self, size: u64) {
         self.checkpoint_size = size;
     }
@@ -222,6 +246,11 @@ impl Pager {
 
     pub fn set_catalog_root(&mut self, root: PageNo) {
         self.header.catalog_root = root;
+    }
+
+    /// To be called with every change to a table definition.
+    pub fn schema_changed(&mut self) {
+        self.header.schema_version = self.header.schema_version.wrapping_add(1);
     }
 
     /// Fails if an earlier failure left the files in an unknown state.
@@ -261,14 +290,35 @@ impl Pager {
         Ok(self.dirty.get_mut(&no).expect("the page was just inserted"))
     }
 
-    /// Adds a page of zeros to the database.
+    /// Finds a page to use: a free one, or else a new one at the end of the
+    /// file. It is filled with zeros.
     pub fn allocate(&mut self) -> Result<PageNo> {
-        let no = self.header.page_count;
-        self.header.page_count = no
-            .checked_add(1)
-            .ok_or_else(|| Error::Limit("the database has too many pages".into()))?;
+        let no = if self.header.first_free != 0 {
+            let no = self.header.first_free;
+            let page = self.page(no)?;
+            if node::kind(page)? != node::Kind::Free {
+                return Err(Error::corrupt("a page in use is listed as free"));
+            }
+            self.header.first_free = node::link(page);
+            no
+        } else {
+            let no = self.header.page_count;
+            self.header.page_count = no
+                .checked_add(1)
+                .ok_or_else(|| Error::Limit("the database has too many pages".into()))?;
+            no
+        };
         self.dirty.insert(no, Box::new([0; PAGE_SIZE]));
         Ok(no)
+    }
+
+    /// Makes a page available to [`Pager::allocate`]. Nothing may refer to it
+    /// any more.
+    pub fn free(&mut self, no: PageNo) -> Result<()> {
+        let next = self.header.first_free;
+        node::init(self.page_mut(no)?, node::Kind::Free, next);
+        self.header.first_free = no;
+        Ok(())
     }
 
     /// Makes all changes durable. If this fails, they are forgotten, as by

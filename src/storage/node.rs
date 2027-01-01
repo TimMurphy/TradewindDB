@@ -28,6 +28,8 @@ const CELL_HEADER: usize = 10;
 pub enum Kind {
     Leaf = 1,
     Interior = 2,
+    /// Not part of a tree. The link leads to the next free page.
+    Free = 3,
 }
 
 /// The space a cell takes up, including its slot.
@@ -63,6 +65,7 @@ pub fn kind(page: &Page) -> Result<Kind> {
     match read_u16(page, 0) {
         1 => Ok(Kind::Leaf),
         2 => Ok(Kind::Interior),
+        3 => Ok(Kind::Free),
         _ => Err(damaged()),
     }
 }
@@ -175,4 +178,33 @@ pub fn insert(page: &mut Page, index: usize, key: u64, payload: &[u8]) -> Result
     write_u16(page, 2, count + 1);
     write_u16(page, 4, start);
     Ok(true)
+}
+
+/// Takes out the cell at `index`, moving later ones down. The space it took
+/// joins the free space, so that is always in one piece.
+pub fn remove(page: &mut Page, index: usize) -> Result<()> {
+    let count = count(page)?;
+    let content = read_u16(page, 4);
+    let slots_end = HEADER + count * SLOT;
+    let (_, payload) = locate(page, index)?;
+    let start = payload.start - CELL_HEADER;
+    if content < slots_end || content > start {
+        return Err(damaged());
+    }
+
+    let size = payload.end - start;
+    page.copy_within(content..start, content + size);
+    page[content..content + size].fill(0);
+    let slot = HEADER + index * SLOT;
+    page.copy_within(slot + SLOT..slots_end, slot);
+    write_u16(page, slots_end - SLOT, 0);
+    for at in (HEADER..slots_end - SLOT).step_by(SLOT) {
+        let cell = read_u16(page, at);
+        if cell < start {
+            write_u16(page, at, cell + size);
+        }
+    }
+    write_u16(page, 2, count - 1);
+    write_u16(page, 4, content + size);
+    Ok(())
 }

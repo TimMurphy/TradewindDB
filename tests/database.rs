@@ -151,6 +151,13 @@ fn invalid_statements_are_refused() {
         "INSERT INTO t (id, id) VALUES (1, 1)",
         "INSERT INTO t (missing) VALUES (1)",
         "INSERT INTO t (id) VALUES (id)",
+        "UPDATE missing SET id = 1",
+        "UPDATE t SET missing = 1",
+        "UPDATE t SET id = missing",
+        "UPDATE t SET id = 1, id = 2",
+        "UPDATE t SET id = 1 WHERE missing",
+        "DELETE FROM missing",
+        "DELETE FROM t WHERE missing",
     ] {
         check(sql, |e| matches!(e, Error::Semantic(_)));
     }
@@ -159,6 +166,10 @@ fn invalid_statements_are_refused() {
         "INSERT INTO t VALUES (1, 1, NULL)",
         "INSERT INTO t VALUES (1, NULL, 1)",
         "SELECT * FROM t WHERE id",
+        "UPDATE t SET id = '1'",
+        "UPDATE t SET id = name",
+        "UPDATE t SET id = 1 WHERE id",
+        "DELETE FROM t WHERE id",
         "SELECT * FROM t WHERE id = '1'",
         "SELECT * FROM t WHERE ok = 1",
         "SELECT * FROM t WHERE NOT id",
@@ -170,15 +181,130 @@ fn invalid_statements_are_refused() {
     for sql in [
         "INSERT INTO t VALUES (NULL, NULL, NULL)",
         "INSERT INTO t (name) VALUES ('x')",
+        "UPDATE t SET id = NULL",
     ] {
         check(sql, |e| matches!(e, Error::Constraint(_)));
     }
-    for sql in [&long, "INSERT INTO t (id) VALUES (-(-9223372036854775808))"] {
+    let longer = format!("UPDATE t SET name = '{}' WHERE id = 1", "x".repeat(1000));
+    for sql in [
+        &long,
+        &longer,
+        "INSERT INTO t (id) VALUES (-(-9223372036854775808))",
+    ] {
         check(sql, |e| matches!(e, Error::Limit(_)));
     }
     check("SELEC", |e| matches!(e, Error::Syntax { .. }));
 
     assert_eq!(rows(&mut db, "SELECT * FROM t"), before);
+}
+
+#[test]
+fn update_changes_matching_rows() {
+    let file = TempFile::new("update");
+    let mut db = file.open();
+    db.execute("CREATE TABLE t (a INTEGER, b INTEGER, name TEXT)")
+        .unwrap();
+    db.execute("INSERT INTO t VALUES (1, 10, 'x'), (2, 20, 'y'), (NULL, 30, 'z')")
+        .unwrap();
+    // Every expression sees the row as it was.
+    let result = db.execute("UPDATE t SET a = b, b = a, name = NULL WHERE a > 1");
+    assert_eq!(result.unwrap(), QueryResult::Updated(1));
+    // NULL isn't true, so the third row doesn't match either.
+    let result = db.execute("UPDATE t SET name = 'none' WHERE a = 5");
+    assert_eq!(result.unwrap(), QueryResult::Updated(0));
+    let expected = [
+        [int(1), int(10), text("x")],
+        [int(20), int(2), Value::Null],
+        [Value::Null, int(30), text("z")],
+    ];
+    assert_eq!(rows(&mut db, "SELECT * FROM t"), expected);
+
+    let result = db.execute("UPDATE t SET b = 0");
+    assert_eq!(result.unwrap(), QueryResult::Updated(3));
+    drop(db);
+    let zeros = rows(&mut file.open(), "SELECT b FROM t WHERE b = 0");
+    assert_eq!(zeros.len(), 3);
+}
+
+/// Otherwise a large value would be held in memory once for every row.
+#[test]
+fn an_update_stops_at_the_first_row_that_is_too_large() {
+    let file = TempFile::new("update-size");
+    let mut db = file.open();
+    db.execute("CREATE TABLE t (a INTEGER, name TEXT)").unwrap();
+    // Negating the second row's number is an error too.
+    db.execute("INSERT INTO t VALUES (1, 'x'), (-9223372036854775808, 'y')")
+        .unwrap();
+    let long = "z".repeat(1000);
+    let error = db
+        .execute(&format!("UPDATE t SET a = -a, name = '{long}'"))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("bytes"), "{error}");
+}
+
+#[test]
+fn delete_removes_matching_rows() {
+    let file = TempFile::new("delete");
+    let mut db = sample(&file);
+    let result = db.execute("DELETE FROM t WHERE id = 2");
+    assert_eq!(result.unwrap(), QueryResult::Deleted(1));
+    assert!(rows(&mut db, "SELECT * FROM t WHERE id = 2").is_empty());
+    assert_eq!(rows(&mut db, "SELECT * FROM t").len(), 3);
+    drop(db);
+    let mut db = file.open();
+    let result = db.execute("DELETE FROM t");
+    assert_eq!(result.unwrap(), QueryResult::Deleted(3));
+    assert!(rows(&mut db, "SELECT * FROM t").is_empty());
+    db.execute("INSERT INTO t (id) VALUES (7)").unwrap();
+    assert_eq!(rows(&mut db, "SELECT id FROM t"), [[int(7)]]);
+}
+
+#[test]
+fn updates_and_deletes_can_be_undone() {
+    let file = TempFile::new("undo");
+    let mut db = file.open();
+    db.execute("CREATE TABLE t (id INTEGER NOT NULL, name TEXT)")
+        .unwrap();
+    let values: Vec<_> = (0..2000).map(|i| format!("({i}, 'x')")).collect();
+    db.execute(&format!("INSERT INTO t VALUES {}", values.join(", ")))
+        .unwrap();
+    let before = rows(&mut db, "SELECT * FROM t");
+    let long = "y".repeat(500);
+    for end in ["ROLLBACK", "UPDATE t SET id = NULL"] {
+        db.execute("BEGIN").unwrap();
+        db.execute(&format!("UPDATE t SET name = '{long}'"))
+            .unwrap();
+        assert_eq!(rows(&mut db, "SELECT id FROM t WHERE name = 'x'").len(), 0);
+        db.execute("DELETE FROM t WHERE id > 10").unwrap();
+        assert_eq!(rows(&mut db, "SELECT id FROM t").len(), 11);
+        if db.execute(end).is_err() {
+            db.execute("ROLLBACK").unwrap();
+        }
+        assert!(rows(&mut db, "SELECT * FROM t") == before);
+        drop(db);
+        db = file.open();
+        assert!(rows(&mut db, "SELECT * FROM t") == before);
+    }
+}
+
+#[test]
+fn deleted_space_is_used_again() {
+    let file = TempFile::new("space");
+    let mut db = file.open();
+    db.execute("CREATE TABLE t (id INTEGER, name TEXT)")
+        .unwrap();
+    let values = "(1, 'some text'), ".repeat(5000);
+    let insert = format!("INSERT INTO t VALUES {values} (2, NULL)");
+    let mut size = None;
+    for _ in 0..4 {
+        db.execute(&insert).unwrap();
+        db.close().unwrap();
+        let length = std::fs::metadata(&file).unwrap().len();
+        assert_eq!(*size.get_or_insert(length), length);
+        db = file.open();
+        db.execute("DELETE FROM t").unwrap();
+    }
 }
 
 #[test]

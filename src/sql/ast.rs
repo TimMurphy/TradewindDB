@@ -28,6 +28,16 @@ pub enum Statement {
         table: String,
         filter: Option<Expr>,
     },
+    Update {
+        table: String,
+        /// Columns and their new values.
+        changes: Vec<(String, Expr)>,
+        filter: Option<Expr>,
+    },
+    Delete {
+        table: String,
+        filter: Option<Expr>,
+    },
 }
 
 /// A column definition.

@@ -47,6 +47,8 @@ fn workload() -> Vec<Step> {
         statements.push("COMMIT".into());
         Step::Commit(statements)
     };
+    let sql = |sql: &str| Step::Commit(vec![sql.to_string()]);
+    let long = "y".repeat(950);
     vec![
         create("a"),
         insert("a", 0..1, 10),
@@ -63,6 +65,16 @@ fn workload() -> Vec<Step> {
         insert("a", 15..16, 10),
         insert("a", 16..40, 700),
         transaction(vec![insert("b", 12..13, 10), insert("a", 50..51, 10)]),
+        // Rows that get longer split pages, and pages left empty are reused.
+        sql(&format!(
+            "UPDATE a SET id = -id, name = '{long}' WHERE id > 38"
+        )),
+        sql("DELETE FROM a WHERE id >= 0 AND id < 30"),
+        transaction(vec![
+            sql("DELETE FROM b"),
+            insert("b", 20..36, 900),
+            sql("UPDATE b SET id = 99, name = NULL WHERE id = 25"),
+        ]),
     ]
 }
 
@@ -527,12 +539,39 @@ fn a_log_does_not_apply_to_a_restored_backup() {
     assert_eq!(rows.unwrap().len(), 42);
 }
 
+/// Version 2 differs only in lacking the last fields of the header.
+#[test]
+fn version_2_files_are_upgraded() {
+    let disk = SimDisk::new();
+    let mut db = open(&disk).unwrap();
+    db.execute("CREATE TABLE a (id INTEGER NOT NULL, name TEXT)")
+        .unwrap();
+    db.execute("INSERT INTO a VALUES (1, 'x')").unwrap();
+    db.close().unwrap();
+    let mut main = disk.content(FileId::Main);
+    main[8] = 2;
+    main[36..44].fill(0);
+    seal(0, main.first_chunk_mut().unwrap());
+
+    let disk = SimDisk::with_content(main, Vec::new());
+    let mut db = open(&disk).unwrap();
+    assert_eq!(contents(&mut db), [Some(vec![1]), None]);
+    db.execute("CREATE TABLE b (id INTEGER NOT NULL, name TEXT)")
+        .unwrap();
+    db.close().unwrap();
+    assert_eq!(disk.content(FileId::Main)[8], 3);
+    assert_eq!(
+        contents(&mut open(&disk).unwrap()),
+        [Some(vec![1]), Some(vec![])]
+    );
+}
+
 /// Checksums catch accidental damage, so this makes them right again to get
 /// at the checks behind them.
 #[test]
 fn damage_with_valid_checksums_never_panics() {
     let disk = SimDisk::new();
-    assert_eq!(run(&disk, &workload()), 9);
+    assert_eq!(run(&disk, &workload()), 12);
     let good = disk.content(FileId::Main);
     let pages = good.len() / PAGE_SIZE;
     let mut random = Random::new(5);
@@ -553,6 +592,8 @@ fn damage_with_valid_checksums_never_panics() {
             db.execute("SELECT * FROM a WHERE id = 5")?;
             db.execute("SELECT * FROM b")?;
             db.execute("INSERT INTO a VALUES (1, 'x')")?;
+            db.execute("UPDATE a SET name = 'a longer name' WHERE id < 35")?;
+            db.execute("DELETE FROM b")?;
             db.execute("CREATE TABLE d (a INTEGER)")
         });
         refused += u32::from(outcome.is_err());
