@@ -50,13 +50,14 @@ Any number of programs can have a database open at once. So can threads of one p
 - A transaction that changes a row waits while another open transaction has changed it, for up to 10 seconds. `Database::set_wait_limit` changes that. After it, the error is `Error::Timeout`.
 - If a row has been changed and committed by another since the `BEGIN`, changing it fails with `Error::Conflict`. So does one of the transactions that wait for each other in a circle. Use `ROLLBACK`, and run the whole transaction again.
 - A statement outside a transaction is run again automatically, so it doesn't fail with `Error::Conflict`.
-- Conflicts are only about changing the same row. If a transaction decides something by reading rows that it doesn't change, others may change those meanwhile.
+- The same goes for two transactions that insert, change or delete rows with the same value in a `PRIMARY KEY` or `UNIQUE`. If the first is committed, the second fails with `Error::Conflict`, and with `Error::Constraint` if it is run again and the value is taken.
+- Conflicts are only about changing the same row or key. If a transaction decides something by reading rows that it doesn't change, others may change those meanwhile.
 
 Each open `Database` uses about a dozen files, which counts towards the system's limit for a program. Don't share a database on a network drive, because file locks are unreliable there.
 
 ## Supported SQL
 
-- `CREATE TABLE t (column TYPE [NOT NULL], ...)`, with the types `INTEGER`, `TEXT` and `BOOLEAN`
+- `CREATE TABLE t (column TYPE [NOT NULL] [PRIMARY KEY | UNIQUE], ...)`, with the types `INTEGER`, `TEXT` and `BOOLEAN`. Keys of several columns go after the columns, as `PRIMARY KEY (column, ...)` and `UNIQUE (column, ...)`. They keep duplicates out, but don't make queries faster yet.
 - `INSERT INTO t [(columns)] VALUES (...), (...)`
 - `SELECT * | columns FROM t [WHERE condition]`
 - `UPDATE t SET column = value, ... [WHERE condition]`
@@ -76,7 +77,7 @@ To back up a database, copy it while no program has it open and there are no log
 ## Limits
 
 - It is young software, so keep backups of anything that matters.
-- A row can take up at most 1,000 bytes.
+- A row can take up at most 1,000 bytes, and so can the values of a key.
 - The changes of a transaction are held in memory until it ends.
 - A database file never gets smaller. The space of deleted rows is used again once a whole page is empty, or for changes to rows on the same page.
 - Each commit waits for the disk. Sessions that commit at the same time share that wait, but a single one doesn't get faster.

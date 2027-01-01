@@ -4,6 +4,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::changes::tests::check_indexes;
 use crate::storage::disk::{Disk, FileId, Lock, LockKind};
 use crate::testing::Random;
 use crate::testing::interleave::interleave;
@@ -523,6 +524,141 @@ fn a_table_is_only_created_once() {
     assert!(matches!(result, Err(Error::Conflict(_))), "{result:?}");
 }
 
+/// Whoever needs a key that another transaction has added or removed waits for
+/// it, and then goes by how that ended.
+#[test]
+fn transactions_wait_for_the_same_key() {
+    let start = || {
+        let disk = SimDisk::new();
+        let mut db = session(&disk);
+        db.execute("CREATE TABLE t (n INTEGER PRIMARY KEY)")
+            .unwrap();
+        db.execute("INSERT INTO t VALUES (1)").unwrap();
+        let mut other = session(&disk);
+        other.set_wait_limit(Some(Duration::from_secs(1)));
+        db.execute("BEGIN").unwrap();
+        (db, other)
+    };
+    let insert = |db: &mut Database, n: i64| db.execute(&format!("INSERT INTO t VALUES ({n})"));
+
+    for (change, n) in [("INSERT INTO t VALUES (2)", 2), ("DELETE FROM t", 1)] {
+        let (mut db, mut other) = start();
+        db.execute(change).unwrap();
+        let result = insert(&mut other, n);
+        assert!(matches!(result, Err(Error::Timeout)), "{result:?}");
+        // Other keys are free.
+        insert(&mut other, 3).unwrap();
+        db.execute("COMMIT").unwrap();
+        let result = insert(&mut other, n);
+        assert_eq!(result.is_ok(), n == 1, "{result:?}");
+        check_indexes(&mut other);
+    }
+
+    // What a transaction can't see yet is a conflict. Only after that is it
+    // against the rules.
+    let (mut db, mut other) = start();
+    insert(&mut other, 2).unwrap();
+    assert!(matches!(insert(&mut db, 2), Err(Error::Conflict(_))));
+    db.execute("ROLLBACK").unwrap();
+    db.execute("BEGIN").unwrap();
+    assert!(matches!(insert(&mut db, 2), Err(Error::Constraint(_))));
+    db.execute("ROLLBACK").unwrap();
+
+    // The same if a key that was in use has become free.
+    db.execute("BEGIN").unwrap();
+    other.execute("DELETE FROM t WHERE n = 2").unwrap();
+    assert!(matches!(insert(&mut db, 2), Err(Error::Conflict(_))));
+    db.execute("ROLLBACK").unwrap();
+
+    // Changes that leave the key alone don't claim it.
+    let (mut db, mut other) = start();
+    db.execute("UPDATE t SET n = 1").unwrap();
+    let result = insert(&mut other, 1);
+    assert!(matches!(result, Err(Error::Constraint(_))), "{result:?}");
+}
+
+/// Programs insert, change and delete rows with the same few keys, while some
+/// of them are killed and then the power fails.
+#[test]
+fn keys_stay_unique_when_programs_use_them_at_the_same_time() {
+    let (mut kills, mut inserted, mut refused, mut conflicts) = (0, 0, 0, 0);
+    for seed in 0..300 {
+        let disk = SimDisk::new();
+        let mut db = session(&disk);
+        db.execute("CREATE TABLE t (a INTEGER PRIMARY KEY, b TEXT UNIQUE, c INTEGER)")
+            .unwrap();
+        db.close().unwrap();
+        let mut random = Random::new(seed);
+        for _ in 0..random.below(3) {
+            disk.set_fault(disk.operations() + random.below(1200), Fault::Kill);
+        }
+        let counts = Mutex::new((0, 0, 0));
+        let outcome = interleave(&disk, seed, 4, |index, disk| {
+            let mut random = Random::new(seed * 10 + index as u64);
+            let mut run = || {
+                let mut db = Database::open_on(Box::new(disk.clone()))?;
+                db.pager.set_checkpoint_size(20_000);
+                for _ in 0..8 {
+                    let in_transaction = random.below(2) == 0;
+                    let mut statements = Vec::new();
+                    for _ in 0..if in_transaction { 3 } else { 1 } {
+                        let (a, b) = (random.below(5) + 1, random.below(5));
+                        statements.push(match random.below(5) {
+                            0..=2 => {
+                                format!("INSERT INTO t VALUES ({a}, '{b}', 0), (-{a}, NULL, 0)")
+                            }
+                            3 => format!("UPDATE t SET b = '{b}' WHERE a = {a}"),
+                            _ => format!("DELETE FROM t WHERE a = {a} OR a = -{a}"),
+                        });
+                    }
+                    if in_transaction {
+                        statements.insert(0, "BEGIN".into());
+                        statements.push("COMMIT".into());
+                    }
+                    for sql in &statements {
+                        let result = db.execute(sql);
+                        let failed = result.is_err();
+                        let mut counts = counts.lock().unwrap();
+                        match result {
+                            Ok(QueryResult::Inserted(_)) => counts.0 += 1,
+                            Ok(_) => {}
+                            Err(Error::Constraint(_)) => counts.1 += 1,
+                            Err(Error::Conflict(_)) => {
+                                assert!(in_transaction, "seed {seed}: {sql}");
+                                counts.2 += 1;
+                            }
+                            Err(e) => return Err(e),
+                        }
+                        drop(counts);
+                        if failed && in_transaction {
+                            db.execute("ROLLBACK")?;
+                            break;
+                        }
+                    }
+                }
+                db.close()
+            };
+            if let Err(e) = run() {
+                assert!(disk.killed(), "seed {seed}: {e}");
+            }
+            disk.killed()
+        });
+        assert!(!outcome.deadlock, "seed {seed}");
+        kills += outcome.results.iter().filter(|&&killed| killed).count();
+        let counts = counts.into_inner().unwrap();
+        inserted += counts.0;
+        refused += counts.1;
+        conflicts += counts.2;
+        for survival in [Survival::None, Survival::All, Survival::Writes(seed)] {
+            check_indexes(&mut session(&disk.restart(survival)));
+        }
+    }
+    assert!(
+        kills > 100 && inserted > 1000 && refused > 500 && conflicts > 200,
+        "{kills}, {inserted}, {refused}, {conflicts}"
+    );
+}
+
 /// Programs that keep changing single rows don't keep another from changing
 /// all of them at once.
 #[test]
@@ -685,7 +821,7 @@ fn a_database_that_another_version_has_open_is_refused() {
     let mut state = vec![0; length];
     file.read(FileId::State, 0, &mut state).unwrap();
 
-    assert_eq!(state[..12], *b"TRADEWST\x02\0\0\0");
+    assert_eq!(state[..12], *b"TRADEWST\x03\0\0\0");
     // The first version had its slots where the version number is now.
     let mut without_number = state.clone();
     without_number.drain(8..16);

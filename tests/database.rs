@@ -212,6 +212,89 @@ fn invalid_statements_are_refused() {
 }
 
 #[test]
+fn keys_have_to_be_unique() {
+    let file = TempFile::new("keys");
+    let mut db = file.open();
+    db.execute(
+        "CREATE TABLE ships (id INTEGER PRIMARY KEY, name TEXT UNIQUE, port TEXT, berth INTEGER,
+         UNIQUE (port, berth))",
+    )
+    .unwrap();
+    db.execute("INSERT INTO ships VALUES (1, 'Argo', 'Lisbon', 1), (2, NULL, 'Lisbon', 2)")
+        .unwrap();
+    // NULL is never the same as another NULL.
+    db.execute("INSERT INTO ships VALUES (3, NULL, 'Lisbon', NULL), (4, NULL, 'Lisbon', NULL)")
+        .unwrap();
+    let before = rows(&mut db, "SELECT * FROM ships");
+    drop(db);
+    let mut db = file.open();
+    for (sql, columns) in [
+        ("INSERT INTO ships (id) VALUES (1)", "column 'id'"),
+        ("INSERT INTO ships (id) VALUES (5), (5)", "column 'id'"),
+        (
+            "INSERT INTO ships (id, name) VALUES (5, 'Argo')",
+            "column 'name'",
+        ),
+        (
+            "UPDATE ships SET name = 'Argo' WHERE id = 2",
+            "column 'name'",
+        ),
+        ("UPDATE ships SET name = 'x'", "column 'name'"),
+        ("UPDATE ships SET berth = 1", "columns 'port', 'berth'"),
+    ] {
+        match db.execute(sql) {
+            Err(Error::Constraint(message)) => assert!(message.contains(columns), "{message}"),
+            other => panic!("{sql}: {other:?}"),
+        }
+    }
+    // The columns of a primary key can't be NULL.
+    for sql in [
+        "INSERT INTO ships (name) VALUES ('x')",
+        "UPDATE ships SET id = NULL WHERE id = 1",
+    ] {
+        assert!(
+            matches!(db.execute(sql), Err(Error::Constraint(_))),
+            "{sql}"
+        );
+    }
+    let long = format!(
+        "INSERT INTO ships (id, name) VALUES (5, '{}')",
+        "x".repeat(998)
+    );
+    assert!(matches!(db.execute(&long), Err(Error::Limit(_))));
+    assert_eq!(rows(&mut db, "SELECT * FROM ships"), before);
+
+    db.execute("UPDATE ships SET id = -id").unwrap();
+    db.execute("DELETE FROM ships WHERE name = 'Argo'").unwrap();
+    db.execute("INSERT INTO ships VALUES (1, 'Argo', 'Lisbon', 1)")
+        .unwrap();
+}
+
+#[test]
+fn keys_that_make_no_sense_are_refused() {
+    let file = TempFile::new("bad-keys");
+    let mut db = file.open();
+    for (definition, expected) in [
+        (
+            "a TEXT PRIMARY KEY, b TEXT PRIMARY KEY",
+            "more than one primary key",
+        ),
+        (
+            "a TEXT PRIMARY KEY, PRIMARY KEY (a)",
+            "more than one primary key",
+        ),
+        ("a TEXT, UNIQUE (b)", "has no column 'b'"),
+        ("a TEXT, UNIQUE (a, a)", "listed twice"),
+    ] {
+        match db.execute(&format!("CREATE TABLE t ({definition})")) {
+            Err(Error::Semantic(message)) => assert!(message.contains(expected), "{message}"),
+            other => panic!("{definition}: {other:?}"),
+        }
+    }
+    db.execute("CREATE TABLE t (a TEXT)").unwrap();
+}
+
+#[test]
 fn update_changes_matching_rows() {
     let file = TempFile::new("update");
     let mut db = file.open();

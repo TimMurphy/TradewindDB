@@ -13,8 +13,9 @@ use std::collections::{HashMap, HashSet};
 
 use crate::changes::{self, TableId};
 use crate::error::{Error, Result};
-use crate::sql::ast::Column;
+use crate::sql::ast::{Column, UniqueKey};
 use crate::storage::btree::{self, Cursor};
+use crate::storage::entry;
 use crate::storage::pager::{PageNo, Pager};
 use crate::storage::row;
 use crate::value::{DataType, Value};
@@ -39,16 +40,60 @@ pub struct Index {
     pub built_to: Option<u64>,
 }
 
+impl Index {
+    /// The values of the index's columns in a row.
+    fn values(&self, row: &[Value]) -> Result<Vec<Value>> {
+        let values = self.columns.iter().map(|&column| row.get(column).cloned());
+        let values: Option<_> = values.collect();
+        values.ok_or_else(|| Error::corrupt("a row has too few columns"))
+    }
+
+    /// The key and value of a row's entry. Fails if they are too large, which
+    /// doesn't depend on the row's id.
+    pub fn entry(&self, row: &[Value], id: u64) -> Result<(Vec<u8>, Vec<u8>)> {
+        entry::entry(&self.values(row)?, self.unique, id)
+    }
+
+    /// The key that no other row can have as well, if there is one: only a
+    /// unique index has any, and not for rows with a `NULL`. Fails if the row's
+    /// entry is too large in any case.
+    pub fn unique_key(&self, row: &[Value]) -> Result<Option<Vec<u8>>> {
+        let (key, id) = self.entry(row, 0)?;
+        Ok((!id.is_empty()).then_some(key))
+    }
+}
+
 impl Table {
     /// Fails if changing the rows would leave an index out of date.
     pub fn check_writable(&self) -> Result<()> {
-        if !self.indexes.is_empty() {
+        if self.indexes.iter().any(|index| index.built_to.is_some()) {
             return Err(Error::Semantic(format!(
-                "table '{}' has an index, which this version can't keep up to date",
+                "table '{}' has an unfinished index, which this version can't keep up to date",
                 self.name
             )));
         }
         Ok(())
+    }
+
+    /// An index for a key of this table. It has no root page yet.
+    fn new_index(&self, key: &UniqueKey) -> Result<Index> {
+        let mut columns = Vec::with_capacity(key.columns.len());
+        for name in &key.columns {
+            let column = self.column_index(name)?;
+            if columns.contains(&column) {
+                return Err(Error::Semantic(format!(
+                    "column '{name}' is listed twice in a key"
+                )));
+            }
+            columns.push(column);
+        }
+        Ok(Index {
+            name: None,
+            root: 0,
+            columns,
+            unique: true,
+            built_to: None,
+        })
     }
 
     pub fn column_index(&self, name: &str) -> Result<usize> {
@@ -164,18 +209,22 @@ impl Catalog {
     }
 
     /// Writes the definitions of the tables created since the last commit,
-    /// and gives each a root page. Returns these, in the order in which the
-    /// tables were created.
-    pub fn apply(&self, pager: &mut Pager) -> Result<Vec<PageNo>> {
-        let mut roots = Vec::with_capacity(self.uncommitted.len());
+    /// and gives them and their indexes root pages. If this or the commit
+    /// fails, [`Catalog::rollback`] has to follow.
+    pub fn apply(&mut self, pager: &mut Pager) -> Result<()> {
         for name in &self.uncommitted {
+            let table = self.tables.get_mut(name).ok_or_else(damaged)?;
             let root = btree::create::<u64>(pager)?;
-            let entries = encode_table(name, root, &self.tables[name].columns)?;
+            table.id = TableId::Stored(root);
+            let mut entries = encode_table(name, root, &table.columns)?;
+            for index in &mut table.indexes {
+                index.root = btree::create::<Vec<u8>>(pager)?;
+                entries.extend(encode_index(root, index)?);
+            }
             changes::append(pager, pager.catalog_root(), &entries)?;
             pager.schema_changed();
-            roots.push(root);
         }
-        Ok(roots)
+        Ok(())
     }
 
     /// Whether any tables have been created since the last commit.
@@ -183,16 +232,11 @@ impl Catalog {
         !self.uncommitted.is_empty()
     }
 
-    /// To be called when the pager has committed, with what
-    /// [`Catalog::apply`] returned, and the version of the definitions if this
-    /// has all of them.
-    pub fn commit(&mut self, roots: &[PageNo], version: Option<u32>) {
+    /// To be called when the pager has committed what [`Catalog::apply`] wrote,
+    /// with the version of the definitions if this has all of them.
+    pub fn commit(&mut self, version: Option<u32>) {
         self.version = version.unwrap_or(self.version);
-        for (name, &root) in self.uncommitted.drain(..).zip(roots) {
-            if let Some(table) = self.tables.get_mut(&name) {
-                table.id = TableId::Stored(root);
-            }
-        }
+        self.uncommitted.clear();
     }
 
     /// Forgets the tables created since the last commit.
@@ -202,10 +246,28 @@ impl Catalog {
         }
     }
 
+    #[cfg(test)]
+    pub fn tables(&self) -> impl Iterator<Item = &Table> {
+        self.tables.values()
+    }
+
     pub fn table(&self, name: &str) -> Result<&Table> {
         self.tables
             .get(name)
             .ok_or_else(|| Error::Semantic(format!("there is no table '{name}'")))
+    }
+
+    /// Finds a table by what its changes are kept under, even if it got its
+    /// root page since.
+    pub fn table_with_id(&self, id: TableId) -> Result<&Table> {
+        let table = match id {
+            TableId::New(number) => {
+                let name = self.uncommitted.get(number);
+                name.and_then(|name| self.tables.get(name))
+            }
+            TableId::Stored(_) => self.tables.values().find(|table| table.id == id),
+        };
+        table.ok_or_else(damaged)
     }
 
     /// Adds a table. It is written to the file by [`Catalog::apply`]. Waits if
@@ -216,6 +278,7 @@ impl Catalog {
         pager: &mut Pager,
         name: String,
         columns: Vec<Column>,
+        keys: Vec<UniqueKey>,
     ) -> Result<()> {
         if self.tables.contains_key(&name) {
             return Err(Error::Semantic(format!("table '{name}' already exists")));
@@ -229,14 +292,35 @@ impl Catalog {
             }
         }
 
+        let mut table = Table {
+            name: name.clone(),
+            id: TableId::New(self.uncommitted.len()),
+            columns,
+            indexes: Vec::new(),
+        };
+        if keys.iter().filter(|key| key.primary).count() > 1 {
+            return Err(Error::Semantic(format!(
+                "table '{name}' has more than one primary key"
+            )));
+        }
+        for key in keys {
+            let index = table.new_index(&key)?;
+            if key.primary {
+                for &column in &index.columns {
+                    table.columns[column].not_null = true;
+                }
+            }
+            table.indexes.push(index);
+        }
+
         // The root page isn't known yet, but any takes up the same space.
-        for entry in encode_table(&name, 0, &columns)? {
+        for entry in encode_table(&name, 0, &table.columns)? {
             btree::check_size(&entry)?;
         }
 
         // The catalog's rows are never claimed for anything else. Two names
         // with the same hash only make one transaction wait for no reason.
-        pager.claim(pager.catalog_root(), &[hash(&name)])?;
+        pager.claim(pager.catalog_root(), &[changes::hash(name.as_bytes())])?;
         if pager.look_for_changes()? {
             pager.show_written();
             let newest = match self.is_current(pager) {
@@ -252,23 +336,10 @@ impl Catalog {
             }
         }
 
-        let table = Table {
-            name: name.clone(),
-            id: TableId::New(self.uncommitted.len()),
-            columns,
-            indexes: Vec::new(),
-        };
         self.uncommitted.push(name.clone());
         self.tables.insert(name, table);
         Ok(())
     }
-}
-
-/// FNV-1a, which every program has to agree on.
-fn hash(name: &str) -> u64 {
-    name.bytes().fold(0xCBF2_9CE4_8422_2325, |hash, byte| {
-        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01B3)
-    })
 }
 
 /// The rows of the catalog that define a table.
@@ -290,10 +361,6 @@ fn encode_table(name: &str, root: PageNo, columns: &[Column]) -> Result<Vec<Vec<
 
 /// The rows of the catalog that define an index. `table` is the root page of
 /// its table.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "for indexes, which can't be created yet")
-)]
 fn encode_index(table: PageNo, index: &Index) -> Result<Vec<Vec<u8>>> {
     let mut entries = vec![row::encode(&[
         index.name.clone().map_or(Value::Null, Value::Text),
@@ -417,7 +484,7 @@ mod tests {
         assert_eq!(catalog.tables["b"].indexes, of_b());
         pager.close().unwrap();
 
-        // The table can be read, but not changed without its indexes.
+        // The table can be read, but not changed without updating its indexes.
         let mut db = Database::open_on(Box::new(disk)).unwrap();
         db.execute("SELECT * FROM a").unwrap();
         for sql in [
@@ -426,7 +493,7 @@ mod tests {
             "DELETE FROM a",
         ] {
             let error = db.execute(sql).unwrap_err().to_string();
-            assert!(error.contains("has an index"), "{error}");
+            assert!(error.contains("unfinished index"), "{error}");
         }
         db.execute("CREATE TABLE c (x INTEGER)").unwrap();
         db.execute("INSERT INTO c VALUES (1)").unwrap();

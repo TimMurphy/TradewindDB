@@ -1,7 +1,7 @@
 //! Checks statements against the catalog and runs them.
 
 use crate::catalog::{Catalog, Table};
-use crate::changes::{self, Changes, RowId};
+use crate::changes::{self, Changes, KeyChanges, RowId};
 use crate::error::{Error, Result};
 use crate::expr;
 use crate::sql::ast::{Expr, Statement};
@@ -43,15 +43,19 @@ pub fn execute(
     statement: Statement,
 ) -> Result<QueryResult> {
     match statement {
-        Statement::CreateTable { name, columns } => {
-            catalog.create_table(pager, name, columns)?;
+        Statement::CreateTable {
+            name,
+            columns,
+            keys,
+        } => {
+            catalog.create_table(pager, name, columns, keys)?;
             Ok(QueryResult::Created)
         }
         Statement::Insert {
             table,
             columns,
             rows,
-        } => insert(changes, catalog.table(&table)?, columns, rows),
+        } => insert(pager, changes, catalog.table(&table)?, columns, rows),
         Statement::Select {
             columns,
             table,
@@ -69,6 +73,7 @@ pub fn execute(
 }
 
 fn insert(
+    pager: &mut Pager,
     changes: &mut Changes,
     table: &Table,
     columns: Option<Vec<String>>,
@@ -91,10 +96,13 @@ fn insert(
         }
     };
     let count = rows.len() as u64;
+    let mut keys = KeyChanges::default();
     for row in rows {
         let row = build_row(table, &targets, row)?;
+        keys.add(table, None, Some(&row))?;
         changes.insert(table.id, row::encode(&row)?)?;
     }
+    changes::check_unique(pager, changes, table, &keys)?;
     Ok(QueryResult::Inserted(count))
 }
 
@@ -176,13 +184,14 @@ fn update(
     }
 
     // Changed only after the scan, which reads `changes`.
-    let mut rows = Vec::new();
+    let (mut rows, mut keys) = (Vec::new(), KeyChanges::default());
     scan(pager, changes, table, filter, |id, row| {
         let mut new = row.to_vec();
         for (index, value) in &bound {
             new[*index] = expr::evaluate(value, row)?;
         }
         check_not_null(table, &new)?;
+        keys.add(table, Some(row), Some(&new))?;
         let new = row::encode(&new)?;
         // Checked here so that rows that can't be stored don't pile up.
         btree::check_size(&new)?;
@@ -195,6 +204,7 @@ fn update(
     for (id, row) in rows {
         changes.replace(table.id, id, row);
     }
+    changes::check_unique(pager, changes, table, &keys)?;
     Ok(QueryResult::Updated(count))
 }
 
@@ -205,15 +215,16 @@ fn delete(
     filter: Option<Expr>,
 ) -> Result<QueryResult> {
     table.check_writable()?;
-    let mut ids = Vec::new();
-    scan(pager, changes, table, filter, |id, _| {
+    let (mut ids, mut keys) = (Vec::new(), KeyChanges::default());
+    scan(pager, changes, table, filter, |id, row| {
         ids.push(id);
-        Ok(())
+        keys.add(table, Some(row), None)
     })?;
     changes::claim(pager, table.id, &ids)?;
     for &id in &ids {
         changes.remove(table.id, id);
     }
+    changes::check_unique(pager, changes, table, &keys)?;
     Ok(QueryResult::Deleted(ids.len() as u64))
 }
 

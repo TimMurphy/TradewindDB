@@ -3,7 +3,8 @@
 //!
 //! A tree is identified by its root page, which never moves.
 
-use super::node::{self, Key};
+use super::node;
+pub use super::node::Key;
 use super::pager::{Page, PageNo, Pager};
 use crate::error::{Error, Result};
 
@@ -72,16 +73,25 @@ pub fn get<'p, K: Key>(pager: &'p mut Pager, root: PageNo, key: &K) -> Result<Op
 
 /// Adds an entry. The key must not be in the tree already.
 pub fn insert<K: Key>(pager: &mut Pager, root: PageNo, key: &K, value: &[u8]) -> Result<()> {
-    key.check_size(value)?;
-    let mut path = Vec::new();
-    let (leaf, index, found) = find(pager, root, key, &mut path)?;
-    if found {
+    if !insert_new(pager, root, key, value)? {
         return Err(Error::corrupt(format!(
             "{} is already in use",
             key.describe()
         )));
     }
-    put(pager, root, path, leaf, index, key, value)
+    Ok(())
+}
+
+/// Adds an entry, unless the key is in the tree already. Returns whether it
+/// has been added.
+pub fn insert_new<K: Key>(pager: &mut Pager, root: PageNo, key: &K, value: &[u8]) -> Result<bool> {
+    key.check_size(value)?;
+    let mut path = Vec::new();
+    let (leaf, index, found) = find(pager, root, key, &mut path)?;
+    if !found {
+        put(pager, root, path, leaf, index, key, value)?;
+    }
+    Ok(!found)
 }
 
 /// Changes the value of an entry, which must be in the tree.

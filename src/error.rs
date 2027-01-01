@@ -14,9 +14,9 @@ pub enum Error {
     /// Another version of TradewindDB, which can't share it with this one, has
     /// the file open.
     Locked,
-    /// Another transaction changed the same row, or created a table with the
-    /// same name, so this one was undone. It has to be run again from its
-    /// `BEGIN`.
+    /// Another transaction changed the same row or one with the same key, or
+    /// created a table with the same name, so this one was undone. It has to
+    /// be run again from its `BEGIN`.
     Conflict(String),
     /// Other transactions had the rows that this one needed for longer than
     /// it was to wait, so it was undone.
@@ -34,7 +34,7 @@ pub enum Error {
     Semantic(String),
     /// A value or expression has the wrong type.
     Type(String),
-    /// A row breaks a rule of its table, such as `NOT NULL`.
+    /// A row breaks a rule of its table, such as `NOT NULL` or `UNIQUE`.
     Constraint(String),
     /// An earlier error aborted the transaction, and undid its changes.
     /// Nothing but `ROLLBACK` is accepted until then.
@@ -65,7 +65,8 @@ impl fmt::Display for Error {
             Error::Conflict(m) => write!(f, "{m}; run the transaction again"),
             Error::Timeout => write!(
                 f,
-                "another transaction has changed the same row, and didn't end in time"
+                "another transaction has changed the same row, or one with the same key, \
+                 and didn't end in time"
             ),
             Error::Corrupt(m) => write!(f, "invalid database file: {m}"),
             Error::Syntax {

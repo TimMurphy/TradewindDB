@@ -1,4 +1,4 @@
-use super::ast::{Column, Command, CompareOp, Expr, Statement};
+use super::ast::{Column, Command, CompareOp, Expr, Statement, UniqueKey};
 use super::lexer::{Token, syntax_error, tokenize};
 use crate::error::Result;
 use crate::value::{DataType, Value};
@@ -152,11 +152,37 @@ impl Parser<'_> {
     fn create_table(&mut self) -> Result<Statement> {
         self.expect_word("table")?;
         let name = self.identifier("a table name")?;
-        let columns = self.parenthesized_list(Self::column)?;
-        Ok(Statement::CreateTable { name, columns })
+        let (mut columns, mut keys) = (Vec::new(), Vec::new());
+        self.parenthesized_list(|p| {
+            // These words can also be names of columns, but then a type follows.
+            let next = p.tokens.get(p.pos + 1).map(|(token, _)| token);
+            let primary = matches!(next, Some(Token::Word(w)) if w == "key");
+            let is_key = match p.peek() {
+                Token::Word(w) if w == "primary" => primary,
+                Token::Word(w) if w == "unique" => next == Some(&Token::LeftParen),
+                _ => false,
+            };
+            if is_key && !columns.is_empty() {
+                p.advance();
+                if primary {
+                    p.advance();
+                }
+                let columns = p.parenthesized_list(|p| p.identifier("a column name"))?;
+                keys.push(UniqueKey { columns, primary });
+            } else {
+                columns.push(p.column(&mut keys)?);
+            }
+            Ok(())
+        })?;
+        Ok(Statement::CreateTable {
+            name,
+            columns,
+            keys,
+        })
     }
 
-    fn column(&mut self) -> Result<Column> {
+    /// Parses a column. If it is a key by itself, adds that to `keys`.
+    fn column(&mut self, keys: &mut Vec<UniqueKey>) -> Result<Column> {
         let name = self.identifier("a column name")?;
         let data_type = if self.accept_word("integer") {
             DataType::Integer
@@ -167,9 +193,24 @@ impl Parser<'_> {
         } else {
             return Err(self.expected("INTEGER, TEXT or BOOLEAN"));
         };
-        let not_null = self.accept_word("not");
-        if not_null {
-            self.expect_word("null")?;
+        let (mut not_null, mut has_key) = (false, false);
+        loop {
+            if !not_null && self.accept_word("not") {
+                self.expect_word("null")?;
+                not_null = true;
+                continue;
+            }
+            let primary = !has_key && self.accept_word("primary");
+            if primary {
+                self.expect_word("key")?;
+            } else if has_key || !self.accept_word("unique") {
+                break;
+            }
+            has_key = true;
+            keys.push(UniqueKey {
+                columns: vec![name.clone()],
+                primary,
+            });
         }
         Ok(Column {
             name,
@@ -448,8 +489,69 @@ mod tests {
                     column("text", DataType::Text, false),
                     column("ok", DataType::Boolean, false),
                 ],
+                keys: vec![],
             }
         );
+    }
+
+    #[test]
+    fn keys_of_a_table() {
+        let keys = |definition: &str| {
+            let sql = format!("CREATE TABLE t ({definition})");
+            let Statement::CreateTable { columns, keys, .. } = parse(&sql).unwrap() else {
+                unreachable!()
+            };
+            let names: Vec<_> = columns
+                .iter()
+                .map(|c| (c.name.clone(), c.not_null))
+                .collect();
+            let keys: Vec<_> = keys
+                .iter()
+                .map(|k| (k.primary, k.columns.join(" ")))
+                .collect();
+            (names, keys)
+        };
+        let names = |names: &[(&str, bool)]| -> Vec<(String, bool)> {
+            names
+                .iter()
+                .map(|&(name, not_null)| (name.into(), not_null))
+                .collect()
+        };
+        for definition in ["a TEXT NOT NULL PRIMARY KEY", "a TEXT primary key not null"] {
+            let expected = (names(&[("a", true)]), vec![(true, "a".into())]);
+            assert_eq!(keys(definition), expected);
+        }
+        assert_eq!(
+            keys("a TEXT UNIQUE, b TEXT, UNIQUE (b, a), PRIMARY KEY (b)"),
+            (
+                names(&[("a", false), ("b", false)]),
+                vec![
+                    (false, "a".into()),
+                    (false, "b a".into()),
+                    (true, "b".into())
+                ]
+            )
+        );
+        // These words can still be names.
+        assert_eq!(
+            keys("primary TEXT, key TEXT, unique TEXT UNIQUE"),
+            (
+                names(&[("primary", false), ("key", false), ("unique", false)]),
+                vec![(false, "unique".into())]
+            )
+        );
+        for (definition, expected) in [
+            ("a TEXT PRIMARY", "expected KEY, found ')'"),
+            ("a TEXT UNIQUE PRIMARY KEY", "expected ')', found 'primary'"),
+            ("a TEXT, PRIMARY KEY a", "expected '(', found 'a'"),
+            ("a TEXT, UNIQUE ()", "expected a column name, found ')'"),
+            (
+                "PRIMARY KEY (a)",
+                "expected INTEGER, TEXT or BOOLEAN, found 'key'",
+            ),
+        ] {
+            assert_eq!(error(&format!("CREATE TABLE t ({definition})")).0, expected);
+        }
     }
 
     #[test]
