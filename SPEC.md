@@ -109,7 +109,7 @@ Many readers and writers can use a database at once, from threads of one program
 
 1. Transactions hold rows, and replay them at commit. Done.
 2. The new log format, with two logs, reading of earlier states, and recovery. Done. Nothing reads an earlier state yet, because nobody else can commit.
-3. A simulated disk with several programs, locks, kills and repeatable random interleaving.
+3. A simulated disk with several programs, locks, kills and repeatable random interleaving. Done.
 4. The lock folder, and opening, closing and cleaning up after a killed program.
 5. Waiting for rows, detecting circles, and `Conflict`. From here on, a database can be opened more than once.
 6. Commits that share a sync.

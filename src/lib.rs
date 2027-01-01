@@ -31,6 +31,10 @@ mod error;
 mod exec;
 mod expr;
 #[cfg(test)]
+mod interleave;
+#[cfg(test)]
+mod program_tests;
+#[cfg(test)]
 mod sim_disk;
 mod sql;
 mod storage;

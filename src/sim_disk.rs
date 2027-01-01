@@ -3,11 +3,16 @@
 //! It keeps what has been synced apart from what hasn't. After a crash, any
 //! mixture of the unsynced changes may have survived, down to the separate
 //! 512-byte sectors of a write. Sectors are atomic, as real drives promise.
+//!
+//! Several programs can use it, and any of them can be killed. They see each
+//! other's writes, synced or not. See [`crate::interleave`] for running them
+//! at the same time.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use crate::interleave::Task;
 use crate::storage::disk::{Disk, FileId};
 use crate::test_util::Random;
 
@@ -20,6 +25,10 @@ pub enum Fault {
     Crash,
     /// This operation fails, and later ones work.
     Error,
+    /// The program that does this operation is killed. All that it does from
+    /// then on fails, and its locks are released. Other programs go on, and
+    /// the system still has what it wrote.
+    Kill,
 }
 
 /// Which unsynced changes survive a crash.
@@ -53,6 +62,19 @@ struct SimFile {
     exists_synced: bool,
 }
 
+/// How a lock can be held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockKind {
+    Shared,
+    Exclusive,
+}
+
+struct Holder {
+    handle: u64,
+    program: u64,
+    kind: LockKind,
+}
+
 #[derive(Default)]
 struct State {
     main: SimFile,
@@ -62,6 +84,11 @@ struct State {
     operations: u64,
     faults: Vec<(u64, Fault)>,
     crashed: bool,
+    killed: HashSet<u64>,
+    /// Who holds each lock.
+    locks: HashMap<String, Vec<Holder>>,
+    /// The last number given to a program or a handle.
+    last_id: u64,
 }
 
 impl State {
@@ -73,16 +100,39 @@ impl State {
         }
     }
 
-    /// Counts an operation, and fails if a fault is due.
-    fn operation(&mut self) -> io::Result<()> {
-        let number = self.operations;
-        self.operations += 1;
+    fn new_id(&mut self) -> u64 {
+        self.last_id += 1;
+        self.last_id
+    }
+
+    /// Fails if the program is no longer running.
+    fn check_running(&self, program: u64) -> io::Result<()> {
         if self.crashed {
             return Err(io::Error::other("simulated crash"));
         }
+        if self.killed.contains(&program) {
+            return Err(io::Error::other("simulated kill"));
+        }
+        Ok(())
+    }
+
+    /// Counts an operation, and fails if a fault is due.
+    fn operation(&mut self, program: u64) -> io::Result<()> {
+        let number = self.operations;
+        self.operations += 1;
+        self.check_running(program)?;
         match self.faults.iter().find(|(at, _)| *at == number) {
             Some(&(_, fault)) => {
-                self.crashed = fault == Fault::Crash;
+                match fault {
+                    Fault::Crash => self.crashed = true,
+                    Fault::Error => {}
+                    Fault::Kill => {
+                        self.killed.insert(program);
+                        for holders in self.locks.values_mut() {
+                            holders.retain(|holder| holder.program != program);
+                        }
+                    }
+                }
                 Err(io::Error::other(format!("simulated {fault:?}")))
             }
             _ => Ok(()),
@@ -90,11 +140,156 @@ impl State {
     }
 }
 
-/// A handle on a simulated disk. Clones share the disk.
-#[derive(Clone, Default)]
-pub struct SimDisk(Arc<Mutex<State>>);
+/// A handle on a simulated disk.
+///
+/// A clone is another handle of the same program, as if it had opened the
+/// files again. A handle's locks are its own, and are released when it is
+/// dropped.
+pub struct SimDisk {
+    state: Arc<Mutex<State>>,
+    program: u64,
+    handle: u64,
+    /// The program's place in the schedule, if it is one of several that run
+    /// at the same time.
+    task: Option<Task>,
+}
+
+impl Default for SimDisk {
+    fn default() -> SimDisk {
+        SimDisk::from_state(State::default())
+    }
+}
+
+impl Clone for SimDisk {
+    fn clone(&self) -> SimDisk {
+        SimDisk {
+            state: self.state.clone(),
+            program: self.program,
+            handle: self.state().new_id(),
+            task: self.task.clone(),
+        }
+    }
+}
+
+impl Drop for SimDisk {
+    fn drop(&mut self) {
+        let handle = self.handle;
+        let mut state = self.state();
+        for holders in state.locks.values_mut() {
+            holders.retain(|holder| holder.handle != handle);
+        }
+        drop(state);
+        self.wake_all();
+    }
+}
 
 impl SimDisk {
+    fn from_state(mut state: State) -> SimDisk {
+        let (program, handle) = (state.new_id(), state.new_id());
+        SimDisk {
+            state: Arc::new(Mutex::new(state)),
+            program,
+            handle,
+            task: None,
+        }
+    }
+
+    /// A handle for another program.
+    pub fn program(&self, task: Option<Task>) -> SimDisk {
+        let (program, handle) = {
+            let mut state = self.state();
+            (state.new_id(), state.new_id())
+        };
+        SimDisk {
+            state: self.state.clone(),
+            program,
+            handle,
+            task,
+        }
+    }
+
+    /// Gives other programs a chance to run. To be called before anything that
+    /// they could notice, or that depends on them.
+    fn step(&self) {
+        if let Some(task) = &self.task {
+            task.step();
+        }
+    }
+
+    /// To be called when a lock may have been released, or a program that
+    /// waits for one may have been stopped.
+    fn wake_all(&self) {
+        if let Some(task) = &self.task {
+            task.wake_all();
+        }
+    }
+
+    /// Does something that can fail, or stop programs.
+    fn operation(&self) -> io::Result<()> {
+        self.step();
+        let result = self.state().operation(self.program);
+        if result.is_err() {
+            self.wake_all();
+        }
+        result
+    }
+
+    /// Takes a lock if that is possible right now. There is a separate lock
+    /// for each name.
+    pub fn try_lock(&self, name: &str, kind: LockKind) -> io::Result<bool> {
+        self.operation()?;
+        Ok(self.take(name, kind))
+    }
+
+    /// Takes a lock, and waits for it if necessary. Who gets a lock that
+    /// several are waiting for is random.
+    pub fn lock(&self, name: &str, kind: LockKind) -> io::Result<()> {
+        self.operation()?;
+        while !self.take(name, kind) {
+            let task = self.task.as_ref();
+            task.expect("nobody else can release the lock").block()?;
+            self.state().check_running(self.program)?;
+        }
+        Ok(())
+    }
+
+    fn take(&self, name: &str, kind: LockKind) -> bool {
+        let mut state = self.state();
+        let holders = state.locks.entry(name.into()).or_default();
+        // What real systems do then differs.
+        let again = holders.iter().any(|holder| holder.handle == self.handle);
+        assert!(!again, "the handle has the lock '{name}' already");
+        let free = match kind {
+            LockKind::Shared => holders.iter().all(|holder| holder.kind == kind),
+            LockKind::Exclusive => holders.is_empty(),
+        };
+        if free {
+            holders.push(Holder {
+                handle: self.handle,
+                program: self.program,
+                kind,
+            });
+        }
+        free
+    }
+
+    pub fn unlock(&self, name: &str) -> io::Result<()> {
+        self.operation()?;
+        let mut state = self.state();
+        let holders = state.locks.entry(name.into()).or_default();
+        let before = holders.len();
+        holders.retain(|holder| holder.handle != self.handle);
+        assert!(holders.len() < before, "the lock '{name}' wasn't held");
+        drop(state);
+        self.wake_all();
+        Ok(())
+    }
+
+    /// Whether this handle's program has been killed.
+    pub fn killed(&self) -> bool {
+        self.state().killed.contains(&self.program)
+    }
+
     /// An empty disk, on which a new database has just been given its file.
     pub fn new() -> SimDisk {
         let disk = SimDisk::default();
@@ -113,16 +308,17 @@ impl SimDisk {
             exists_synced: exists,
         };
         let (has_log, has_log2) = (!log.is_empty(), !log2.is_empty());
-        SimDisk(Arc::new(Mutex::new(State {
+        SimDisk::from_state(State {
             main: file(main, true),
             log: file(log, has_log),
             log2: file(log2, has_log2),
             ..State::default()
-        })))
+        })
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
-        self.0.lock().unwrap()
+        let state = self.state.lock();
+        state.unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Makes something go wrong at the operation with this number, counting
@@ -161,13 +357,13 @@ impl SimDisk {
     /// A separate copy of the disk, unsynced changes included.
     pub fn fork(&self) -> SimDisk {
         let state = self.state();
-        SimDisk(Arc::new(Mutex::new(State {
+        SimDisk::from_state(State {
             main: state.main.clone(),
             log: state.log.clone(),
             log2: state.log2.clone(),
             crashed: state.crashed,
             ..State::default()
-        })))
+        })
     }
 
     /// The disk after a power failure and a restart.
@@ -226,12 +422,12 @@ impl SimDisk {
         let log2 = restart(&state.log2);
         // Opening a database creates its file if that is missing.
         main.exists = true;
-        SimDisk(Arc::new(Mutex::new(State {
+        SimDisk::from_state(State {
             main,
             log,
             log2,
             ..State::default()
-        })))
+        })
     }
 }
 
@@ -258,11 +454,16 @@ fn write(content: &mut Vec<u8>, offset: u64, bytes: &[u8]) {
 
 impl Disk for SimDisk {
     fn length(&mut self, file: FileId) -> io::Result<u64> {
-        Ok(self.state().file(file).content.len() as u64)
+        self.step();
+        let mut state = self.state();
+        state.check_running(self.program)?;
+        Ok(state.file(file).content.len() as u64)
     }
 
     fn read(&mut self, file: FileId, offset: u64, buffer: &mut [u8]) -> io::Result<()> {
+        self.step();
         let mut state = self.state();
+        state.check_running(self.program)?;
         let content = &state.file(file).content;
         let start = offset as usize;
         let bytes = content
@@ -273,10 +474,11 @@ impl Disk for SimDisk {
     }
 
     fn write(&mut self, file: FileId, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        self.step();
         let mut state = self.state();
         assert!(state.file(file).exists, "write to a missing file");
-        let alive = !state.crashed;
-        let result = state.operation();
+        let alive = state.check_running(self.program).is_ok();
+        let result = state.operation(self.program);
         // A write that fails may still have done part of its work.
         let done = match result {
             Ok(()) => bytes,
@@ -286,12 +488,16 @@ impl Disk for SimDisk {
         let file = state.file(file);
         write(&mut file.content, offset, done);
         file.unsynced.push(Change::Write(offset, done.to_vec()));
+        drop(state);
+        if result.is_err() {
+            self.wake_all();
+        }
         result
     }
 
     fn truncate(&mut self, file: FileId, length: u64) -> io::Result<()> {
+        self.operation()?;
         let mut state = self.state();
-        state.operation()?;
         let file = state.file(file);
         file.content.resize(length as usize, 0);
         file.unsynced.push(Change::Truncate(length));
@@ -299,12 +505,12 @@ impl Disk for SimDisk {
     }
 
     fn sync(&mut self, file: FileId) -> io::Result<()> {
+        let result = self.operation();
         let mut state = self.state();
-        let result = state.operation();
-        let crashed = state.crashed;
+        let running = state.check_running(self.program).is_ok();
         let file = state.file(file);
         if result.is_err() {
-            if !crashed {
+            if running {
                 file.given_up = file.unsynced.len();
             }
             return result;
@@ -325,8 +531,8 @@ impl Disk for SimDisk {
     }
 
     fn sync_directory(&mut self) -> io::Result<()> {
+        self.operation()?;
         let mut state = self.state();
-        state.operation()?;
         for file in [FileId::Main, FileId::Log, FileId::Log2] {
             let file = state.file(file);
             file.exists_synced = file.exists;
@@ -335,12 +541,13 @@ impl Disk for SimDisk {
     }
 
     fn exists(&self, file: FileId) -> bool {
+        self.step();
         self.state().file(file).exists
     }
 
     fn create_log(&mut self, log: FileId) -> io::Result<()> {
+        self.operation()?;
         let mut state = self.state();
-        state.operation()?;
         let log = state.file(log);
         assert!(!log.exists, "the log is there already");
         *log = SimFile {
@@ -352,8 +559,8 @@ impl Disk for SimDisk {
     }
 
     fn remove_log(&mut self, log: FileId) -> io::Result<()> {
+        self.operation()?;
         let mut state = self.state();
-        state.operation()?;
         let log = state.file(log);
         log.exists = false;
         log.content.clear();
