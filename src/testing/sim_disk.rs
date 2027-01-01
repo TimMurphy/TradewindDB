@@ -5,7 +5,7 @@
 //! 512-byte sectors of a write. Sectors are atomic, as real drives promise.
 //!
 //! Several programs can use it, and any of them can be killed. They see each
-//! other's writes, synced or not. See [`crate::interleave`] for running them
+//! other's writes, synced or not. See [`crate::testing::interleave`] for running them
 //! at the same time.
 
 use std::collections::{HashMap, HashSet};
@@ -13,9 +13,9 @@ use std::io;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use crate::interleave::Task;
 use crate::storage::disk::{Disk, FileId, Lock, LockKind};
-use crate::test_util::Random;
+use crate::testing::Random;
+use crate::testing::interleave::Task;
 
 const SECTOR: u64 = 512;
 

@@ -193,7 +193,7 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sim_disk::{Fault, SimDisk};
+    use crate::testing::sim_disk::{Fault, SimDisk};
 
     #[test]
     fn a_state_survives_an_interrupted_write_of_the_next() {

@@ -186,8 +186,8 @@ pub fn scan(
 
 #[cfg(test)]
 mod tests {
-    use crate::sim_disk::SimDisk;
-    use crate::test_util::Random;
+    use crate::testing::Random;
+    use crate::testing::sim_disk::SimDisk;
     use crate::{Database, QueryResult, Value};
 
     fn rows(db: &mut Database, table: &str) -> Vec<(i64, i64)> {

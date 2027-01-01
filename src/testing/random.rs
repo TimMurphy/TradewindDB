@@ -1,6 +1,5 @@
-//! Helpers for unit tests.
+//! A small repeatable random number generator (SplitMix64).
 
-/// A small repeatable random number generator (SplitMix64).
 pub struct Random(u64);
 
 impl Random {

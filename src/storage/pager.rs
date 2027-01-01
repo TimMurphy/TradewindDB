@@ -967,10 +967,10 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
-    use crate::interleave::interleave;
-    use crate::sim_disk::{Fault, SimDisk};
     use crate::storage::btree;
-    use crate::test_util::Random;
+    use crate::testing::Random;
+    use crate::testing::interleave::interleave;
+    use crate::testing::sim_disk::{Fault, SimDisk};
 
     fn open(disk: &SimDisk) -> Pager {
         Pager::open(Box::new(disk.clone())).unwrap()

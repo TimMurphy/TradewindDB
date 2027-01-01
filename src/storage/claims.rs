@@ -396,7 +396,7 @@ fn read_u64(bytes: &[u8], at: usize) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sim_disk::SimDisk;
+    use crate::testing::sim_disk::SimDisk;
 
     fn start(disk: &SimDisk) -> (Claims, SimDisk) {
         let mut disk = disk.program(None);

@@ -82,6 +82,16 @@ To back up a database, copy it while no program has it open and there are no log
 - Commits are made one at a time, and each waits for the disk.
 - The file format can still change. Databases made by the first version have to be recreated. Later ones are upgraded when they are opened, and older versions can't open them after that.
 
+## Source code
+
+- `src/lib.rs`: the library's API, and running statements and transactions
+- `src/sql/`: turns SQL text into a syntax tree
+- `src/exec.rs`, `expr.rs`, `catalog.rs` and `changes.rs`: run statements, evaluate conditions, and keep track of tables and of what a transaction has changed
+- `src/storage/`: pages, B+trees, the write-ahead logs, and the locks that sessions share
+- `src/bin/tradewind.rs`: the shell
+- `src/testing/`: a simulated disk, and tests in which programs crash or run at the same time
+- `tests/`: tests of the public API and of the shell
+
 ## License
 
 [MIT](LICENSE)
