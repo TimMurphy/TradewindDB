@@ -62,6 +62,9 @@ use storage::pager::Pager;
 /// How long to wait for other transactions, unless a program changes it.
 const WAIT_LIMIT: Duration = Duration::from_secs(10);
 
+/// How often [`Database::transaction`] runs a transaction that conflicts.
+const ATTEMPTS: u32 = 100;
+
 /// A session with an open database file.
 ///
 /// Any number of these can have the same file open, in one program or in
@@ -82,9 +85,64 @@ pub struct Database {
     transaction: Transaction,
     /// Whether a query has begun and not ended.
     reading: bool,
+    /// Whether the transaction belongs to a closure, which can't end it.
+    in_closure: bool,
+    /// Whether statements are part of something that an interruption stops as a
+    /// whole, even if it comes between two of them.
+    in_sequence: bool,
+    /// Whether a conflict has undone the last transaction.
+    conflicted: bool,
     wait_limit: Option<Duration>,
     /// How many rows each commit adds to an index that is being built.
     build_rows: usize,
+}
+
+/// What [`Database::query`] has started.
+enum Started {
+    Query(Query),
+    /// The columns and rows of a statement that is done.
+    Done(Vec<String>, Vec<Vec<Value>>),
+}
+
+/// Statements that are run as one: a script, or a transaction with a closure.
+/// They end when this is dropped, which also happens after a panic.
+struct Sequence<'db> {
+    db: &'db mut Database,
+    /// What `in_closure` and `in_sequence` were before, because a closure can run
+    /// a script.
+    before: (bool, bool),
+    /// Whether this has begun a transaction, which has to end along with it.
+    has_begun: bool,
+}
+
+impl Sequence<'_> {
+    fn new(db: &mut Database) -> Sequence<'_> {
+        let before = (db.in_closure, db.in_sequence);
+        if !db.in_sequence {
+            db.pager.interrupter().clear();
+        }
+        db.in_sequence = true;
+        Sequence {
+            db,
+            before,
+            has_begun: false,
+        }
+    }
+
+    /// Undoes the transaction, unless it has been committed.
+    fn undo(&mut self) {
+        if std::mem::take(&mut self.has_begun) && self.db.in_transaction() {
+            self.db.rollback();
+            self.db.transaction = Transaction::None;
+        }
+    }
+}
+
+impl Drop for Sequence<'_> {
+    fn drop(&mut self) {
+        self.undo();
+        (self.db.in_closure, self.db.in_sequence) = self.before;
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,6 +172,9 @@ impl Database {
             changes: Changes::default(),
             transaction: Transaction::None,
             reading: false,
+            in_closure: false,
+            in_sequence: false,
+            conflicted: false,
             wait_limit: Some(WAIT_LIMIT),
             build_rows: build::ROWS,
         };
@@ -209,6 +270,9 @@ impl Database {
     /// doesn't have to fit in memory. Parameters work as in
     /// [`execute_with`](Database::execute_with).
     ///
+    /// This can also run an `INSERT`, `UPDATE` or `DELETE` that has `RETURNING`.
+    /// When this returns, that is done, whether or not its rows are then read.
+    ///
     /// ```
     /// use tradewinddb::Database;
     ///
@@ -232,27 +296,43 @@ impl Database {
         if self.transaction == Transaction::Aborted {
             return Err(Error::Aborted);
         }
-        match self.start_query(&sql, values) {
-            Ok(query) => Ok(Rows::new(self, query.columns, query.step)),
+        match self.start_query(&|| sql.command(values)) {
+            Ok(Started::Query(query)) => Ok(Rows::new(self, query.columns, query.step)),
+            Ok(Started::Done(columns, rows)) => Ok(Rows::of_list(self, columns, rows)),
             Err(e) => {
-                self.undo();
+                self.undo(&e);
                 Err(e)
             }
         }
     }
 
-    fn start_query(&mut self, sql: &impl Sql, values: &[Value]) -> Result<Query> {
-        let Command::Statement(Statement::Select(select)) = sql.command(values)? else {
-            return Err(Error::Semantic(
-                "only a SELECT has rows to read, so use execute for this statement".into(),
-            ));
+    fn start_query(&mut self, command: &dyn Fn() -> Result<Command>) -> Result<Started> {
+        self.pager.interrupter().check()?;
+        let select = match command()? {
+            Command::Statement(Statement::Select(select)) => select,
+            first => {
+                let has_rows = matches!(
+                    &first,
+                    Command::Statement(
+                        Statement::Insert { returning, .. }
+                        | Statement::Update { returning, .. }
+                        | Statement::Delete { returning, .. }
+                    ) if !returning.is_empty()
+                );
+                if has_rows && let QueryResult::Rows { columns, rows } = self.run(first, command)? {
+                    return Ok(Started::Done(columns, rows));
+                }
+                return Err(Error::Semantic(
+                    "this statement has no rows to read, so use execute for it".into(),
+                ));
+            }
         };
         if self.transaction == Transaction::None {
             self.begin()?;
         }
         let query = query::plan(&self.catalog, *select)?;
         self.reading = true;
-        Ok(query)
+        Ok(Started::Query(query))
     }
 
     /// The next row of the query that is being read.
@@ -265,14 +345,101 @@ impl Database {
     }
 
     /// Ends the query that is being read.
-    fn end_query(&mut self, failed: bool) {
+    fn end_query(&mut self, error: Option<&Error>) {
         self.reading = false;
-        if failed {
-            self.undo();
+        if let Some(e) = error {
+            self.undo(e);
         } else if self.transaction == Transaction::None {
             self.pager.end();
         } else {
             self.pager.remove_temporary();
+        }
+    }
+
+    /// Runs any number of SQL statements, which have semicolons between them, and
+    /// stops at the first error. What `SELECT` and `RETURNING` give is dropped.
+    ///
+    /// If there is a syntax error anywhere, nothing is run at all. After any
+    /// other error, the statements before it stay done, unless they are part of
+    /// the same transaction. One that the script starts and doesn't end stays
+    /// open, also after an error: [`in_transaction`](Database::in_transaction)
+    /// says so.
+    pub fn execute_script(&mut self, sql: &str) -> Result<()> {
+        let commands = match sql::parse_script(sql) {
+            Ok(commands) => commands,
+            // Like with a single statement, this aborts an open transaction.
+            Err(e) => {
+                self.prepare_to_run()?;
+                if self.transaction == Transaction::Aborted {
+                    return Err(Error::Aborted);
+                }
+                self.undo(&e);
+                return Err(e);
+            }
+        };
+        let sequence = Sequence::new(self);
+        commands.into_iter().try_for_each(|(command, part)| {
+            let first = std::cell::Cell::new(Some(command));
+            let result = sequence.db.execute_command(&|| match first.take() {
+                Some(command) => Ok(command),
+                None => sql::parse(&sql[part.clone()]).map(|(command, _)| command),
+            });
+            result.map(|_| ())
+        })
+    }
+
+    /// Runs a closure in a transaction, and commits what it did if it returns
+    /// `Ok`. If it returns an error or panics, its changes are undone.
+    ///
+    /// After a [`Conflict`](Error::Conflict) with another transaction, this runs
+    /// the closure again, up to 100 times. So it must not rely on anything that
+    /// it did in the database or elsewhere before. Do what can't be undone after
+    /// this has returned.
+    ///
+    /// The closure can't end the transaction itself, or start another.
+    ///
+    /// ```
+    /// use tradewinddb::{Database, Error};
+    ///
+    /// # let path = std::env::temp_dir().join(format!("tradewind-doc-closure-{}.tradewind", std::process::id()));
+    /// # let _ = std::fs::remove_file(&path);
+    /// # let mut db = Database::open(&path)?;
+    /// # db.execute("CREATE TABLE ports (name TEXT NOT NULL, ships INTEGER NOT NULL)")?;
+    /// # db.execute("INSERT INTO ports VALUES ('Lisbon', 3), ('Macau', 4)")?;
+    /// db.transaction(|db| {
+    ///     db.execute("UPDATE ports SET ships = ships - 1 WHERE name = 'Lisbon'")?;
+    ///     db.execute("UPDATE ports SET ships = ships + 1 WHERE name = 'Macau'")?;
+    ///     Ok::<_, Error>(())
+    /// })?;
+    /// # drop(db);
+    /// # std::fs::remove_file(&path)?;
+    /// # Ok::<(), tradewinddb::Error>(())
+    /// ```
+    pub fn transaction<T, E: From<Error>>(
+        &mut self,
+        mut action: impl FnMut(&mut Database) -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E> {
+        let mut sequence = Sequence::new(self);
+        let mut attempt = 1;
+        loop {
+            sequence.db.execute("BEGIN")?;
+            sequence.has_begun = true;
+            sequence.db.in_closure = true;
+            let result = action(sequence.db);
+            sequence.db.in_closure = false;
+            let result = match result {
+                Ok(value) => {
+                    let result = sequence.db.execute("COMMIT");
+                    result.map(|_| value).map_err(E::from)
+                }
+                Err(e) => Err(e),
+            };
+            // The closure may have turned the conflict into something else.
+            if result.is_ok() || !sequence.db.conflicted || attempt == ATTEMPTS {
+                return result;
+            }
+            sequence.undo();
+            attempt += 1;
         }
     }
 
@@ -286,17 +453,20 @@ impl Database {
     fn prepare_to_run(&mut self) -> Result<()> {
         // `Rows` does this when it is dropped, but a program can leak it.
         if self.reading {
-            self.end_query(false);
+            self.end_query(None);
         }
-        self.pager.interrupter().clear();
+        if !self.in_sequence {
+            self.pager.interrupter().clear();
+        }
         self.pager.check_usable()
     }
 
     /// Undoes what a statement has done that failed.
-    fn undo(&mut self) {
+    fn undo(&mut self, error: &Error) {
         self.rollback();
         if self.transaction == Transaction::Open {
             self.transaction = Transaction::Aborted;
+            self.conflicted = matches!(error, Error::Conflict(_));
         }
     }
 
@@ -304,16 +474,18 @@ impl Database {
     fn execute_command(&mut self, command: &dyn Fn() -> Result<Command>) -> Result<QueryResult> {
         self.prepare_to_run()?;
         if self.transaction == Transaction::Aborted {
-            let Ok(Command::Rollback) = command() else {
+            if self.in_closure || !matches!(command(), Ok(Command::Rollback)) {
                 return Err(Error::Aborted);
-            };
+            }
             self.transaction = Transaction::None;
             return Ok(QueryResult::RolledBack);
         }
 
-        let result = self.run(command);
-        if result.is_err() {
-            self.undo();
+        // Between the statements of a sequence, there can have been one.
+        let result = self.pager.interrupter().check();
+        let result = result.and_then(|()| self.run(command()?, command));
+        if let Err(e) = &result {
+            self.undo(e);
         }
         result
     }
@@ -324,16 +496,24 @@ impl Database {
         self.transaction != Transaction::None
     }
 
-    /// Runs a statement. If it fails, the caller rolls back.
-    fn run(&mut self, command: &dyn Fn() -> Result<Command>) -> Result<QueryResult> {
+    /// Runs a command, which `again` returns if it is needed once more. If it
+    /// fails, the caller rolls back.
+    fn run(
+        &mut self,
+        command: Command,
+        again: &dyn Fn() -> Result<Command>,
+    ) -> Result<QueryResult> {
         let open = self.transaction == Transaction::Open;
-        let first = command()?;
         self.pager.set_wait(self.wait_limit);
-        match first {
+        match command {
+            Command::Commit | Command::Rollback if self.in_closure => Err(Error::Semantic(
+                "this transaction ends when the closure returns".into(),
+            )),
             Command::Begin if open => Err(Error::Semantic("a transaction is already open".into())),
             Command::Begin => {
                 self.begin()?;
                 self.transaction = Transaction::Open;
+                self.conflicted = false;
                 Ok(QueryResult::Begun)
             }
             Command::Commit | Command::Rollback if !open => {
@@ -354,7 +534,7 @@ impl Database {
                 "CREATE INDEX can't be part of a transaction".into(),
             )),
             Command::Statement(statement) if open => self.run_statement(statement),
-            Command::Statement(statement) => self.run_alone(statement, command),
+            Command::Statement(statement) => self.run_alone(statement, again),
         }
     }
 
@@ -372,7 +552,7 @@ impl Database {
     fn run_alone(
         &mut self,
         mut statement: Statement,
-        command: &dyn Fn() -> Result<Command>,
+        again: &dyn Fn() -> Result<Command>,
     ) -> Result<QueryResult> {
         loop {
             self.begin()?;
@@ -409,7 +589,7 @@ impl Database {
             }
             // Conflicts are rare, so this is better than keeping a copy of
             // every statement, which can be large.
-            let Command::Statement(again) = command()? else {
+            let Command::Statement(again) = again()? else {
                 unreachable!("this was a statement before");
             };
             statement = again;

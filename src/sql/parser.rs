@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use super::ast::{
     Aggregate, Column, Command, CompareOp, Expr, Function, Item, Operator, OrderBy, Select,
     Statement, Summary, UniqueKey,
@@ -23,20 +25,33 @@ const CLAUSES: &[&str] = &["group", "having", "limit", "offset", "order", "where
 /// Parses exactly one command, which may end with a semicolon. Also returns how
 /// many parameters it has.
 pub fn parse(sql: &str) -> Result<(Command, usize)> {
-    let mut parser = Parser {
-        sql,
-        tokens: tokenize(sql)?,
-        pos: 0,
-        depth: 0,
-        parameters: 0,
-        numbered: None,
-    };
+    let mut parser = Parser::new(sql)?;
     let command = parser.command()?;
     parser.accept(&Token::Semicolon);
     if *parser.peek() != Token::End {
         return Err(parser.expected("the end of the statement"));
     }
     Ok((command, parser.parameters))
+}
+
+/// Parses any number of commands with semicolons between them. Also returns which
+/// part of the text each is. They can't have parameters.
+pub fn parse_script(sql: &str) -> Result<Vec<(Command, Range<usize>)>> {
+    let mut parser = Parser::new(sql)?;
+    parser.is_script = true;
+    let mut commands = Vec::new();
+    loop {
+        while parser.accept(&Token::Semicolon) {}
+        let start = parser.tokens[parser.pos].1;
+        if *parser.peek() == Token::End {
+            return Ok(commands);
+        }
+        let command = parser.command()?;
+        if ![Token::Semicolon, Token::End].contains(parser.peek()) {
+            return Err(parser.expected("the end of the statement"));
+        }
+        commands.push((command, start..parser.tokens[parser.pos].1));
+    }
 }
 
 /// Like [`parse`], for tests without parameters.
@@ -55,9 +70,22 @@ struct Parser<'a> {
     parameters: usize,
     /// Whether the parameters have numbers, once there is one.
     numbered: Option<bool>,
+    is_script: bool,
 }
 
-impl Parser<'_> {
+impl<'a> Parser<'a> {
+    fn new(sql: &'a str) -> Result<Parser<'a>> {
+        Ok(Parser {
+            sql,
+            tokens: tokenize(sql)?,
+            pos: 0,
+            depth: 0,
+            parameters: 0,
+            numbered: None,
+            is_script: false,
+        })
+    }
+
     fn peek(&self) -> &Token {
         &self.tokens[self.pos].0
     }
@@ -279,6 +307,7 @@ impl Parser<'_> {
             table,
             columns,
             rows,
+            returning: self.returning()?,
         })
     }
 
@@ -415,6 +444,7 @@ impl Parser<'_> {
             table,
             changes,
             filter,
+            returning: self.returning()?,
         })
     }
 
@@ -422,7 +452,19 @@ impl Parser<'_> {
         self.expect_word("from")?;
         let table = self.identifier("a table name")?;
         let filter = self.filter()?;
-        Ok(Statement::Delete { table, filter })
+        Ok(Statement::Delete {
+            table,
+            filter,
+            returning: self.returning()?,
+        })
+    }
+
+    /// Parses a RETURNING clause, if there is one.
+    fn returning(&mut self) -> Result<Vec<Item>> {
+        match self.accept_word("returning") {
+            true => self.list(Self::item),
+            false => Ok(Vec::new()),
+        }
     }
 
     /// Parses a WHERE clause, if there is one.
@@ -645,6 +687,9 @@ impl Parser<'_> {
     }
 
     fn parameter(&mut self, number: Option<usize>) -> Result<Expr> {
+        if self.is_script {
+            return Err(self.error("a script can't have parameters"));
+        }
         if *self.numbered.get_or_insert(number.is_some()) != number.is_some() {
             return Err(self.error("either all parameters have numbers or none"));
         }
@@ -773,6 +818,7 @@ mod tests {
                 table: "t".into(),
                 changes: vec![("a".into(), int(1)), ("set".into(), eq(col("a"), int(2)))],
                 filter: Some(eq(col("a"), int(3))),
+                returning: Vec::new(),
             }
         );
         assert_eq!(
@@ -780,6 +826,7 @@ mod tests {
             Statement::Delete {
                 table: "t".into(),
                 filter: None,
+                returning: Vec::new(),
             }
         );
         for (sql, expected) in [
@@ -911,6 +958,7 @@ mod tests {
             Statement::Insert {
                 table: "t".into(),
                 columns: Some(vec!["a".into(), "b".into()]),
+                returning: Vec::new(),
                 rows: vec![
                     vec![int(1), Expr::Literal(Value::Text("it's".into()))],
                     vec![
@@ -1297,5 +1345,54 @@ mod tests {
         let many = |count: usize| format!("SELECT 1 IN ({}?)", "?, ".repeat(count - 1));
         assert_eq!(count(&many(65_535)), 65_535);
         assert!(error(&many(65_536)).0.contains("up to 65535 parameters"));
+    }
+
+    #[test]
+    fn returning() {
+        let items = vec![Item::All, Item::Expr(col("a"), "b".into())];
+        for (sql, expected) in [
+            ("INSERT INTO t VALUES (1) RETURNING *, a b", &items[..]),
+            ("UPDATE t SET a = 1 WHERE a = 2 RETURNING *, a AS b", &items),
+            ("UPDATE t SET a = b RETURNING *, a AS b;", &items),
+            ("DELETE FROM t RETURNING *, a AS b", &items),
+            ("DELETE FROM t WHERE returning RETURNING a", &items[..0]),
+        ] {
+            let (Statement::Insert { returning, .. }
+            | Statement::Update { returning, .. }
+            | Statement::Delete { returning, .. }) = parse(sql).unwrap()
+            else {
+                panic!("{sql}");
+            };
+            if expected.is_empty() {
+                assert_eq!(returning, [Item::Expr(col("a"), "a".into())], "{sql}");
+            } else {
+                assert_eq!(returning, expected, "{sql}");
+            }
+        }
+        assert!(parse("DELETE FROM t RETURNING").is_err());
+        assert!(parse("SELECT a FROM t RETURNING a").is_err());
+    }
+
+    #[test]
+    fn scripts() {
+        let parts = |sql: &str| -> Vec<String> {
+            let commands = parse_script(sql).unwrap().into_iter();
+            commands.map(|(_, part)| sql[part].to_string()).collect()
+        };
+        assert!(parts("").is_empty());
+        assert!(parts(" ; -- ;\n;").is_empty());
+        assert_eq!(
+            parts("-- a\nBEGIN; ;INSERT INTO t VALUES ('a;b') ;COMMIT"),
+            ["BEGIN", "INSERT INTO t VALUES ('a;b') ", "COMMIT"]
+        );
+        let error = |sql: &str| parse_script(sql).unwrap_err().to_string();
+        assert_eq!(
+            error("BEGIN;\nCOMMIT COMMIT"),
+            "syntax error at line 2, column 8: expected the end of the statement, found 'commit'"
+        );
+        assert_eq!(
+            error("SELECT ?"),
+            "syntax error at line 1, column 8: a script can't have parameters"
+        );
     }
 }

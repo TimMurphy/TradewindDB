@@ -5,7 +5,7 @@ use crate::changes::{self, Changes, KeyChanges, RowId};
 use crate::error::{Error, Result};
 use crate::expr;
 use crate::query::{self, Query, Read, Source};
-use crate::sql::ast::{Expr, Select, Statement};
+use crate::sql::ast::{Expr, Item, Select, Statement};
 use crate::storage::btree;
 use crate::storage::pager::Pager;
 use crate::storage::row;
@@ -32,7 +32,7 @@ pub enum QueryResult {
     Updated(u64),
     /// This many rows were deleted.
     Deleted(u64),
-    /// The rows a query found.
+    /// The rows that a query found, or what `RETURNING` gives back.
     Rows {
         columns: Vec<String>,
         rows: Vec<Vec<Value>>,
@@ -73,14 +73,79 @@ pub fn execute(
             table,
             columns,
             rows,
-        } => insert(pager, changes, catalog, &table, columns, rows),
+            returning,
+        } => insert(pager, changes, catalog, &table, columns, rows, returning),
         Statement::Select(statement) => select(pager, changes, catalog, *statement),
         Statement::Update {
             table,
             changes: assignments,
             filter,
-        } => update(pager, changes, catalog, &table, assignments, filter),
-        Statement::Delete { table, filter } => delete(pager, changes, catalog, &table, filter),
+            returning,
+        } => update(
+            pager,
+            changes,
+            catalog,
+            &table,
+            assignments,
+            filter,
+            returning,
+        ),
+        Statement::Delete {
+            table,
+            filter,
+            returning,
+        } => delete(pager, changes, catalog, &table, filter, returning),
+    }
+}
+
+/// What a statement gives back of the rows that it changes.
+struct Returning {
+    columns: Vec<String>,
+    exprs: Vec<Expr<usize>>,
+    rows: Vec<Vec<Value>>,
+}
+
+impl Returning {
+    /// Returns `None` if there is no such clause.
+    fn new(table: &Table, items: Vec<Item>) -> Result<Option<Returning>> {
+        if items.is_empty() {
+            return Ok(None);
+        }
+        let mut returning = Returning {
+            columns: Vec::new(),
+            exprs: Vec::new(),
+            rows: Vec::new(),
+        };
+        for item in items {
+            match item {
+                Item::All => {
+                    let names = table.columns.iter().map(|column| column.name.clone());
+                    returning.columns.extend(names);
+                    let columns = (0..table.columns.len()).map(Expr::Column);
+                    returning.exprs.extend(columns);
+                }
+                Item::Expr(expr, name) => {
+                    let (expr, _) = expr::bind(expr, &|name| table.resolve(name))?;
+                    returning.exprs.push(expr);
+                    returning.columns.push(name);
+                }
+            }
+        }
+        Ok(Some(returning))
+    }
+
+    fn add(&mut self, row: &[Value]) -> Result<()> {
+        let values = self.exprs.iter().map(|expr| expr::evaluate(expr, row));
+        self.rows.push(values.collect::<Result<_>>()?);
+        Ok(())
+    }
+
+    /// The result of a statement, which is `otherwise` without the clause.
+    fn finish(returning: Option<Returning>, otherwise: QueryResult) -> QueryResult {
+        match returning {
+            Some(Returning { columns, rows, .. }) => QueryResult::Rows { columns, rows },
+            None => otherwise,
+        }
     }
 }
 
@@ -91,8 +156,10 @@ fn insert(
     table: &str,
     columns: Option<Vec<String>>,
     rows: Vec<Vec<Expr>>,
+    returning: Vec<Item>,
 ) -> Result<QueryResult> {
     let table = catalog.table(table)?;
+    let mut returning = Returning::new(table, returning)?;
     // The index in the table of each value in VALUES.
     let targets = match columns {
         None => (0..table.columns.len()).collect(),
@@ -114,10 +181,14 @@ fn insert(
         pager.interrupter().check()?;
         let row = build_row(table, &targets, row)?;
         keys.add(table, None, Some(&row))?;
+        if let Some(returning) = &mut returning {
+            returning.add(&row)?;
+        }
         changes.insert(table.id, row::encode(&row)?)?;
     }
     changes::check_unique(pager, changes, catalog, table, &keys)?;
-    Ok(QueryResult::Inserted(count))
+    let result = QueryResult::Inserted(count);
+    Ok(Returning::finish(returning, result))
 }
 
 /// Evaluates one row of VALUES and checks it against the table.
@@ -184,8 +255,10 @@ fn update(
     table: &str,
     assignments: Vec<(String, Expr)>,
     filter: Option<Expr>,
+    returning: Vec<Item>,
 ) -> Result<QueryResult> {
     let table = catalog.table(table)?;
+    let mut returning = Returning::new(table, returning)?;
     let mut bound: Vec<(usize, Expr<usize>)> = Vec::with_capacity(assignments.len());
     for (name, value) in assignments {
         let index = table.column_index(&name)?;
@@ -207,6 +280,9 @@ fn update(
         }
         check_not_null(table, &new)?;
         keys.add(table, Some(row), Some(&new))?;
+        if let Some(returning) = &mut returning {
+            returning.add(&new)?;
+        }
         let new = row::encode(&new)?;
         // Checked here so that rows that can't be stored don't pile up.
         btree::check_size(&new)?;
@@ -220,7 +296,8 @@ fn update(
         changes.replace(table.id, id, row);
     }
     changes::check_unique(pager, changes, catalog, table, &keys)?;
-    Ok(QueryResult::Updated(count))
+    let result = QueryResult::Updated(count);
+    Ok(Returning::finish(returning, result))
 }
 
 fn delete(
@@ -229,11 +306,16 @@ fn delete(
     catalog: &Catalog,
     table: &str,
     filter: Option<Expr>,
+    returning: Vec<Item>,
 ) -> Result<QueryResult> {
     let table = catalog.table(table)?;
+    let mut returning = Returning::new(table, returning)?;
     let (mut ids, mut keys) = (Vec::new(), KeyChanges::default());
     scan(pager, changes, table, filter, |id, row| {
         ids.push(id);
+        if let Some(returning) = &mut returning {
+            returning.add(row)?;
+        }
         keys.add(table, Some(row), None)
     })?;
     changes::claim(pager, table.id, &ids)?;
@@ -241,7 +323,8 @@ fn delete(
         changes.remove(table.id, id);
     }
     changes::check_unique(pager, changes, catalog, table, &keys)?;
-    Ok(QueryResult::Deleted(ids.len() as u64))
+    let result = QueryResult::Deleted(ids.len() as u64);
+    Ok(Returning::finish(returning, result))
 }
 
 /// Calls `found` with the id and values of each row that meets the condition.

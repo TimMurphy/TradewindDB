@@ -4,6 +4,6 @@ pub mod ast;
 mod lexer;
 mod parser;
 
-pub use parser::parse;
 #[cfg(test)]
 pub use parser::parse_command;
+pub use parser::{parse, parse_script};

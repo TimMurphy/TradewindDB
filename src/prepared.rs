@@ -130,12 +130,14 @@ fn map_statement(statement: Statement, map: &dyn Fn(Expr) -> Result<Expr>) -> Re
             table,
             columns,
             rows,
+            returning,
         } => {
             let rows = rows.into_iter().map(|row| map_all(row, map));
             Statement::Insert {
                 table,
                 columns,
                 rows: rows.collect::<Result<_>>()?,
+                returning: map_items(returning, map)?,
             }
         }
         Statement::Select(select) => Statement::Select(Box::new(map_select(*select, map)?)),
@@ -143,6 +145,7 @@ fn map_statement(statement: Statement, map: &dyn Fn(Expr) -> Result<Expr>) -> Re
             table,
             changes,
             filter,
+            returning,
         } => {
             let changes = changes.into_iter();
             let changes = changes.map(|(column, value)| Ok((column, map(value)?)));
@@ -150,21 +153,23 @@ fn map_statement(statement: Statement, map: &dyn Fn(Expr) -> Result<Expr>) -> Re
                 table,
                 changes: changes.collect::<Result<_>>()?,
                 filter: filter.map(map).transpose()?,
+                returning: map_items(returning, map)?,
             }
         }
-        Statement::Delete { table, filter } => Statement::Delete {
+        Statement::Delete {
+            table,
+            filter,
+            returning,
+        } => Statement::Delete {
             table,
             filter: filter.map(map).transpose()?,
+            returning: map_items(returning, map)?,
         },
     })
 }
 
 fn map_select(mut select: Select, map: &dyn Fn(Expr) -> Result<Expr>) -> Result<Select> {
-    let items = select.items.into_iter().map(|item| match item {
-        Item::All => Ok(Item::All),
-        Item::Expr(expr, name) => Ok(Item::Expr(map(expr)?, name)),
-    });
-    select.items = items.collect::<Result<_>>()?;
+    select.items = map_items(select.items, map)?;
     let order = select.order.into_iter().map(|mut order| {
         order.expr = map(order.expr)?;
         Ok(order)
@@ -176,6 +181,14 @@ fn map_select(mut select: Select, map: &dyn Fn(Expr) -> Result<Expr>) -> Result<
     select.limit = select.limit.map(map).transpose()?;
     select.offset = select.offset.map(map).transpose()?;
     Ok(select)
+}
+
+fn map_items(items: Vec<Item>, map: &dyn Fn(Expr) -> Result<Expr>) -> Result<Vec<Item>> {
+    let items = items.into_iter().map(|item| match item {
+        Item::All => Ok(Item::All),
+        Item::Expr(expr, name) => Ok(Item::Expr(map(expr)?, name)),
+    });
+    items.collect()
 }
 
 fn map_all(exprs: Vec<Expr>, map: &dyn Fn(Expr) -> Result<Expr>) -> Result<Vec<Expr>> {
