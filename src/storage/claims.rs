@@ -20,6 +20,7 @@ use std::time::Duration;
 use super::disk::{Disk, FileId, Lock, LockKind};
 use super::pager::PageNo;
 use crate::error::{Error, Result};
+use crate::interrupt::Interrupter;
 
 pub const MAGIC: &[u8; 8] = b"TRADEWCL";
 const HEADER: usize = 32;
@@ -109,6 +110,7 @@ impl Claims {
         table: PageNo,
         keys: &[u64],
         deadline: Option<Duration>,
+        interrupter: &Interrupter,
     ) -> Result<Vec<u64>> {
         let unclaimed = |key: &&u64| !self.mine.contains(&(table, **key));
         let new: Vec<u64> = keys.iter().filter(unclaimed).copied().collect();
@@ -135,6 +137,7 @@ impl Claims {
             if missing.is_empty() {
                 break;
             }
+            interrupter.check()?;
             let mut time = pause;
             if let Some(deadline) = deadline {
                 let left = deadline.saturating_sub(disk.now());
@@ -430,7 +433,13 @@ mod tests {
                 claims.release(disk);
                 return Ok(Vec::new());
             }
-            claims.claim(disk, 1, &[key], Some(Duration::ZERO))
+            claims.claim(
+                disk,
+                1,
+                &[key],
+                Some(Duration::ZERO),
+                &Interrupter::default(),
+            )
         };
         for session in 0..3 {
             claim(session, session as u64 + 1).unwrap();
@@ -457,18 +466,22 @@ mod tests {
         let (mut one, mut one_disk) = start(&disk);
         let (mut two, mut two_disk) = start(&disk);
         let now = Some(Duration::ZERO);
-        one.claim(&mut one_disk, 1, &[1], now).unwrap();
-        two.claim(&mut two_disk, 1, &[2], now).unwrap();
-        let waits = two.claim(&mut two_disk, 1, &[1], now);
+        one.claim(&mut one_disk, 1, &[1], now, &Interrupter::default())
+            .unwrap();
+        two.claim(&mut two_disk, 1, &[2], now, &Interrupter::default())
+            .unwrap();
+        let waits = two.claim(&mut two_disk, 1, &[1], now, &Interrupter::default());
         assert!(matches!(waits, Err(Error::Timeout)));
-        let circle = one.claim(&mut one_disk, 1, &[2], None);
+        let circle = one.claim(&mut one_disk, 1, &[2], None, &Interrupter::default());
         assert!(matches!(circle, Err(Error::Conflict(_))) && !one.any());
         let start = one_disk.now();
-        one.claim(&mut one_disk, 1, &[1], None).unwrap();
+        one.claim(&mut one_disk, 1, &[1], None, &Interrupter::default())
+            .unwrap();
         assert!(one_disk.now() - start > MAX_PAUSE);
         // Only once.
         let start = one_disk.now();
-        one.claim(&mut one_disk, 1, &[3], None).unwrap();
+        one.claim(&mut one_disk, 1, &[3], None, &Interrupter::default())
+            .unwrap();
         assert_eq!(one_disk.now(), start);
     }
 
@@ -480,7 +493,7 @@ mod tests {
         let mut sessions: Vec<_> = (0..3).map(|_| start(&disk)).collect();
         let mut claim = |session: usize, keys: &[u64]| {
             let (claims, disk) = &mut sessions[session];
-            claims.claim(disk, 1, keys, Some(Duration::ZERO))
+            claims.claim(disk, 1, keys, Some(Duration::ZERO), &Interrupter::default())
         };
         for session in 0..3 {
             claim(session, &[session as u64 + 1]).unwrap();

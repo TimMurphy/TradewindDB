@@ -26,7 +26,8 @@ pub struct Source<'a> {
 
 pub type Row = Vec<Value>;
 
-pub trait Step {
+/// Steps borrow nothing, so that a query can be kept between rows.
+pub trait Step: Send + Sync {
     /// The next row, or `None` if there are no more.
     fn next(&mut self, source: &mut Source) -> Result<Option<Row>>;
 }
@@ -512,6 +513,8 @@ impl Read {
 
     pub fn next_with_id(&mut self, source: &mut Source) -> Result<Option<(RowId, Row)>> {
         while let Some((id, row)) = self.scan.next(source.pager, source.changes)? {
+            // Many rows can be in memory already, or in the same page.
+            source.pager.interrupter().check()?;
             self.check(&row)?;
             if meets(&self.filter, &row)? {
                 return Ok(Some((id, row)));

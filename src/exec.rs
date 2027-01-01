@@ -111,6 +111,7 @@ fn insert(
     let count = rows.len() as u64;
     let mut keys = KeyChanges::default();
     for row in rows {
+        pager.interrupter().check()?;
         let row = build_row(table, &targets, row)?;
         keys.add(table, None, Some(&row))?;
         changes.insert(table.id, row::encode(&row)?)?;
