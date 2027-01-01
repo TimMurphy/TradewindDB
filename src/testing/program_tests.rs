@@ -673,6 +673,43 @@ fn a_new_file_stays_locked_until_it_is_a_database() {
     std::fs::remove_file(&path).unwrap();
 }
 
+/// Sessions of other versions may take locks, write files or keep indexes in
+/// another way, so they must not share a database with this one.
+#[test]
+fn a_database_that_another_version_has_open_is_refused() {
+    let disk = disk_with_accounts(1);
+    let first = session(&disk);
+    let mut file = disk.program(None);
+    file.open_folder().unwrap();
+    let length = file.length(FileId::State).unwrap() as usize;
+    let mut state = vec![0; length];
+    file.read(FileId::State, 0, &mut state).unwrap();
+
+    assert_eq!(state[..12], *b"TRADEWST\x02\0\0\0");
+    // The first version had its slots where the version number is now.
+    let mut without_number = state.clone();
+    without_number.drain(8..16);
+    let mut newer = state.clone();
+    newer[8] += 1;
+    for other in [without_number, newer, state[..8].to_vec()] {
+        file.truncate(FileId::State, 0).unwrap();
+        file.write(FileId::State, 0, &other).unwrap();
+        let result = Database::open_on(Box::new(disk.program(None)));
+        assert!(matches!(result, Err(Error::Locked)));
+        // Nothing of the other version's has been touched.
+        assert!(disk.has_folder());
+        let mut now = vec![0; file.length(FileId::State).unwrap() as usize];
+        file.read(FileId::State, 0, &mut now).unwrap();
+        assert!(now == other);
+    }
+
+    file.truncate(FileId::State, 0).unwrap();
+    file.write(FileId::State, 0, &state).unwrap();
+    assert_eq!(balances(&mut session(&disk)).unwrap(), [(0, 100)]);
+    drop(first);
+    assert!(!disk.has_folder());
+}
+
 /// Otherwise somebody else could change the rows before every new attempt.
 #[test]
 fn a_statement_that_is_run_again_keeps_its_claims() {

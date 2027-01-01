@@ -164,7 +164,7 @@ Tables can have primary keys and indexes, so that finding a few rows doesn't mea
 ### Steps
 
 1. Trees with byte strings as keys, and the encoding of values. Done.
-2. The file format, the catalog's entries, and refusing other versions in the lock folder.
+2. The file format, the catalog's entries, and refusing other versions in the lock folder. Done.
 3. `PRIMARY KEY` and `UNIQUE` in `CREATE TABLE`, with indexes that are kept up to date, and claims.
 4. Finding rows through indexes.
 5. `CREATE INDEX`, built while others commit, and `DROP INDEX`.
@@ -179,13 +179,13 @@ Tables can have primary keys and indexes, so that finding a few rows doesn't mea
 - By convention, the name of a database file ends in `.tradewind`. This isn't enforced.
 - A database is one file of 4,096-byte pages, with up to two more files for the write-ahead logs while it is in use. Integers are little-endian.
 - Page 0 is the header: magic bytes, format version, page size, page count, the root page of the catalog, a random id that every checkpoint changes, a checksum, the first free page, and a counter that changes with every table definition. A file with the wrong magic, version or page size is refused.
-- The format version is 4. Files of versions 2 and 3 can still be opened, and are upgraded at once, because an older program wouldn't notice the second log. Files of version 1 are refused with advice to recreate them.
+- The format version is 5. Files of versions 2 to 4 can still be opened, and are upgraded at once, because an older program wouldn't notice the second log, or keep indexes up to date. Files of version 1 are refused with advice to recreate them.
 - Every page has a CRC-32C checksum of its number and contents, which is checked whenever the page is read from disk. It is in the last 4 bytes, except in page 0, where it follows the header so that both are in one disk sector.
 - Every table is a B+tree, and indexes will be too. Leaf pages hold keys and rows and link to the next leaf. Interior pages hold keys and child page numbers.
 - A table's rows are keyed by hidden, increasing 64-bit ids.
 - A tree's root page never moves.
 - A page that becomes empty is taken out of its tree, except for the root, and put on the list of free pages. New pages are taken from that list first. Pages that are only partly empty aren't merged, and the file never gets shorter.
-- The catalog, which holds the table definitions, is itself a B+tree.
+- The catalog, which holds the definitions of tables and indexes, is itself a B+tree. An index refers to its table by the table's root page, and to its columns by their positions.
 - An encoded row can be at most 1,000 bytes. A larger row is refused with an error.
 - A damaged file never causes a panic. Damage produces an error when the page it is in is read. A scan also checks that the leaf links agree with the interior pages.
 
@@ -203,6 +203,7 @@ Tables can have primary keys and indexes, so that finding a few rows doesn't mea
 ## Lock folder
 
 - While a database is open, there is a folder named after the database file with `-lock` added, such as `ports.tradewind-lock`. It has the files that sessions lock, and one in which they tell each other the state of the database: how far each log goes, which log commits go to, how much of it has been synced, and the newest header. The last session to close the database removes it. Nothing in it has to survive, and what a killed program leaves is replaced.
+- The file with the state starts with a version number, which changes with anything that sessions have to agree on: the files in the folder, the use of the locks, the formats of the logs and the database, and what a commit has to keep up to date. A session that finds another number while somebody has the database open fails with the error `Locked`, and touches nothing. Versions from before there was a number refuse a folder that has one. What another version left when it was killed is replaced like anything else.
 - Something else with the name of the folder, or a file in it that isn't the engine's, is refused and left alone. So are symbolic links.
 - The directory of the database has to be writable, even for reading, and the disk needs a little free space. On Unix, the folder is as accessible as the database.
 - Opening and closing take turns. The first session to open a database recovers it, and the last to close it does the final checkpoint.
@@ -234,7 +235,7 @@ Tables can have primary keys and indexes, so that finding a few rows doesn't mea
 - This relies on the drive writing each 512-byte sector completely or not at all.
 - A new database is written straight to the main file, with the header last.
 - On Unix, a database file with more than one hard link is refused, because each name would have a log of its own.
-- Any number of sessions can have a file open. Versions before this kept the file itself locked, and can't share it. The first session to open a database refuses it with an error of its own, `Locked`, if one of those has it open. It keeps an empty file locked until it has created the database. Older versions refuse a file of format version 4, but not the unreleased builds that already had that version, which must not be used at the same time.
+- Any number of sessions can have a file open. Versions before this kept the file itself locked, and can't share it. The first session to open a database refuses it with an error of its own, `Locked`, if one of those has it open. It keeps an empty file locked until it has created the database. Older versions refuse a file of the current format version. `Locked` is also the error if a version that does share files, but in another way, has the database open.
 
 ## Open questions
 
@@ -265,3 +266,4 @@ Tables can have primary keys and indexes, so that finding a few rows doesn't mea
 | 2027-01-01 | Added stress tests with real programs, which also run for a minute on every platform. Milestone 4 is done. |
 | 2027-01-01 | The tests of each platform run in four parts at the same time. |
 | 2027-01-01 | Planned milestone 5: primary keys and indexes, which can have several columns. A primary key is an index of its own, and `CREATE INDEX` doesn't hold up other commits. |
+| 2027-01-01 | Format version 5, with entries for indexes in the catalog. The lock folder has a version number, and sessions of versions that differ in it can't have a database open at the same time. |
