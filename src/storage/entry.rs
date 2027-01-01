@@ -9,6 +9,8 @@
 //! - A real number is its 8 bytes, the highest first, with the sign bit flipped.
 //!   If it is negative, all other bits are flipped too, because a larger exponent
 //!   makes it less.
+//! - A decimal is all of its digits as one number of 16 bytes, like an integer. In
+//!   a column, all have the same number of digits after the point.
 //! - Text is its UTF-8 bytes, which are in the order of the code points, and two
 //!   zeros to mark the end. A zero in the text itself is followed by 255.
 //! - The rest has no content.
@@ -28,6 +30,7 @@ const TEXT: u8 = 2;
 const FALSE: u8 = 3;
 const TRUE: u8 = 4;
 const REAL: u8 = 5;
+const DECIMAL: u8 = 6;
 
 /// The part of a key that stands for these values, which may be only those of
 /// the first columns of an index. Keys with these values start with it.
@@ -48,6 +51,10 @@ pub fn encode(values: &[Value]) -> Vec<u8> {
                     false => bits ^ 1 << 63,
                 };
                 bytes.extend(flipped.to_be_bytes());
+            }
+            Value::Decimal(d) => {
+                bytes.push(DECIMAL);
+                bytes.extend((d.digits() ^ i128::MIN).to_be_bytes());
             }
             Value::Text(s) => {
                 bytes.push(TEXT);
@@ -106,6 +113,7 @@ mod tests {
 
     use super::super::node::MAX_KEY;
     use super::*;
+    use crate::Decimal;
     use crate::testing::Random;
 
     /// What keys have to agree with: `NULL` first, then as SQL compares.
@@ -139,6 +147,14 @@ mod tests {
         values
     }
 
+    fn decimals() -> Vec<Value> {
+        let digits = [0, 1, 99, 1 << 64, 10i128.pow(38) - 1];
+        let all = digits.iter().flat_map(|digits| [-digits, *digits]);
+        let mut values = vec![Value::Null];
+        values.extend(all.map(|digits| Value::Decimal(Decimal::new(digits, 2).unwrap())));
+        values
+    }
+
     fn texts() -> Vec<Value> {
         let texts = [
             "",
@@ -165,7 +181,7 @@ mod tests {
     #[test]
     fn keys_are_in_the_order_of_the_values() {
         let booleans = vec![Value::Null, Value::Boolean(false), Value::Boolean(true)];
-        for kind in [integers(), reals(), texts(), booleans] {
+        for kind in [integers(), reals(), decimals(), texts(), booleans] {
             for a in &kind {
                 for b in &kind {
                     let (a, b) = (std::slice::from_ref(a), std::slice::from_ref(b));

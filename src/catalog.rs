@@ -25,7 +25,7 @@ use crate::storage::btree::{self, Cursor};
 use crate::storage::entry;
 use crate::storage::pager::{PageNo, Pager};
 use crate::storage::row;
-use crate::value::{DataType, Value};
+use crate::value::{DataType, Digits, Value};
 
 #[derive(Clone)]
 pub struct Table {
@@ -787,6 +787,10 @@ fn encode_type(data_type: DataType) -> i64 {
         DataType::Text => 2,
         DataType::Boolean => 3,
         DataType::Real => 4,
+        DataType::Decimal(digits) => {
+            let Digits { precision, scale } = digits.expect("a column has limits");
+            5 | i64::from(precision) << 8 | i64::from(scale) << 16
+        }
     }
 }
 
@@ -796,6 +800,16 @@ fn decode_type(code: i64) -> Result<DataType> {
         2 => Ok(DataType::Text),
         3 => Ok(DataType::Boolean),
         4 => Ok(DataType::Real),
+        _ if code & 255 == 5 => {
+            let (precision, scale) = (code >> 8 & 255, code >> 16);
+            if !(1..=38).contains(&precision) || !(0..=precision).contains(&scale) {
+                return Err(damaged());
+            }
+            Ok(DataType::Decimal(Some(Digits {
+                precision: precision as u8,
+                scale: scale as u8,
+            })))
+        }
         _ => Err(damaged()),
     }
 }

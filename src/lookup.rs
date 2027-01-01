@@ -434,8 +434,9 @@ fn collect_terms<'e>(
         } => {
             if let Expr::Column(column) = **operand
                 && let Some(values) = list.iter().map(constant).collect::<Option<Vec<_>>>()
+                && let data_type = table.columns[column].data_type
+                && !values.iter().any(|value| is_rounded(data_type, value))
             {
-                let data_type = table.columns[column].data_type;
                 let values = values.into_iter().filter(|value| *value != Value::Null);
                 let values = values.filter_map(|value| same(value, data_type));
                 terms.push((column, Test::OneOf(values.collect())));
@@ -459,6 +460,12 @@ fn same(value: Value, data_type: DataType) -> Option<Value> {
     is_same.then_some(value)
 }
 
+/// Whether values of this type are rounded to be compared with another. An index
+/// has them as they are.
+fn is_rounded(data_type: DataType, other: &Value) -> bool {
+    number::is_decimal(data_type) && matches!(other, Value::Real(_))
+}
+
 /// What a comparison with a value demands of a column of this type, unless it
 /// doesn't help.
 fn test(op: CompareOp, value: Value, data_type: DataType) -> Option<Test> {
@@ -466,6 +473,9 @@ fn test(op: CompareOp, value: Value, data_type: DataType) -> Option<Test> {
     // No comparison with NULL is true.
     if value == Value::Null {
         return never;
+    }
+    if is_rounded(data_type, &value) {
+        return None;
     }
     match op {
         CompareOp::NotEq => None,

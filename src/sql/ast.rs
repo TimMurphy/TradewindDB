@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use crate::error::Result;
 use crate::nested::Nested;
-use crate::value::{DataType, Value};
+use crate::value::{DataType, Exact};
 
 /// Anything that can be executed.
 #[derive(Debug, Clone, PartialEq)]
@@ -298,7 +298,7 @@ impl fmt::Display for Name {
 /// row once the names have been resolved.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expr<C = Name> {
-    Literal(Value),
+    Literal(Exact),
     /// The place, from 0, of a value that the program gives along with the SQL.
     /// It is a literal by the time the names are resolved.
     Parameter(usize),
@@ -363,6 +363,8 @@ pub struct Subquery<C = Name> {
     pub query: Arc<Nested>,
     /// What the query uses of the one around it: the values of its parameters.
     pub outer: Vec<Expr<C>>,
+    /// Whether the values that `IN` compares with are converted to `REAL` first.
+    pub as_real: bool,
 }
 
 /// What an expression uses of a subquery.
@@ -457,7 +459,7 @@ impl<C> Expr<C> {
         map: &mut dyn FnMut(Expr<C>) -> Result<Expr<D>>,
     ) -> Result<Expr<D>> {
         match self {
-            Expr::Literal(value) => Ok(Expr::Literal(value)),
+            Expr::Literal(Exact(value)) => Ok(Expr::Literal(Exact(value))),
             Expr::Parameter(index) => Ok(Expr::Parameter(index)),
             Expr::Column(name) => column(name).map(Expr::Column),
             Expr::Negate(operand) => map_box(operand, map).map(Expr::Negate),
@@ -533,6 +535,7 @@ fn map_subquery<C, D>(subquery: Subquery<C>, map: Map<C, D>) -> Result<Expr<D>> 
         operand: subquery.operand.map(&mut *map).transpose()?,
         query: subquery.query,
         outer: map_list(subquery.outer, map)?,
+        as_real: subquery.as_real,
     })))
 }
 
@@ -628,16 +631,18 @@ pub enum Function {
     Coalesce,
     Length,
     Lower,
+    Round,
     Substr,
     Upper,
 }
 
 impl Function {
-    const ALL: [Function; 6] = [
+    const ALL: [Function; 7] = [
         Function::Abs,
         Function::Coalesce,
         Function::Length,
         Function::Lower,
+        Function::Round,
         Function::Substr,
         Function::Upper,
     ];
@@ -648,6 +653,7 @@ impl Function {
             Function::Coalesce => "COALESCE",
             Function::Length => "LENGTH",
             Function::Lower => "LOWER",
+            Function::Round => "ROUND",
             Function::Substr => "SUBSTR",
             Function::Upper => "UPPER",
         }
@@ -662,6 +668,7 @@ impl Function {
 /// The function of an aggregate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Summary {
+    Avg,
     Count,
     Max,
     Min,
@@ -669,10 +676,17 @@ pub enum Summary {
 }
 
 impl Summary {
-    const ALL: [Summary; 4] = [Summary::Count, Summary::Max, Summary::Min, Summary::Sum];
+    const ALL: [Summary; 5] = [
+        Summary::Avg,
+        Summary::Count,
+        Summary::Max,
+        Summary::Min,
+        Summary::Sum,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
+            Summary::Avg => "AVG",
             Summary::Count => "COUNT",
             Summary::Max => "MAX",
             Summary::Min => "MIN",

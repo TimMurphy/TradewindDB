@@ -3,12 +3,13 @@
 use std::borrow::Cow;
 use std::cmp::Ordering;
 
+use crate::decimal::{Decimal, MAX_DIGITS};
 use crate::error::{Error, Result};
 use crate::number;
 use crate::sql::ast::{
     Aggregate, Cast, CompareOp, Expr, Function, Kind, Name, Operator, Subquery, Summary,
 };
-use crate::value::{DataType, Value};
+use crate::value::{DataType, Exact, Value};
 
 /// Finds the place and type of a column.
 pub type Resolve<'r> = dyn Fn(&Name) -> Result<(usize, ExprType)> + 'r;
@@ -82,8 +83,57 @@ pub fn bind_with_aggregates(expr: Expr, resolve: &Resolve) -> Result<(Expr<usize
         Some(data_type) => data_type,
         None => type_of(&bound, &types)?,
     };
+    convert_operands(&mut bound, &types);
+    convert_subquery(&mut bound, &types);
     convert_results(&mut bound, &types, data_type);
     Ok((bound, data_type))
+}
+
+/// Converts a `DECIMAL` that is compared with a `REAL`, so that an index or a hash
+/// table can be used to find what is equal after rounding. `types` has those of the
+/// operands. Without this, they are compared in the same way.
+pub fn convert_operands(expr: &mut Expr<usize>, types: &[ExprType]) {
+    let is_real = |place: usize| types[place] == Some(DataType::Real);
+    let is_decimal = |place: usize| types[place].is_some_and(number::is_decimal);
+    let others: Vec<&mut Expr<usize>> = match expr {
+        Expr::Compare(_, left, _) if is_decimal(0) && is_real(1) => {
+            return widen_in_place(left, DataType::Real);
+        }
+        Expr::Compare(_, _, right) => vec![right],
+        Expr::Between { low, high, .. } => vec![low, high],
+        Expr::In { list, .. } => list.iter_mut().collect(),
+        _ => return,
+    };
+    // The other way around, one operand could be compared with different types.
+    if is_real(0) {
+        for (other, place) in others.into_iter().zip(1..) {
+            if is_decimal(place) {
+                widen_in_place(other, DataType::Real);
+            }
+        }
+    }
+}
+
+fn widen_in_place(expr: &mut Expr<usize>, data_type: DataType) {
+    let operand = std::mem::replace(expr, Expr::Literal(Exact(Value::Null)));
+    *expr = widen(operand, data_type);
+}
+
+/// Does that for a subquery that gives the values for `IN`.
+fn convert_subquery(expr: &mut Expr<usize>, types: &[ExprType]) {
+    if let Expr::Subquery(subquery) = expr
+        && subquery.kind == Kind::In
+        && let (Some(Some(left)), Some(right)) = (types.first(), subquery.query.data_type)
+    {
+        if *left == DataType::Real && number::is_decimal(right) {
+            subquery.as_real = true;
+        } else if let Some(operand) = &mut subquery.operand
+            && number::is_decimal(*left)
+            && right == DataType::Real
+        {
+            widen_in_place(operand, DataType::Real);
+        }
+    }
 }
 
 /// Gives all results of `CASE` and `COALESCE` the same type. `types` has those of
@@ -112,8 +162,7 @@ fn convert_results(expr: &mut Expr<usize>, types: &[ExprType], common: ExprType)
     };
     for (place, result) in results {
         if types[place].is_some_and(|data_type| data_type != common) {
-            let operand = std::mem::replace(result, Expr::Literal(Value::Null));
-            *result = widen(operand, common);
+            widen_in_place(result, common);
         }
     }
 }
@@ -141,7 +190,7 @@ fn type_of(expr: &Expr<usize>, types: &[ExprType]) -> Result<ExprType> {
     };
     let boolean = Some(DataType::Boolean);
     Ok(match expr {
-        Expr::Literal(value) => value.data_type(),
+        Expr::Literal(Exact(value)) => value.data_type(),
         Expr::Parameter(_) => unreachable!("values have taken their place"),
         Expr::Column(_) => unreachable!("only the table knows its type"),
         Expr::Negate(_) => {
@@ -245,10 +294,26 @@ fn type_of_aggregate(aggregate: &Aggregate<usize>, types: &[ExprType]) -> Result
         Summary::Count => Some(DataType::Integer),
         Summary::Sum => {
             check_number(types[0], name)?;
-            types[0].or(Some(DataType::Integer))
+            // It can have more digits than the values.
+            let sum = types[0].map(without_limits);
+            sum.or(Some(DataType::Integer))
+        }
+        Summary::Avg => {
+            check_number(types[0], name)?;
+            let mean = types[0].map(without_limits);
+            mean.filter(|mean| number::is_decimal(*mean))
+                .or(Some(DataType::Real))
         }
         Summary::Min | Summary::Max => types[0],
     })
+}
+
+/// The type of what is calculated from values of a type.
+fn without_limits(data_type: DataType) -> DataType {
+    match data_type {
+        DataType::Decimal(_) => DataType::Decimal(None),
+        other => other,
+    }
 }
 
 fn type_of_call(function: Function, types: &[ExprType]) -> Result<ExprType> {
@@ -256,6 +321,7 @@ fn type_of_call(function: Function, types: &[ExprType]) -> Result<ExprType> {
     let (fits, expected) = match function {
         Function::Coalesce => (count >= 1, "at least one value"),
         Function::Substr => (count == 2 || count == 3, "a text and one or two numbers"),
+        Function::Round => (count == 1 || count == 2, "one or two numbers"),
         _ => (count == 1, "one value"),
     };
     let name = function.name();
@@ -275,6 +341,13 @@ fn type_of_call(function: Function, types: &[ExprType]) -> Result<ExprType> {
         Function::Abs => {
             check_number(types[0], name)?;
             types[0].or(Some(DataType::Integer))
+        }
+        Function::Round => {
+            check_number(types[0], name)?;
+            if let Some(places) = types.get(1) {
+                check_type(*places, DataType::Integer, name)?;
+            }
+            types[0].map(without_limits).or(Some(DataType::Integer))
         }
         Function::Length => {
             check_type(types[0], DataType::Text, name)?;
@@ -315,9 +388,9 @@ fn check_number(actual: ExprType, user: &str) -> Result<()> {
 /// Checks that a value can be used for a type, maybe after [`number::widen`].
 pub fn check_type(actual: ExprType, expected: DataType, user: &str) -> Result<()> {
     match actual {
-        Some(actual) if number::common(actual, expected) != Some(expected) => Err(Error::Type(
-            format!("{user} needs {expected}, but was given {actual}"),
-        )),
+        Some(actual) if !number::can_widen(actual, expected) => Err(Error::Type(format!(
+            "{user} needs {expected}, but was given {actual}"
+        ))),
         _ => Ok(()),
     }
 }
@@ -372,7 +445,7 @@ pub fn value<'a>(
     runner: &mut dyn Runner,
 ) -> Result<Cow<'a, Value>> {
     match expr {
-        Expr::Literal(value) => Ok(Cow::Borrowed(value)),
+        Expr::Literal(Exact(value)) => Ok(Cow::Borrowed(value)),
         Expr::Column(index) => Ok(Cow::Borrowed(&row[*index])),
         Expr::Calculate(first, rest) => calculate_all(first, rest, row, runner),
         Expr::Call(Function::Coalesce, arguments) => coalesce(arguments, row, runner),
@@ -432,12 +505,13 @@ fn truth_value<'a>(
 }
 
 fn negate(operand: &Expr<usize>, row: &[Value], runner: &mut dyn Runner) -> Result<Value> {
-    Ok(match *value(operand, row, runner)? {
+    Ok(match &*value(operand, row, runner)? {
         Value::Integer(i) => {
             let negated = i.checked_neg();
             Value::Integer(negated.ok_or_else(|| out_of_range(format_args!("-({i})")))?)
         }
         Value::Real(r) => Value::Real(0.0 - r),
+        Value::Decimal(d) => Value::Decimal(d.negate()),
         _ => Value::Null,
     })
 }
@@ -612,15 +686,11 @@ fn calculate(operator: Operator, left: Cow<Value>, right: &Value) -> Result<Valu
             text.push_str(b);
             return Ok(Value::Text(text));
         }
-        (Value::Real(a), Value::Real(b)) => return calculate_real(operator, *a, *b),
-        (Value::Integer(_), Value::Real(b)) => {
-            let a = to_real(&left)?;
-            return calculate_real(operator, a, *b);
+        (Value::Null, _) | (_, Value::Null) => return Ok(Value::Null),
+        (Value::Real(_), _) | (_, Value::Real(_)) => {
+            return calculate_real(operator, to_real(&left)?, to_real(right)?);
         }
-        (Value::Real(a), Value::Integer(_)) => {
-            return calculate_real(operator, *a, to_real(right)?);
-        }
-        _ => return Ok(Value::Null),
+        (left, right) => return calculate_decimal(operator, to_decimal(left)?, to_decimal(right)?),
     };
     let result = match operator {
         Operator::Add => a.checked_add(b),
@@ -640,11 +710,39 @@ fn calculate(operator: Operator, left: Cow<Value>, right: &Value) -> Result<Valu
     Ok(Value::Integer(result))
 }
 
-fn to_real(integer: &Value) -> Result<f64> {
-    match number::widen(integer.clone(), DataType::Real)? {
+fn to_real(number: &Value) -> Result<f64> {
+    match number::widen(number.clone(), DataType::Real)? {
         Value::Real(real) => Ok(real),
-        _ => unreachable!("this is an integer"),
+        _ => unreachable!("this is a number"),
     }
+}
+
+fn to_decimal(number: &Value) -> Result<Decimal> {
+    match number::widen(number.clone(), DataType::Decimal(None))? {
+        Value::Decimal(decimal) => Ok(decimal),
+        _ => unreachable!("this is an exact number"),
+    }
+}
+
+fn calculate_decimal(operator: Operator, a: Decimal, b: Decimal) -> Result<Value> {
+    let result = match operator {
+        Operator::Add => a.add(&b),
+        Operator::Subtract => a.subtract(&b),
+        Operator::Multiply => a.multiply(&b),
+        Operator::Divide | Operator::Remainder if b.digits() == 0 => {
+            return Err(Error::Arithmetic(format!("{a} can't be divided by zero")));
+        }
+        Operator::Divide => a.divide(&b),
+        Operator::Remainder => a.remainder(&b),
+        Operator::Concat => unreachable!("this is for texts"),
+    };
+    let error = || {
+        let symbol = symbol(operator);
+        Error::Arithmetic(format!(
+            "{a} {symbol} {b} has more than {MAX_DIGITS} digits"
+        ))
+    };
+    result.map(Value::Decimal).ok_or_else(error)
 }
 
 fn calculate_real(operator: Operator, a: f64, b: f64) -> Result<Value> {
@@ -684,6 +782,16 @@ fn apply(function: Function, arguments: &[Cow<Value>]) -> Result<Value> {
                 .ok_or_else(|| out_of_range(format_args!("ABS({i})")))?,
         ),
         (Function::Abs, [Value::Real(r)]) => Value::Real(r.abs()),
+        (Function::Abs, [Value::Decimal(d)]) => Value::Decimal(d.abs()),
+        (Function::Round, [_, Value::Null]) => Value::Null,
+        (Function::Round, [value, rest @ ..]) => {
+            let places = match rest {
+                [Value::Integer(places)] => *places,
+                _ => 0,
+            };
+            let rounded = number::round(value, places);
+            rounded.ok_or_else(|| out_of_range(format_args!("ROUND({value}, {places})")))?
+        }
         (Function::Length, [Value::Text(text)]) => Value::Integer(text.chars().count() as i64),
         (Function::Lower, [Value::Text(text)]) => Value::Text(text.to_ascii_lowercase()),
         (Function::Upper, [Value::Text(text)]) => Value::Text(text.to_ascii_uppercase()),
