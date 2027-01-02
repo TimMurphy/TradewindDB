@@ -96,6 +96,42 @@ impl Statement {
     pub fn is_query(&self) -> bool {
         matches!(self, Statement::Select(_) | Statement::Explain(_))
     }
+
+    /// Whether it changes rows of a table and nothing else, and has no query in it.
+    /// Then how long it takes depends only on the pages that it reads.
+    pub fn changes_rows_without_query(&self) -> bool {
+        let plain = |expr: &Expr| !crate::nested::has_subquery(expr);
+        let items = |items: &[Item]| {
+            items.iter().all(|item| match item {
+                Item::All(_) => true,
+                Item::Expr(expr, _) => plain(expr),
+            })
+        };
+        let assignments = |changes: &[(String, Expr)], filter: &Option<Expr>| {
+            changes.iter().all(|(_, expr)| plain(expr)) && filter.iter().all(plain)
+        };
+        match self {
+            Statement::Insert(insert) => {
+                let NewRows::Values(rows) = &insert.rows else {
+                    return false;
+                };
+                let update = insert.conflict.as_ref().and_then(|c| c.update.as_ref());
+                rows.iter().flatten().all(plain)
+                    && update.is_none_or(|update| assignments(&update.changes, &update.filter))
+                    && items(&insert.returning)
+            }
+            Statement::Update {
+                changes,
+                filter,
+                returning,
+                ..
+            } => assignments(changes, filter) && items(returning),
+            Statement::Delete {
+                filter, returning, ..
+            } => filter.iter().all(plain) && items(returning),
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

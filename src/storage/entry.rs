@@ -101,6 +101,7 @@ fn encode_content(content: &[u8], bytes: &mut Vec<u8>) {
 
 /// The key and value of a row's entry in an index. `values` are those of the
 /// index's columns. Fails if they are too large.
+#[cfg(test)]
 pub fn entry(values: &[Value], unique: bool, row: u64) -> Result<(Vec<u8>, Vec<u8>)> {
     let (mut key, mut value) = (encode(values), Vec::new());
     let id = row.to_be_bytes();

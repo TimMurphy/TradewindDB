@@ -2339,6 +2339,118 @@ fn a_database_that_another_version_has_open_is_refused() {
     assert!(!disk.has_folder());
 }
 
+/// A statement that is a transaction of its own keeps others from committing instead
+/// of writing which rows it has, so it needs few operations, however many sessions
+/// there are. It still waits for a transaction that has its row.
+#[test]
+fn a_single_statement_writes_no_claims() {
+    let disk = disk_with_accounts(3);
+    let mut sessions: Vec<_> = (0..6).map(|_| session(&disk)).collect();
+    for db in &mut sessions {
+        set(db, 0, 1).unwrap();
+    }
+    let counts: Vec<_> = sessions
+        .iter_mut()
+        .map(|db| {
+            let before = disk.operations();
+            set(db, 0, 2).unwrap();
+            disk.operations() - before
+        })
+        .collect();
+    // With claims, it was more than twice as many, and more for each other session.
+    assert!(counts.iter().all(|&count| count <= 20), "{counts:?}");
+
+    let (holder, others) = sessions.split_first_mut().unwrap();
+    holder.execute("BEGIN").unwrap();
+    set(holder, 1, 3).unwrap();
+    let waiting = &mut others[0];
+    waiting.set_wait_limit(Some(Duration::ZERO));
+    assert!(matches!(set(waiting, 1, 4), Err(Error::Timeout)));
+    set(waiting, 2, 4).unwrap();
+    holder.execute("COMMIT").unwrap();
+    set(waiting, 1, 5).unwrap();
+    assert_eq!(balances(waiting).unwrap(), [(0, 2), (1, 5), (2, 4)]);
+}
+
+/// A single statement sees commits that aren't synced yet. If it changes nothing
+/// because of one, telling so would be acting on what a power failure can undo.
+#[test]
+fn a_single_statement_does_not_report_what_is_not_synced() {
+    for sql in [
+        "UPDATE a SET note = 1 WHERE balance = 100",
+        "DELETE FROM a WHERE balance = 100",
+    ] {
+        let disk = disk_with_accounts(1);
+        let (mut writer, mut other) = (session(&disk), session(&disk));
+        let (mut reader, mut checked) = (session(&disk), false);
+        let done = Arc::new(Mutex::new(false));
+        let seen = done.clone();
+        disk.interrupt(Lock::Sync, move || {
+            if std::mem::replace(&mut checked, true) {
+                return;
+            }
+            // The row no longer has this balance, but only in a commit that can
+            // still be lost.
+            let result = other.execute(sql);
+            // So by now it can't be.
+            assert_eq!(
+                balances(&mut reader).unwrap(),
+                [(0, 1)],
+                "{sql}: {result:?}"
+            );
+            *seen.lock().unwrap() = true;
+        });
+        set(&mut writer, 0, 1).unwrap();
+        assert!(*done.lock().unwrap());
+    }
+}
+
+/// Reading the definitions doesn't count as part of a single statement, which
+/// could otherwise fail for being too large.
+#[test]
+fn a_single_statement_can_follow_a_change_of_definitions() {
+    let disk = disk_with_accounts(1);
+    let (mut db, mut other) = (session(&disk), session(&disk));
+    set(&mut db, 0, 1).unwrap();
+    other.execute("CREATE TABLE b (id INTEGER)").unwrap();
+    db.pager.set_alone_limit(0);
+    set(&mut db, 0, 2).unwrap();
+    db.execute("INSERT INTO b VALUES (1)").unwrap();
+    assert_eq!(balances(&mut db).unwrap(), [(0, 2)]);
+}
+
+/// A query can take long without reading many pages, so a statement with one
+/// doesn't keep others from committing while it runs.
+#[test]
+fn only_statements_without_queries_keep_others_from_committing() {
+    let is_alone = |sql: &str| {
+        let Command::Statement(statement) = parse_command(sql).unwrap() else {
+            unreachable!()
+        };
+        statement.changes_rows_without_query()
+    };
+    assert!(is_alone(
+        "INSERT INTO a VALUES (1, 2, 3), (4, 5, 6) RETURNING *"
+    ));
+    assert!(is_alone(
+        "UPDATE a SET note = note + 1 WHERE id IN (1, 2) RETURNING id"
+    ));
+    assert!(is_alone("DELETE FROM a WHERE id = 1"));
+    assert!(!is_alone("SELECT * FROM a"));
+    assert!(!is_alone("INSERT INTO a SELECT * FROM a"));
+    assert!(!is_alone(
+        "INSERT INTO a VALUES ((SELECT max(id) FROM a), 2, 3)"
+    ));
+    assert!(!is_alone(
+        "INSERT INTO a VALUES (1, 2, 3) RETURNING (SELECT count(*) FROM a)"
+    ));
+    assert!(!is_alone("UPDATE a SET note = (SELECT count(*) FROM a)"));
+    assert!(!is_alone(
+        "UPDATE a SET note = 1 WHERE EXISTS (SELECT 1 FROM a)"
+    ));
+    assert!(!is_alone("DELETE FROM a WHERE id IN (SELECT id FROM a)"));
+}
+
 /// Otherwise somebody else could change the rows before every new attempt.
 #[test]
 fn a_statement_that_is_run_again_keeps_its_claims() {
@@ -2359,6 +2471,8 @@ fn a_statement_that_is_run_again_keeps_its_claims() {
     });
     // This isn't waiting, so it works without any time for that.
     db.set_wait_limit(Some(Duration::ZERO));
+    // As for a statement that changes many rows.
+    db.pager.set_alone_limit(0);
     db.execute("UPDATE a SET note = 1").unwrap();
     assert_eq!(*refused.lock().unwrap(), Some(true));
     assert_eq!(balances(&mut db).unwrap(), [(0, 1)]);
