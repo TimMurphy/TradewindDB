@@ -11,11 +11,18 @@
 //! | 0 | The bytes | Puts them there |
 //! | 1 | Nothing | Puts zeros there |
 //! | 2 | A `u16`: where from | Moves bytes there from elsewhere in the page |
+//! | 3 | Nothing | Takes a cell out of a B+tree page |
 //!
 //! Moving is for the cells of a B+tree page, which move up when one above them is taken
 //! out. Whether something moved is a guess. A wrong guess only makes the changes longer,
 //! because what the other steps have to do is found by comparing.
+//!
+//! In the last kind of step, the first number has the cell's place among the slots of
+//! the page as it is by then, and the second is the size of the cell. It does what
+//! [`node::take_out`] does. These steps aren't found by comparing: whoever takes the
+//! cells out says so, with [`removals`].
 
+use super::node;
 use super::pager::{PAGE_END, PAGE_SIZE, Page};
 
 /// The most bytes that the changes to a page may take. Beyond that, the whole page is
@@ -25,6 +32,7 @@ pub const MAX: usize = 1024;
 const PUT: usize = 0;
 const ZERO: usize = 1;
 const MOVE: usize = 2;
+const REMOVE: usize = 3;
 
 /// The size of a step without its bytes.
 const STEP: usize = 4;
@@ -71,6 +79,19 @@ pub fn encode(base: &Page, page: &Page, out: &mut Vec<u8>) -> bool {
         }
     }
     out.len() - start <= MAX
+}
+
+/// Appends the changes that take cells out of a B+tree page, one after the other: for
+/// each its place among the slots by then, and its size. Returns `false` if they would
+/// be longer than [`MAX`].
+pub fn removals(cells: &[(u16, u16)], out: &mut Vec<u8>) -> bool {
+    if cells.len() * STEP > MAX {
+        return false;
+    }
+    for &(index, size) in cells {
+        step(out, REMOVE, usize::from(index), usize::from(size));
+    }
+    true
 }
 
 fn step(out: &mut Vec<u8>, kind: usize, at: usize, length: usize) {
@@ -135,6 +156,10 @@ pub fn apply(page: &mut Page, mut changes: &[u8]) -> Option<()> {
         let first = take(&mut changes)?;
         let (kind, at) = (first >> 12, first & 0xFFF);
         let length = take(&mut changes)?;
+        if kind == REMOVE {
+            node::take_out(page, at, length)?;
+            continue;
+        }
         let target = page.get_mut(at..at + length)?;
         match kind {
             PUT => {
@@ -305,7 +330,10 @@ mod tests {
             changes.extend_from_slice(&[0; 2]);
             apply(&mut page, &changes)
         };
-        assert!(step_of(3, 0, 0).is_none());
+        assert!(step_of(4, 0, 0).is_none());
+        // There are 3 cells, and none is that long.
+        assert!(step_of(REMOVE, 3, 20).is_none());
+        assert!(step_of(REMOVE, 0, 4000).is_none());
         assert!(step_of(ZERO, 4000, 97).is_none());
         assert!(step_of(PUT, 4095, 2).is_none());
         assert!(step_of(MOVE, 0, 4097).is_none());
@@ -313,5 +341,44 @@ mod tests {
         step(&mut from_the_end, MOVE, 0, 10);
         from_the_end.extend_from_slice(&4090u16.to_le_bytes());
         assert!(apply(&mut page, &from_the_end).is_none());
+    }
+
+    #[test]
+    fn cells_are_taken_out_again() {
+        let mut random = Random::new(3);
+        for round in 0..300 {
+            let base = leaf(1 + random.below(100));
+            let count = node::count(&base).unwrap();
+            let mut indexes: Vec<usize> = (0..count).collect();
+            indexes.retain(|_| random.below(4) == 0 || round % 50 == 0);
+
+            // One after the other, and all at once.
+            let mut one_by_one = base;
+            let mut cells = Vec::new();
+            for (before, &index) in indexes.iter().enumerate() {
+                let size = 8 + 2 + node::cell::<u64>(&base, index).unwrap().1.len();
+                cells.push(((index - before) as u16, size as u16));
+                node::remove::<u64>(&mut one_by_one, index - before).unwrap();
+            }
+            let mut at_once = base;
+            let sizes = node::remove_all::<u64>(&mut at_once, &indexes).unwrap();
+            assert!(at_once == one_by_one, "round {round}");
+            let sizes: Vec<u16> = sizes.iter().map(|&size| size as u16).collect();
+            assert_eq!(sizes, cells.iter().map(|cell| cell.1).collect::<Vec<_>>());
+
+            let mut changes = Vec::new();
+            assert!(removals(&cells, &mut changes));
+            assert_eq!(changes.len(), 4 * indexes.len());
+            let mut applied = base;
+            apply(&mut applied, &changes).unwrap();
+            assert!(applied == at_once, "round {round}");
+        }
+        // Too many for one frame.
+        assert!(!removals(&[(0, 10); 257], &mut Vec::new()));
+        // Not in ascending order.
+        let mut page = leaf(10);
+        assert!(node::remove_all::<u64>(&mut page, &[3, 3]).is_err());
+        assert!(node::remove_all::<u64>(&mut page, &[3, 10]).is_err());
+        assert!(page == leaf(10));
     }
 }

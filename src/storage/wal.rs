@@ -69,7 +69,7 @@ use super::state::{LogState, LogStatus, State};
 use crate::error::{Error, Result};
 
 const MAGIC: &[u8; 8] = b"TRADEWAL";
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 /// The version that had no changes, only pages.
 const PAGES_ONLY: u32 = 1;
 /// The sizes of the log's header and of a frame's. Both end with a checksum.
@@ -396,9 +396,9 @@ impl Wal {
                     },
                 );
             }
-            if contents.header.version == PAGES_ONLY {
-                // Whoever reads the log as that version finds no valid frame where one
-                // with changes is, and would take it for the end of the log.
+            if contents.header.version != VERSION {
+                // Whoever reads the log as an older version finds no valid frame where
+                // one is that it doesn't know, and would take it for the end of the log.
                 let header = Header {
                     version: VERSION,
                     ..contents.header
@@ -1474,7 +1474,7 @@ fn read_header(disk: &mut dyn Disk, file: FileId, file_length: u64) -> Result<Op
     let version = read_u32(&bytes, 8);
     if length < HEADER
         || bytes[..8] != *MAGIC
-        || ![PAGES_ONLY, VERSION].contains(&version)
+        || !(PAGES_ONLY..=VERSION).contains(&version)
         || read_u32(&bytes, end) != crc32c(&[&bytes[..end]])
     {
         return Ok(None);

@@ -168,12 +168,12 @@ Columns are counted from 0 everywhere. Dropped ones count too.
 
 ## Logs
 
-A commit first goes to one of two files beside the database, whose names end with `-log` and `-log2`. Their pages are copied to the database later, at the latest when the last program closes it. The logs are then deleted. They have a version of their own, which is 2. They start with a header:
+A commit first goes to one of two files beside the database, whose names end with `-log` and `-log2`. Their pages are copied to the database later, at the latest when the last program closes it. The logs are then deleted. They have a version of their own, which is 3. They start with a header:
 
 | Bytes | | |
 | --- | --- | --- |
 | 0–7 | | The letters `TRADEWAL` |
-| 8–11 | `u32` | The version of the log: 2, or 1 |
+| 8–11 | `u32` | The version of the log: 3, or an earlier one |
 | 12–15 | `u32` | The size of a page: 4096 |
 | 16–23 | `u64` | What the log builds on: the random number in the header of the database, or that of the other log |
 | 24–31 | `u64` | The random number of this log. The database gets it when the log is copied |
@@ -214,6 +214,14 @@ The changes are steps, one after the other. Each starts with two `u16`s. The upp
 | 0 | That many bytes | Put them there |
 | 1 | Nothing | Put that many zeros there |
 | 2 | A `u16`: where from | Copy that many bytes there from that place in the page, as it is by then. The two parts can overlap |
+| 3 | Nothing | Take a cell out of the page, which is a page of a tree |
+
+In step 3, the first number doesn't have a place in the page, but which slot has the cell, counted from 0 in the page as it is by then. The second is the size of the cell, with its key and lengths. With *n* slots, the lowest cell at byte *c*, and the cell at byte *s*:
+
+1. Move the bytes from *c* up to *s* towards the end of the page by the size of the cell, and fill the place of the first of them with as many zeros.
+2. Take the slot out, move the slots after it down by one, and put 0 where the last one was.
+3. Add the size of the cell to each slot that was less than *s*.
+4. The page has *n* − 1 cells, and the lowest is at *c* plus the size of the cell.
 
 ### From one log to the next
 
@@ -221,7 +229,7 @@ The changes in a log can build on a page of the other log, or of the database. B
 
 A log is copied to the database without the pages that it only has changes to. The log after it has them. So a page of the database is never needed for reading while it is being written, and one that a power failure leaves half written is in a log as a whole.
 
-Version 1 had only frames with pages and no flags but bit 0. A log of that version can be read as one of version 2.
+Version 1 had only frames with pages and no flags but bit 0, and version 2 didn't have step 3. A log of these versions can be read as one of version 3.
 
 Later versions can also open a database that an earlier one has left with logs.
 

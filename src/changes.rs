@@ -13,7 +13,7 @@ use crate::foreign::References;
 use crate::identity::Numbers;
 use crate::lookup::{Lookup, Ordered};
 use crate::query::Source;
-use crate::storage::btree::{self, Cursor, Key};
+use crate::storage::btree::{self, Cursor, Key, Near};
 use crate::storage::large::{NewRow, Pending, Values, Writer};
 use crate::storage::pager::{PageNo, Pager};
 use crate::storage::{entry, row};
@@ -272,11 +272,16 @@ impl TableChanges {
         };
         let mut writer = Writer::new(table.values, &self.large);
         // Rows can take over each other's keys, so all old entries go before
-        // there are any new ones.
-        let mut entries = Vec::new();
+        // there are any new ones. Both are sorted first, for each index, so that those
+        // of many rows are done one page after the other. The rows are in that order
+        // already.
+        let mut old_entries = vec![Vec::new(); indexes.len()];
+        let mut entries = vec![Vec::new(); indexes.len()];
+        let mut removed = Vec::new();
+        let mut near = Near::default();
         for (&id, row) in &self.stored {
             if !indexes.is_empty() || table.values != 0 {
-                let cell = btree::get(pager, root, &id)?;
+                let cell = btree::get_near(pager, root, &id, &mut near)?;
                 let cell = cell.ok_or_else(|| Error::corrupt("a row is missing"))?;
                 let cell = cell.to_vec();
                 let old_row = values.row(pager, Cow::Borrowed(&cell))?;
@@ -307,21 +312,30 @@ impl TableChanges {
                         None => None,
                     };
                     if new.as_ref() != Some(&old) {
-                        btree::remove(pager, target.index.root, &old.0)?;
-                        entries.extend(new.map(|new| (number, new)));
+                        old_entries[number].push(old.0);
+                        entries[number].extend(new);
                     }
                 }
             }
             match row {
                 Some(row) => {
                     let cell = writer.add(pager, row)?;
-                    btree::replace(pager, root, &id, &cell)?;
+                    btree::replace_near(pager, root, &id, &cell, &mut near)?;
                 }
-                None => btree::remove(pager, root, &id)?,
+                None => removed.push(id),
             }
         }
-        for (number, entry) in entries {
-            indexes[number].add(pager, &entry)?;
+        btree::remove_all(pager, root, &removed)?;
+        for (target, mut keys) in indexes.iter().zip(old_entries) {
+            keys.sort_unstable();
+            btree::remove_all(pager, target.index.root, &keys)?;
+        }
+        for (target, mut entries) in indexes.iter_mut().zip(entries) {
+            entries.sort_unstable();
+            let mut near = Near::default();
+            for entry in &entries {
+                target.add(pager, entry, &mut near)?;
+            }
         }
         let first = match self.new.is_empty() {
             true => 0,
@@ -346,7 +360,7 @@ impl TableChanges {
                     if target.index.has_row(id)
                         && let Some(entry) = target.entry(&row, id)?
                     {
-                        target.add(pager, &entry)?;
+                        target.add(pager, &entry, &mut Near::default())?;
                     }
                 }
             }
@@ -379,8 +393,14 @@ impl Target<'_> {
         }
     }
 
-    fn add(&mut self, pager: &mut Pager, (key, value): &(Vec<u8>, Vec<u8>)) -> Result<()> {
-        if !self.failed && !btree::insert_new(pager, self.index.root, key, value)? {
+    fn add(
+        &mut self,
+        pager: &mut Pager,
+        (key, value): &(Vec<u8>, Vec<u8>),
+        near: &mut Near,
+    ) -> Result<()> {
+        let root = self.index.root;
+        if !self.failed && !btree::insert_new_near(pager, root, key, value, near)? {
             self.does_not_fit()?;
         }
         Ok(())
