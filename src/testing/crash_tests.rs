@@ -957,7 +957,7 @@ fn a_log_of_version_1_is_recovered() {
         frame_ends(&log),
         [1, 2, 3].map(|frames| 44 + frames * (36 + PAGE_SIZE))
     );
-    assert_eq!(log[8..12], [2, 0, 0, 0]);
+    assert_eq!(log[8..12], [3, 0, 0, 0]);
     log[8] = 1;
     let checksum = crc32c(&[&log[..40]]);
     log[40..44].copy_from_slice(&checksum.to_le_bytes());
@@ -990,10 +990,10 @@ fn a_log_has_only_changes_to_few_pages() {
     commit(&mut db, &rows).unwrap();
     drop(db);
     let mut db = open(&disk).unwrap();
-    // That is 7 pages.
-    db.pager.set_checkpoint_size(30_000);
+    // That is 2 pages, and it may have only changes to four times as many.
+    db.pager.set_checkpoint_size(8_200);
     // Four rows are in a page.
-    for id in (0..48).step_by(4) {
+    for id in (0..40).step_by(4) {
         db.execute(&format!("UPDATE a SET id = id + 100 WHERE id = {id}"))
             .unwrap();
     }
@@ -1015,11 +1015,79 @@ fn a_log_has_only_changes_to_few_pages() {
         }
         start = end;
     }
-    assert_eq!(only_changes.len(), 7, "{only_changes:?}");
-    assert!(whole.len() > 2, "{whole:?}");
+    assert_eq!(only_changes.len(), 8, "{only_changes:?}");
+    assert_eq!(whole.len(), 2, "{whole:?}");
     assert!(only_changes.iter().all(|page| !whole.contains(page)));
-    assert!(disk.content(FileId::Log2).is_empty());
+    // The log is full with that, and the next one starts with those 8 pages.
+    let next = disk.content(FileId::Log2);
+    let carried = frame_ends(&next).len();
+    assert_eq!(carried, 8);
+    assert!(next[44 + 4] & 4 != 0);
     assert_eq!(contents(&mut open(&disk).unwrap()), expected);
+}
+
+/// Rows that are deleted or changed together go through each page once, and the log
+/// says which cells were taken out of a page, or which bytes changed, and doesn't have
+/// the page.
+#[test]
+fn many_changed_rows_take_little_of_the_log() {
+    let disk = SimDisk::new();
+    let mut db = open(&disk).unwrap();
+    db.execute("CREATE TABLE a (id INTEGER PRIMARY KEY, name TEXT)")
+        .unwrap();
+    let Step::Commit(rows) = insert("a", 0..600, 40) else {
+        unreachable!()
+    };
+    commit(&mut db, &rows).unwrap();
+    drop(db);
+    let mut db = open(&disk).unwrap();
+    db.pager.set_checkpoint_size(1 << 20);
+    db.execute("DELETE FROM a WHERE id % 3 = 0").unwrap();
+    // As long as the names that the rows have, and nearly the same.
+    let name = "x".repeat(39) + "y";
+    db.execute(&format!("UPDATE a SET name = '{name}' WHERE id % 3 = 1"))
+        .unwrap();
+    let expected = contents(&mut db);
+    assert_eq!(expected.tables[0].as_ref().unwrap().len(), 400);
+    disk.set_fault(disk.operations(), Fault::Crash);
+    drop(db);
+    disk.revive();
+
+    let log = disk.content(FileId::Log);
+    let ends = frame_ends(&log);
+    // The table and its index have more than 10 pages, and those of the table are in
+    // both commits.
+    assert!(ends.len() > 15, "{}", ends.len());
+    let mut start = 44;
+    for &end in &ends {
+        assert!(log[start + 4] & 2 != 0, "a whole page");
+        assert!(end - start < 36 + 400, "{} bytes", end - start);
+        start = end;
+    }
+    let mut db = open(&disk).unwrap();
+    assert_eq!(contents(&mut db), expected);
+    try_check_indexes(&mut db).unwrap();
+
+    // One commit doesn't go beyond what the log may have only changes to, which is 4
+    // pages when it is as small as this.
+    db.pager.set_checkpoint_size(4_000);
+    db.execute("DELETE FROM a WHERE id % 3 = 1").unwrap();
+    let expected = contents(&mut db);
+    disk.set_fault(disk.operations(), Fault::Crash);
+    drop(db);
+    disk.revive();
+    let logs = LOGS.map(|log| disk.content(log));
+    let log = logs.iter().find(|log| !log.is_empty()).unwrap();
+    let mut start = 44;
+    let mut only_changes = 0;
+    for end in frame_ends(log) {
+        only_changes += usize::from(log[start + 4] & 6 == 2);
+        start = end;
+    }
+    assert_eq!(only_changes, 4);
+    let mut db = open(&disk).unwrap();
+    assert_eq!(contents(&mut db), expected);
+    check_usable(db, &disk, "many rows");
 }
 
 /// If a change of logs fails after it has started the other log, that must not stay, or

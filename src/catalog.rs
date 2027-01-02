@@ -246,7 +246,8 @@ impl Index {
     /// The key and value of a row's entry. Fails if they are too large, which
     /// doesn't depend on the row's id.
     pub fn entry(&self, row: &[Value], id: u64) -> Result<(Vec<u8>, Vec<u8>)> {
-        let mut key = Vec::new();
+        // Most entries fit, so that it doesn't have to grow.
+        let mut key = Vec::with_capacity(48);
         let length = self.entry_into(row, id, &mut key)?;
         let value = key.split_off(length);
         Ok((key, value))

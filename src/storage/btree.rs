@@ -224,7 +224,11 @@ pub fn replace<K: Key>(pager: &mut Pager, root: PageNo, key: &K, value: &[u8]) -
     if !found {
         return Err(missing(key));
     }
-    node::remove::<K>(pager.page_mut(leaf)?, index)?;
+    let page = pager.page_mut(leaf)?;
+    if node::set_payload::<K>(page, index, value)? {
+        return Ok(());
+    }
+    node::remove::<K>(page, index)?;
     put(pager, root, path, leaf, index, key, value, false)
 }
 
@@ -236,6 +240,16 @@ pub fn remove<K: Key>(pager: &mut Pager, root: PageNo, key: &K) -> Result<()> {
     if !found {
         return Err(missing(key));
     }
+    remove_with::<K>(pager, path, leaf, index)
+}
+
+/// Takes out the entry that [`find`] found.
+fn remove_with<K: Key>(
+    pager: &mut Pager,
+    mut path: Vec<Step>,
+    leaf: PageNo,
+    index: usize,
+) -> Result<()> {
     let page = pager.page_mut(leaf)?;
     node::remove::<K>(page, index)?;
     if node::count(page)? > 0 || path.is_empty() {
@@ -303,6 +317,150 @@ fn find<K: Key>(
     let index = node::search(page, key)?;
     let found = index < node::count(page)? && key.compare(&node::cell::<K>(page, index)?.0).is_eq();
     Ok((leaf, index, found))
+}
+
+/// Where the last of a series of keys was, for the next of them. Keys that are close to
+/// each other are mostly in the same leaf, which is then found without going down from
+/// the root. Only for one tree, and only while nothing else changes it.
+#[derive(Default)]
+pub struct Near {
+    /// The leaf, or 0 if it isn't known.
+    leaf: PageNo,
+    /// The steps to the leaf.
+    path: Vec<Step>,
+}
+
+impl Near {
+    /// Forgets the leaf, whose place in the tree is going to change. Returns the steps
+    /// to it.
+    fn take(&mut self) -> Vec<Step> {
+        self.leaf = 0;
+        std::mem::take(&mut self.path)
+    }
+}
+
+/// Like [`find`]. The steps are in `near`.
+fn find_near<K: Key>(
+    pager: &mut Pager,
+    root: PageNo,
+    key: &K,
+    near: &mut Near,
+) -> Result<(PageNo, usize, bool)> {
+    if near.leaf != 0 {
+        // A key between two of a leaf can't be anywhere else.
+        let page = pager.page(near.leaf)?;
+        let count = node::count(page)?;
+        if count > 0
+            && key.compare(&node::cell::<K>(page, 0)?.0).is_ge()
+            && key.compare(&node::cell::<K>(page, count - 1)?.0).is_le()
+        {
+            let index = node::search(page, key)?;
+            let found = key.compare(&node::cell::<K>(page, index)?.0).is_eq();
+            return Ok((near.leaf, index, found));
+        }
+    }
+    near.path.clear();
+    let (leaf, index, found) = find(pager, root, key, &mut near.path)?;
+    near.leaf = leaf;
+    Ok((leaf, index, found))
+}
+
+/// Like [`get`], for a series of keys.
+pub fn get_near<'p, K: Key>(
+    pager: &'p mut Pager,
+    root: PageNo,
+    key: &K,
+    near: &mut Near,
+) -> Result<Option<&'p [u8]>> {
+    let (leaf, index, found) = find_near(pager, root, key, near)?;
+    match found {
+        true => Ok(Some(node::cell::<K>(pager.page(leaf)?, index)?.1)),
+        false => Ok(None),
+    }
+}
+
+/// Like [`insert_new`], for a series of keys.
+pub fn insert_new_near<K: Key>(
+    pager: &mut Pager,
+    root: PageNo,
+    key: &K,
+    value: &[u8],
+    near: &mut Near,
+) -> Result<bool> {
+    key.check_size(value)?;
+    let (leaf, index, found) = find_near(pager, root, key, near)?;
+    if !found && !node::insert(pager.page_mut(leaf)?, index, key, value)? {
+        put(pager, root, near.take(), leaf, index, key, value, false)?;
+    }
+    Ok(!found)
+}
+
+/// Like [`replace`], for a series of keys.
+pub fn replace_near<K: Key>(
+    pager: &mut Pager,
+    root: PageNo,
+    key: &K,
+    value: &[u8],
+    near: &mut Near,
+) -> Result<()> {
+    key.check_size(value)?;
+    let (leaf, index, found) = find_near(pager, root, key, near)?;
+    if !found {
+        return Err(missing(key));
+    }
+    let page = pager.page_mut(leaf)?;
+    if node::set_payload::<K>(page, index, value)? {
+        return Ok(());
+    }
+    node::remove::<K>(page, index)?;
+    if !node::insert(page, index, key, value)? {
+        put(pager, root, near.take(), leaf, index, key, value, false)?;
+    }
+    Ok(())
+}
+
+/// Like [`remove`], for keys in ascending order. Those that are in the same leaf are
+/// taken out together.
+pub fn remove_all<K: Key>(pager: &mut Pager, root: PageNo, keys: &[K]) -> Result<()> {
+    let mut near = Near::default();
+    let mut indexes = Vec::new();
+    let mut done = 0;
+    while done < keys.len() {
+        let (leaf, index, found) = find_near(pager, root, &keys[done], &mut near)?;
+        if !found {
+            return Err(missing(&keys[done]));
+        }
+        let page = pager.page(leaf)?;
+        let count = node::count(page)?;
+        indexes.clear();
+        indexes.push(index);
+        let mut next = done + 1;
+        while let Some(key) = keys.get(next) {
+            let index = node::search_from(page, key, indexes[indexes.len() - 1] + 1)?;
+            if index >= count {
+                // It is in a later leaf, or the keys aren't in order.
+                break;
+            }
+            if !key.compare(&node::cell::<K>(page, index)?.0).is_eq() {
+                return Err(missing(key));
+            }
+            indexes.push(index);
+            next += 1;
+        }
+        if indexes.len() == count && !near.path.is_empty() {
+            // The leaf becomes empty, which the last of them sees to.
+            indexes.pop();
+            next -= 1;
+        }
+        if indexes.is_empty() {
+            remove_with::<K>(pager, near.take(), leaf, index)?;
+            next = done + 1;
+        } else {
+            pager.remove_cells::<K>(leaf, &indexes)?;
+        }
+        done = next;
+    }
+    Ok(())
 }
 
 /// Frees all pages of a tree, the root included. This reads them all, but changes only the
@@ -1061,6 +1219,94 @@ pub mod tests {
     }
 
     /// Looks for keys that are in the tree, or would be between others.
+    #[test]
+    fn changes_in_the_order_of_the_keys() {
+        change_in_order::<u64>(1);
+        change_in_order::<Vec<u8>>(2);
+        change_in_order::<Piece>(3);
+    }
+
+    /// Changes many entries at a time, in the order of their keys, as a commit does.
+    fn change_in_order<K: TestKey>(seed: u64) {
+        let mut random = Random::new(seed);
+        let disk = SimDisk::new();
+        let mut pager = Pager::open(Box::new(disk.clone())).unwrap();
+        let root = create::<K>(&mut pager).unwrap();
+        pager.set_catalog_root(root);
+        let mut expected = BTreeMap::new();
+        for round in 0..40 {
+            // Keys that are close to each other, or far apart.
+            let one_in = [1, 2, 10, 100][random.below(4) as usize];
+            let mut near = Near::default();
+            for number in 0..3000 {
+                if random.below(one_in) > 0 {
+                    continue;
+                }
+                let key = K::from_number(number);
+                let value = get_near(&mut pager, root, &key, &mut near).unwrap();
+                assert_eq!(value, expected.get(&key).map(Vec::as_slice));
+                // Mostly of the same length as before, which changes less.
+                let length = match random.below(3) {
+                    0 => random.below(K::MAX_VALUE.min(60) as u64 + 1) as usize,
+                    _ => number as usize % (K::MAX_VALUE.min(20) + 1),
+                };
+                let value = vec![round as u8; length];
+                match expected.contains_key(&key) {
+                    true => replace_near(&mut pager, root, &key, &value, &mut near).unwrap(),
+                    false => {
+                        assert!(
+                            insert_new_near(&mut pager, root, &key, &value, &mut near).unwrap()
+                        );
+                        assert!(!insert_new_near(&mut pager, root, &key, &[], &mut near).unwrap());
+                    }
+                }
+                expected.insert(key, value);
+            }
+            check_pages::<K>(&mut pager, root);
+            assert!(contents(&mut pager, root) == expected);
+            if round % 3 == 0 {
+                pager.commit().unwrap();
+            }
+
+            // Whole leaves become empty when many go that follow each other.
+            let one_in = [1, 2, 10][random.below(3) as usize];
+            let (from, to) = match round % 4 {
+                0 => (0, 3000),
+                _ => (random.below(1500), 1500 + random.below(1500)),
+            };
+            let keys: Vec<K> = (from..to).map(K::from_number).collect();
+            let keys: Vec<K> = keys
+                .into_iter()
+                .filter(|key| expected.contains_key(key) && random.below(one_in) == 0)
+                .collect();
+            remove_all(&mut pager, root, &keys).unwrap();
+            for key in &keys {
+                expected.remove(key);
+            }
+            check_pages::<K>(&mut pager, root);
+            assert!(contents(&mut pager, root) == expected);
+            // One that is missing, or twice the same.
+            if let Some(key) = keys.first() {
+                assert!(remove_all(&mut pager, root, std::slice::from_ref(key)).is_err());
+            }
+            if let Some(key) = expected.keys().next().cloned() {
+                let twice = [key.clone(), key];
+                assert!(remove_all(&mut pager, root, &twice).is_err());
+                pager.rollback();
+                pager.start_writing().unwrap();
+                expected = contents(&mut pager, root);
+            }
+            check_lookups(&mut pager, root, &expected, &mut random);
+            pager.commit().unwrap();
+            if round % 2 == 0 {
+                drop(pager);
+                pager = Pager::open(Box::new(disk.clone())).unwrap();
+            }
+            assert!(contents(&mut pager, root) == expected);
+        }
+        assert!(expected.len() > 100);
+    }
+
     fn check_lookups<K: TestKey>(
         pager: &mut Pager,
         root: PageNo,
@@ -1268,7 +1514,22 @@ pub mod tests {
             let mut failed = false;
             for _ in 0..20 {
                 let key = K::from_number(random.below(600));
-                failed |= match random.below(4) {
+                let mut near = Near::default();
+                let other = K::from_number(random.below(600));
+                failed |= match random.below(8) {
+                    4 => remove_all(&mut pager, root, &[key, other]).is_err(),
+                    5 => {
+                        (get_near(&mut pager, root, &key, &mut near).is_err())
+                            | get_near(&mut pager, root, &other, &mut near).is_err()
+                    }
+                    6 => {
+                        (insert_new_near(&mut pager, root, &key, &value, &mut near).is_err())
+                            | replace_near(&mut pager, root, &other, &value, &mut near).is_err()
+                    }
+                    7 => {
+                        (replace_near(&mut pager, root, &key, &value, &mut near).is_err())
+                            | insert_new_near(&mut pager, root, &other, &value, &mut near).is_err()
+                    }
                     0 => get(&mut pager, root, &key).is_err(),
                     1 => insert(&mut pager, root, &key, &value).is_err(),
                     2 => remove(&mut pager, root, &key).is_err(),

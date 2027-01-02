@@ -22,7 +22,7 @@ use super::checksum::{self, Zeros, crc32c};
 use super::claims::{Claims, Kind};
 use super::delta;
 use super::disk::{Disk, FileId, LOGS, Lock, LockKind};
-use super::node;
+use super::node::{self, Key};
 use super::state::{LogState, LogStatus, State};
 use super::temporary::{self, Block, Temporary};
 use super::wal::{AppendError, Fresh, MainFile, Outcome, Place, Version, Wal, Written, damaged};
@@ -54,11 +54,12 @@ const ALONE_PAGES: u32 = 128;
 
 /// The fewest pages that a log may have only changes to, however small it is.
 const ONLY_CHANGES: usize = 4;
+/// How many times the size of a log the pages may have that it only has changes to.
+const ONLY_CHANGES_LOGS: usize = 4;
 
 /// Of how many changed pages a commit keeps what they had before, so that it can write
-/// only what it changed in them. A commit that changes more pages than this is about as
-/// fast with whole pages.
-const BASES: usize = 64;
+/// only what it changed in them. They take as much memory again as the changed pages.
+const BASES: usize = 4096;
 
 /// How many pages a checkpoint writes to the main file at once, at most. The tests count
 /// the operations of the disk, which must not depend on which pages follow each other.
@@ -218,6 +219,9 @@ pub struct Pager {
     bases: HashMap<PageNo, (u64, Arc<Page>), BuildHasherDefault<PageHasher>>,
     /// How many `bases` there can be.
     bases_limit: usize,
+    /// The cells that were taken out of some of the pages in `bases`, if nothing else has
+    /// changed in them: for each its place among the slots at the time, and its size.
+    removals: HashMap<PageNo, Vec<(u16, u16)>, BuildHasherDefault<PageHasher>>,
     /// Whether the database is new and nothing has been committed yet.
     new: bool,
     /// Set if the state of the files has become unknown.
@@ -290,6 +294,7 @@ impl Pager {
             dirty: BTreeMap::new(),
             bases: HashMap::default(),
             bases_limit: BASES,
+            removals: HashMap::default(),
             new: false,
             failed: false,
             gate: true,
@@ -1097,6 +1102,36 @@ impl Pager {
 
     /// Returns a page to change. The change is written by the next commit.
     pub fn page_mut(&mut self, no: PageNo) -> Result<&mut Page> {
+        if !self.removals.is_empty() {
+            // Whatever changes now is not in that list.
+            self.removals.remove(&no);
+        }
+        self.changed_page(no)
+    }
+
+    /// Takes the cells at `indexes`, which are in ascending order, out of a page of a
+    /// tree. Like [`node::remove_all`], but the commit can then write which cells they
+    /// were, and needn't compare the page with what it had.
+    pub fn remove_cells<K: Key>(&mut self, no: PageNo, indexes: &[usize]) -> Result<()> {
+        let mut cells = match self.dirty.contains_key(&no) {
+            true => self.removals.remove(&no),
+            false => Some(Vec::new()),
+        };
+        let sizes = node::remove_all::<K>(self.changed_page(no)?, indexes)?;
+        if let Some(mut list) = cells.take()
+            && self.bases.contains_key(&no)
+        {
+            // Each is counted among the cells that are left by then.
+            let removed = indexes.iter().zip(sizes).enumerate();
+            list.extend(
+                removed.map(|(before, (&index, size))| ((index - before) as u16, size as u16)),
+            );
+            self.removals.insert(no, list);
+        }
+        Ok(())
+    }
+
+    fn changed_page(&mut self, no: PageNo) -> Result<&mut Page> {
         self.interrupter.check()?;
         self.check_number(no)?;
         if !self.dirty.contains_key(&no) {
@@ -1218,6 +1253,7 @@ impl Pager {
         }
         let last = self.wal.last_commit();
         self.bases.clear();
+        self.removals.clear();
         for (no, page) in std::mem::take(&mut self.dirty) {
             self.clean.insert((no, self.wal.version(no, last)), page);
         }
@@ -1267,6 +1303,7 @@ impl Pager {
     /// Forgets all changes since the last commit, and ends the snapshot.
     pub fn rollback(&mut self) {
         self.dirty.clear();
+        self.removals.clear();
         for (no, (version, page)) in self.bases.drain() {
             // It is still what the page has.
             self.clean.insert((no, version), page);
@@ -1386,20 +1423,37 @@ impl Pager {
         let header = (self.header != self.wal.state().header).then(|| self.header.encode());
         let last = self.wal.last_commit();
         // The next log starts with the pages that this one only has changes to, which
-        // keeps everybody from committing. So they may be as much as a full log.
-        let only_changes = (self.checkpoint_size as usize / PAGE_SIZE).max(ONLY_CHANGES);
+        // keeps everybody from committing. So they may be as much as a large commit.
+        let only_changes = self.checkpoint_size as usize / PAGE_SIZE * ONLY_CHANGES_LOGS;
+        let only_changes = only_changes.max(ONLY_CHANGES);
         // The changes to all pages, one after the other, and for each page where its own
         // end, or the page's raw checksum if it is written as a whole.
         let mut changes = Vec::new();
         let mut parts: Vec<std::result::Result<usize, u32>> = Vec::with_capacity(self.dirty.len());
+        // How many pages this commit writes as changes. The log doesn't count them yet.
+        let mut as_changes = 0;
         for (no, page) in &mut self.dirty {
             let start = changes.len();
+            let limit = only_changes.saturating_sub(as_changes);
             let base = self.bases.get(no).filter(|(version, _)| {
-                *version == self.wal.version(*no, last) && !self.wal.needs_page(*no, only_changes)
+                *version == self.wal.version(*no, last) && !self.wal.needs_page(*no, limit)
             });
+            let removals = self.removals.get(no);
             match base {
+                Some((_, base))
+                    if removals.is_some_and(|cells| delta::removals(cells, &mut changes)) =>
+                {
+                    debug_assert!({
+                        let mut made = **base;
+                        delta::apply(&mut made, &changes[start..]).is_some()
+                            && made[..PAGE_END] == page[..PAGE_END]
+                    });
+                    parts.push(Ok(changes.len()));
+                    as_changes += 1;
+                }
                 Some((_, base)) if delta::encode(base, page, &mut changes) => {
                     parts.push(Ok(changes.len()));
+                    as_changes += 1;
                 }
                 _ => {
                     changes.truncate(start);

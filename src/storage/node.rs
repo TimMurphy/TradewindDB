@@ -443,7 +443,12 @@ pub fn set_child<K: Key>(page: &mut Page, index: usize, child: PageNo) -> Result
 
 /// The index of the first cell whose key is not less than `key`.
 pub fn search<K: Key>(page: &Page, key: &K) -> Result<usize> {
-    let (mut low, mut high) = (0, count(page)?);
+    search_from(page, key, 0)
+}
+
+/// Like [`search`], among the cells from `first` on.
+pub fn search_from<K: Key>(page: &Page, key: &K, first: usize) -> Result<usize> {
+    let (mut low, mut high) = (first, count(page)?.max(first));
     while low < high {
         let middle = low + (high - low) / 2;
         if key.compare(&cell::<K>(page, middle)?.0).is_gt() {
@@ -490,18 +495,38 @@ pub fn insert<K: Key>(page: &mut Page, index: usize, key: &K, payload: &[u8]) ->
     Ok(true)
 }
 
+/// Gives the cell at `index` another payload, if that has the same length as the one
+/// that it has, so that nothing else in the page moves. Returns whether it has.
+pub fn set_payload<K: Key>(page: &mut Page, index: usize, payload: &[u8]) -> Result<bool> {
+    let (_, _, place) = locate::<K>(page, index)?;
+    if place.len() != payload.len() {
+        return Ok(false);
+    }
+    page[place].copy_from_slice(payload);
+    Ok(true)
+}
+
 /// Takes out the cell at `index`, moving later ones down. The space it took
 /// joins the free space, so that is always in one piece.
 pub fn remove<K: Key>(page: &mut Page, index: usize) -> Result<()> {
-    let count = count(page)?;
+    let (start, _, payload) = locate::<K>(page, index)?;
+    take_out(page, index, payload.end - start).ok_or_else(damaged)
+}
+
+/// Takes out the cell of `size` bytes at `index`, whatever the keys of the page are.
+/// Returns `None`, and leaves the page alone, if it doesn't have such a cell.
+pub fn take_out(page: &mut Page, index: usize, size: usize) -> Option<()> {
+    let count = read_u16(page, 2);
     let content = read_u16(page, 4);
     let slots_end = HEADER + count * SLOT;
-    let (start, _, payload) = locate::<K>(page, index)?;
-    if content < slots_end || content > start {
-        return Err(damaged());
+    if index >= count || slots_end > PAGE_END {
+        return None;
+    }
+    let start = read_u16(page, HEADER + index * SLOT);
+    if content < slots_end || content > start || start + size > PAGE_END {
+        return None;
     }
 
-    let size = payload.end - start;
     page.copy_within(content..start, content + size);
     page[content..content + size].fill(0);
     let slot = HEADER + index * SLOT;
@@ -515,5 +540,70 @@ pub fn remove<K: Key>(page: &mut Page, index: usize) -> Result<()> {
     }
     write_u16(page, 2, count - 1);
     write_u16(page, 4, content + size);
-    Ok(())
+    Some(())
+}
+
+/// Takes out the cells at `indexes`, which are in ascending order. The page is then as
+/// if [`remove`] had taken them out one by one, but the other cells only move once.
+/// Returns their sizes.
+pub fn remove_all<K: Key>(page: &mut Page, indexes: &[usize]) -> Result<Vec<usize>> {
+    let count = count(page)?;
+    let content = read_u16(page, 4);
+    let slots_end = HEADER + count * SLOT;
+    if content < slots_end {
+        return Err(damaged());
+    }
+    // Where each cell is and how long, in the order of their places.
+    let mut cells = Vec::with_capacity(indexes.len());
+    for pair in indexes.windows(2) {
+        if pair[0] >= pair[1] {
+            return Err(damaged());
+        }
+    }
+    for &index in indexes {
+        let (start, _, payload) = locate::<K>(page, index)?;
+        cells.push((start, payload.end - start));
+    }
+    let sizes = cells.iter().map(|&(_, size)| size).collect();
+    cells.sort_unstable();
+
+    // The cells between two of them move up by the sizes of all above.
+    let mut shift = 0;
+    for at in (0..cells.len()).rev() {
+        let (start, size) = cells[at];
+        let below = match at {
+            0 => content,
+            _ => cells[at - 1].0 + cells[at - 1].1,
+        };
+        if below > start {
+            return Err(damaged());
+        }
+        shift += size;
+        page.copy_within(below..start, below + shift);
+    }
+    page[content..content + shift].fill(0);
+
+    // What is above each of them, itself included.
+    let mut above = cells;
+    let mut sum = 0;
+    for cell in above.iter_mut().rev() {
+        sum += cell.1;
+        cell.1 = sum;
+    }
+    let mut removed = indexes.iter().copied().peekable();
+    let mut to = HEADER;
+    for index in 0..count {
+        if removed.next_if_eq(&index).is_some() {
+            continue;
+        }
+        let cell = read_u16(page, HEADER + index * SLOT);
+        let first_above = above.partition_point(|&(start, _)| start < cell);
+        let moved = above.get(first_above).map_or(0, |&(_, sizes)| sizes);
+        write_u16(page, to, cell + moved);
+        to += SLOT;
+    }
+    page[to..slots_end].fill(0);
+    write_u16(page, 2, count - indexes.len());
+    write_u16(page, 4, content + shift);
+    Ok(sizes)
 }
