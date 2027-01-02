@@ -230,17 +230,26 @@ impl Index {
         }
     }
 
-    /// The values of the index's columns in a row.
-    fn values(&self, row: &[Value]) -> Result<Vec<Value>> {
-        let values = self.columns.iter().map(|&column| row.get(column).cloned());
-        let values: Option<_> = values.collect();
-        values.ok_or_else(|| Error::corrupt("a row has too few columns"))
+    /// Whether two versions of a row are certain to have the same entry, which is
+    /// faster to find out than the entries are to make.
+    pub fn has_same_values(&self, old: &[Value], new: &[Value]) -> bool {
+        self.columns.iter().all(|&column| {
+            match (old.get(column), new.get(column)) {
+                // Numbers that are equal can still be written differently.
+                (Some(Value::Real(_) | Value::Decimal(_)), _) => false,
+                (Some(old), Some(new)) => old == new,
+                _ => false,
+            }
+        })
     }
 
     /// The key and value of a row's entry. Fails if they are too large, which
     /// doesn't depend on the row's id.
     pub fn entry(&self, row: &[Value], id: u64) -> Result<(Vec<u8>, Vec<u8>)> {
-        entry::entry(&self.values(row)?, self.unique, id)
+        let mut key = Vec::new();
+        let length = self.entry_into(row, id, &mut key)?;
+        let value = key.split_off(length);
+        Ok((key, value))
     }
 
     /// Adds the key and the value of a row's entry to `bytes`, and returns the length of

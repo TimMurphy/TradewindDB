@@ -12,6 +12,12 @@
 //! number of the table or index and the key of the row. Then come the transactions, also as two
 //! `u64`s each: the session's number and the transaction's. The files are only
 //! used by whoever holds [`Lock::Claims`].
+//!
+//! A statement that is a transaction of its own, and changes little, doesn't write its
+//! claims. It keeps others from committing from its start to its end, so nobody can
+//! change its rows meanwhile. It only has to find out that no transaction that is still
+//! open has claimed them, which it does when it commits, while it holds [`Lock::Claims`].
+//! Whoever claims one of them later does so after the commit, and sees it.
 
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -38,6 +44,10 @@ const YIELD: Duration = Duration::from_millis(100);
 
 /// How many claims a file keeps space for when a transaction ends.
 const KEPT_ENTRIES: usize = 4096;
+
+/// The files of sessions with smaller numbers than this stay open, because each claim and
+/// each commit of a single statement reads them.
+const KEPT_OPEN: usize = 4;
 
 /// The number of a table or index, and the key of a row. For numbers that are
 /// assigned automatically, [`NUMBERS`] is added to that of the table, and the
@@ -136,6 +146,11 @@ pub struct Claims {
     resume_at: Option<Duration>,
     /// By number. This session's own place isn't used.
     sessions: Vec<Session>,
+    /// Whether nobody else can commit until the transaction ends, so that its claims
+    /// needn't be written.
+    alone: bool,
+    /// The claims that weren't written because of that.
+    unwritten: HashSet<Claim>,
 }
 
 impl Claims {
@@ -163,8 +178,13 @@ impl Claims {
                 Kind::Refer => REFERENCES | SHARED,
                 Kind::Remove => REFERENCES,
             };
-        let unclaimed = |key: &&u64| !has(&self.mine, (table, **key));
+        let unclaimed =
+            |key: &&u64| !has(&self.mine, (table, **key)) && !has(&self.unwritten, (table, **key));
         let new: Vec<u64> = keys.iter().filter(unclaimed).copied().collect();
+        if self.alone {
+            self.unwritten.extend(new.iter().map(|&key| (table, key)));
+            return Ok(new);
+        }
         let mut missing = new.clone();
         if let Some(time) = self.resume_at.take_if(|_| !new.is_empty()) {
             let end = deadline.map_or(time, |deadline| deadline.min(time));
@@ -212,7 +232,7 @@ impl Claims {
         keys: &mut Vec<u64>,
     ) -> io::Result<bool> {
         let session = self.join(disk)?;
-        self.read_others(disk, session)?;
+        self.read_others(disk, Some(session))?;
         let mut holders = Vec::new();
         for (number, other) in self.sessions.iter_mut().enumerate() {
             let is_taken = |key: &u64| excludes(&other.claims, (table, *key));
@@ -230,13 +250,29 @@ impl Claims {
             let mut sessions = holders.iter().map(|holder| &self.sessions[holder.0]);
             sessions.any(|other| excludes(&other.claims, (table, key)))
         });
+        // The first claims of a transaction that waits for nobody are written together with
+        // the header, which is most of the time of a small change.
+        let is_first = self.mine.is_empty() && self.waits_for.is_empty() && holders.is_empty();
         if !free.is_empty() {
-            let mut entries = Vec::with_capacity(free.len() * ENTRY);
+            let mut entries = Vec::with_capacity(HEADER + free.len() * ENTRY);
+            if is_first {
+                entries.extend(self.header(free.len()));
+            }
             for key in &free {
                 push_pair(&mut entries, table, *key);
             }
-            let end = HEADER + self.mine.len() * ENTRY;
-            disk.write(FileId::Claims(session), end as u64, &entries)?;
+            let end = match is_first {
+                true => 0,
+                false => HEADER + self.mine.len() * ENTRY,
+            };
+            let written = disk.write(FileId::Claims(session), end as u64, &entries);
+            if written.is_err() && is_first {
+                // The claims may be there, and this session doesn't hold them. To others,
+                // it is then gone, and so are they. It gets a new number when it needs one.
+                disk.unlock(Lock::Session(session));
+                self.session = None;
+            }
+            written?;
             self.mine.extend(free.iter().map(|&key| (table, key)));
         }
         let circle = self.leads_back(disk, session, &holders)?;
@@ -245,7 +281,7 @@ impl Claims {
             // others in the circle would give up too.
             holders.clear();
         }
-        if !free.is_empty() || holders != self.waits_for {
+        if !free.is_empty() && !is_first || holders != self.waits_for {
             self.waits_for = holders;
             self.write_header(disk, session)?;
         }
@@ -277,7 +313,7 @@ impl Claims {
         count: u64,
     ) -> io::Result<Option<RangeInclusive<u64>>> {
         let session = self.join(disk)?;
-        self.read_others(disk, session)?;
+        self.read_others(disk, Some(session))?;
         // Those of a session that is gone only leave a gap.
         let others = self.sessions.iter().map(|other| &other.numbers);
         let taken = others
@@ -358,36 +394,66 @@ impl Claims {
             let end = HEADER + self.mine.len() * ENTRY;
             disk.write(file, end as u64, &entries)?;
         }
+        disk.write(file, 0, &self.header(self.mine.len()))
+    }
+
+    /// The start of the file, for this many claims.
+    fn header(&self, claims: usize) -> Vec<u8> {
         let mut bytes = MAGIC.to_vec();
         bytes.extend(self.transaction.to_le_bytes());
-        push_pair(
-            &mut bytes,
-            self.mine.len() as u64,
-            self.waits_for.len() as u64,
-        );
-        disk.write(file, 0, &bytes)
+        push_pair(&mut bytes, claims as u64, self.waits_for.len() as u64);
+        bytes
     }
 
     /// Catches up with what others have claimed.
-    fn read_others(&mut self, disk: &mut dyn Disk, own: usize) -> io::Result<()> {
+    fn read_others(&mut self, disk: &mut dyn Disk, own: Option<usize>) -> io::Result<()> {
         // Sessions get the lowest free numbers, so there are no gaps.
         for session in 0.. {
             let file = FileId::Claims(session);
-            if session != own && !disk.exists(file) {
+            if Some(session) != own && !disk.exists(file) {
                 break;
             }
             if self.sessions.len() == session {
                 self.sessions.push(Session::default());
             }
-            if session != own {
+            if Some(session) != own {
                 let result = self.sessions[session].read(disk, session);
                 // A program with many sessions would have too many open files
                 // if each of them kept those of all others.
-                disk.close(file);
+                if session >= KEPT_OPEN {
+                    disk.close(file);
+                }
                 result?;
             }
         }
         Ok(())
+    }
+
+    /// Whether the transaction is the only one that can commit until it ends. Then its
+    /// claims aren't written, and [`Claims::are_free`] has to be asked before it commits.
+    pub fn set_alone(&mut self, alone: bool) {
+        self.alone = alone;
+        self.unwritten.clear();
+    }
+
+    /// Whether no other transaction has any of the claims that weren't written. Needs
+    /// [`Lock::Claims`], which has to be kept until others can see the commit.
+    pub fn are_free(&mut self, disk: &mut dyn Disk) -> io::Result<bool> {
+        if self.unwritten.is_empty() {
+            return Ok(true);
+        }
+        self.read_others(disk, self.session)?;
+        for (number, other) in self.sessions.iter_mut().enumerate() {
+            let mut claims = self.unwritten.iter();
+            if !claims.any(|&claim| excludes(&other.claims, claim)) {
+                continue;
+            }
+            if !is_gone(disk, number)? {
+                return Ok(false);
+            }
+            other.claims.clear();
+        }
+        Ok(true)
     }
 
     /// Whether any of these transactions waits for this session's, if only
@@ -426,6 +492,7 @@ impl Claims {
     /// Gives up all claims, when the transaction has ended. Others must be
     /// able to see what it committed by then.
     pub fn release(&mut self, disk: &mut dyn Disk) {
+        self.set_alone(false);
         if self.mine.is_empty() && self.waits_for.is_empty() {
             return;
         }
@@ -467,11 +534,14 @@ fn is_gone(disk: &mut dyn Disk, session: usize) -> io::Result<bool> {
 /// Returns `None` if the file doesn't exist or has no complete header.
 fn read_header(disk: &mut dyn Disk, session: usize) -> io::Result<Option<[u64; 4]>> {
     let file = FileId::Claims(session);
-    if !disk.exists(file) || disk.length(file)? < HEADER as u64 {
+    if !disk.exists(file) {
         return Ok(None);
     }
     let mut bytes = [0; HEADER];
-    disk.read(file, 0, &mut bytes)?;
+    match disk.read(file, 0, &mut bytes) {
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        result => result?,
+    }
     Ok(Some(std::array::from_fn(|i| read_u64(&bytes, i * 8))))
 }
 
@@ -484,13 +554,24 @@ fn read_pairs(
 ) -> io::Result<Vec<(u64, u64)>> {
     let file = FileId::Claims(session);
     let offset = HEADER as u64 + start * ENTRY as u64;
-    if count == 0 || disk.length(file)?.saturating_sub(offset) / (ENTRY as u64) < count {
-        // Only a session that was killed, or gives up its number because of
-        // an error, leaves a wrong count.
+    if count == 0 {
         return Ok(Vec::new());
     }
-    let mut bytes = vec![0; count as usize * ENTRY];
-    disk.read(file, offset, &mut bytes)?;
+    let Some(mut bytes) = usize::try_from(count).ok().and_then(|count| {
+        let mut bytes = Vec::new();
+        let length = count.checked_mul(ENTRY)?;
+        bytes.try_reserve_exact(length).ok()?;
+        bytes.resize(length, 0);
+        Some(bytes)
+    }) else {
+        return Ok(Vec::new());
+    };
+    match disk.read(file, offset, &mut bytes) {
+        // Only a session that was killed, or gives up its number because of
+        // an error, leaves a wrong count.
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(Vec::new()),
+        result => result?,
+    }
     let entries = bytes.as_chunks::<ENTRY>().0.iter();
     Ok(entries
         .map(|entry| (read_u64(entry, 0), read_u64(entry, 8)))

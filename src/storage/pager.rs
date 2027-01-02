@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::cache::Cache;
-use super::checksum::crc32c;
+use super::checksum::{self, Zeros, crc32c};
 use super::claims::{Claims, Kind};
 use super::disk::{Disk, FileId, LOGS, Lock, LockKind};
 use super::node;
@@ -46,6 +46,10 @@ pub const CHECKPOINT_SIZE: u64 = 4 * 1024 * 1024;
 
 /// How many unchanged pages to keep in memory (16 MiB).
 pub const CACHE_PAGES: usize = 4096;
+
+/// How many pages a statement may look at while it keeps others from committing, as
+/// [`Pager::begin_alone`] says. Changing a row of a table with a few indexes takes about 30.
+const ALONE_PAGES: u32 = 128;
 
 /// How many pages a checkpoint writes to the main file at once, at most. The tests count
 /// the operations of the disk, which must not depend on which pages follow each other.
@@ -148,6 +152,20 @@ pub fn seal(no: PageNo, page: &mut Page) {
     page[at..at + 4].copy_from_slice(&sum.to_le_bytes());
 }
 
+/// Like [`seal`], and returns what [`checksum::raw`] does for the whole page, so that a
+/// log doesn't have to go through it again for a checksum of its own.
+fn seal_once(no: PageNo, page: &mut Page) -> u32 {
+    static CONTENT: Zeros = Zeros::new(PAGE_END);
+    if no == 0 {
+        seal(no, page);
+        return checksum::raw(&page[..]);
+    }
+    let content = checksum::raw(&page[..PAGE_END]);
+    let sum = checksum::joined(&[&no.to_le_bytes()], content, &CONTENT).to_le_bytes();
+    page[PAGE_END..].copy_from_slice(&sum);
+    checksum::add(content, &sum)
+}
+
 fn check_seal(no: PageNo, page: &Page) -> Result<()> {
     let (at, sum) = checksum(no, page);
     if read_u32(page, at) != sum {
@@ -199,6 +217,13 @@ pub struct Pager {
     /// For how long the last commit had it.
     commit_time: Duration,
     snapshot: Option<Snapshot>,
+    /// Whether the statement holds [`Lock::Commit`] from its start, as
+    /// [`Pager::begin_alone`] says.
+    alone: bool,
+    /// How many pages it has looked at.
+    alone_pages: u32,
+    /// How many it may look at.
+    alone_limit: u32,
     claims: Claims,
     /// Data of the current statement that doesn't fit in memory.
     temporary: Option<Temporary>,
@@ -255,6 +280,9 @@ impl Pager {
             writing_since: Duration::ZERO,
             commit_time: Duration::ZERO,
             snapshot: None,
+            alone: false,
+            alone_pages: 0,
+            alone_limit: ALONE_PAGES,
             claims: Claims::default(),
             temporary: None,
             copied: 0,
@@ -405,8 +433,74 @@ impl Pager {
         }
     }
 
+    /// Takes a snapshot for a statement that is a transaction of its own and changes
+    /// rows. Nobody else can commit until it ends, so it sees the newest version of
+    /// everything, has no conflicts, and needn't tell others which rows it changes. It
+    /// only has to find out that no open transaction has them, when it commits.
+    ///
+    /// This is for statements that change little. One that looks at more than
+    /// [`ALONE_PAGES`] pages fails with [`Error::Conflict`], as does one whose rows
+    /// somebody else has. Both have to be run again after [`Pager::begin`].
+    pub fn begin_alone(&mut self) -> Result<()> {
+        if self.closed {
+            self.check_usable()?;
+        }
+        if self.new {
+            return Ok(());
+        }
+        self.start_writing()?;
+        // While this has the lock for commits, no other log becomes the current one.
+        let current = self.wal.state().current;
+        if let Err(e) = self.disk.lock(Lock::Snapshots(current), LockKind::Shared) {
+            self.stop_writing();
+            return Err(e.into());
+        }
+        self.show_written();
+        self.snapshot = Some(Snapshot {
+            log: current,
+            commit: self.view,
+            header: self.header,
+        });
+        self.alone = true;
+        self.alone_pages = 0;
+        self.claims.set_alone(true);
+        Ok(())
+    }
+
+    /// Sets how many pages a statement may look at after [`Pager::begin_alone`].
+    #[cfg(test)]
+    pub fn set_alone_limit(&mut self, pages: u32) {
+        self.alone_limit = pages;
+    }
+
+    /// Whether no open transaction has claimed anything that the statement has, after
+    /// [`Pager::begin_alone`]. If one has, what the statement found may be about to
+    /// change, and it has to wait for that like any other.
+    pub fn claims_are_free(&mut self) -> Result<bool> {
+        self.disk.lock(Lock::Claims, LockKind::Exclusive)?;
+        let result = self.claims.are_free(self.disk.as_mut());
+        self.disk.unlock(Lock::Claims);
+        Ok(result?)
+    }
+
+    /// Whether the statement began with [`Pager::begin_alone`] and sees a commit that
+    /// hasn't been synced. What it changes is synced together with that commit. But
+    /// if it changes nothing, its result is of something that can still be lost.
+    pub fn sees_unsynced(&self) -> bool {
+        let state = self.wal.state();
+        self.alone && state.synced < state.last_commit
+    }
+
+    /// Whether the statement began with [`Pager::begin_alone`] and hasn't ended.
+    pub fn is_alone(&self) -> bool {
+        self.alone
+    }
+
     /// Gives up the snapshot, if there is one, and all claims to rows.
     pub fn end(&mut self) {
+        if self.alone {
+            self.stop_writing();
+        }
         // First, because the session can lose its number along with the claims.
         self.remove_temporary();
         self.end_snapshot();
@@ -552,6 +646,9 @@ impl Pager {
         let Some(commit) = self.snapshot.as_ref().map(|snapshot| snapshot.commit) else {
             return Ok(false);
         };
+        if self.alone {
+            return Ok(false);
+        }
         loop {
             let state = self.read_state()?;
             // The snapshot's lock protects the newest state too: the log that
@@ -627,7 +724,9 @@ impl Pager {
             self.check_usable()?;
         }
         let before = self.wal.last_commit();
-        let Some(main_file) = self.wal.refresh(self.disk.as_mut(), state)? else {
+        let refreshed = self.wal.refresh(self.disk.as_mut(), state);
+        let fresh = self.wal.take_fresh();
+        let Some(main_file) = refreshed? else {
             let now = self.read_state()?;
             let same = (0..2).all(|i| {
                 let (now, then) = (now.logs[i], state.logs[i]);
@@ -649,6 +748,9 @@ impl Pager {
                 }
             }
             MainFile::Changed => self.clean.forget_main(),
+        }
+        for (no, commit, page) in fresh {
+            self.clean.insert((no, commit), page);
         }
         debug_assert!(
             self.dirty.is_empty() || before == state.last_commit,
@@ -695,6 +797,9 @@ impl Pager {
     }
 
     fn stop_writing(&mut self) {
+        if std::mem::take(&mut self.alone) {
+            self.claims.set_alone(false);
+        }
         if std::mem::take(&mut self.writing) {
             self.disk.unlock(Lock::Commit);
         }
@@ -812,6 +917,11 @@ impl Pager {
     /// that the next snapshot has it. It may be from a session that was killed
     /// before it could do that.
     pub fn settle(&mut self) -> Result<()> {
+        if self.alone {
+            // Its snapshot is the newest version, and it can't sync with the lock for
+            // commits. The statement is run again without it.
+            return Ok(());
+        }
         let state = self.wal.state();
         let (written, synced) = (state.last_commit, state.synced);
         if synced < written {
@@ -915,6 +1025,14 @@ impl Pager {
     fn find_page(&mut self, no: PageNo) -> Result<&Arc<Page>> {
         self.interrupter.check()?;
         self.check_number(no)?;
+        if self.alone {
+            self.alone_pages += 1;
+            if self.alone_pages > self.alone_limit {
+                return Err(Error::Conflict(
+                    "the statement would keep others from committing for too long".into(),
+                ));
+            }
+        }
         // Looked up twice because the borrow checker rejects returning the
         // result of the first lookup from only one branch.
         if !self.dirty.is_empty() && self.dirty.contains_key(&no) {
@@ -1036,7 +1154,7 @@ impl Pager {
         let result = if self.new {
             self.create().map_err(Error::from)
         } else {
-            self.start_writing().and_then(|()| self.append_to_log())
+            self.start_writing().and_then(|()| self.append_if_free())
         };
         if let Err(e) = result {
             self.rollback();
@@ -1075,6 +1193,25 @@ impl Pager {
         // doesn't, the next commit tries again.
         let _ = self.checkpoint(self.checkpoint_size);
         Ok(())
+    }
+
+    /// Writes the commit, unless the statement didn't write its claims and another
+    /// transaction has one of them.
+    fn append_if_free(&mut self) -> Result<()> {
+        if !self.alone {
+            return self.append_to_log();
+        }
+        // Whoever claims one of the rows after this has to see the commit.
+        self.disk.lock(Lock::Claims, LockKind::Exclusive)?;
+        let result = match self.claims.are_free(self.disk.as_mut()) {
+            Ok(true) => self.append_to_log(),
+            Ok(false) => Err(Error::Conflict(
+                "another transaction is changing the same row".into(),
+            )),
+            Err(e) => Err(e.into()),
+        };
+        self.disk.unlock(Lock::Claims);
+        result
     }
 
     /// Forgets all changes since the last commit, and ends the snapshot.
@@ -1119,16 +1256,19 @@ impl Pager {
 
     /// Commits by adding the changed pages to the log.
     fn append_to_log(&mut self) -> Result<()> {
-        for (no, page) in &mut self.dirty {
-            seal(*no, Arc::make_mut(page));
-        }
-        let header = self.header.encode();
+        let mut raws = Vec::with_capacity(self.dirty.len() + 1);
+        let header = (self.header != self.wal.state().header).then(|| self.header.encode());
         let mut pages: Vec<(PageNo, &Page)> = Vec::with_capacity(self.dirty.len() + 1);
-        if self.header != self.wal.state().header {
-            pages.push((0, &header));
+        if let Some(header) = &header {
+            raws.push(checksum::raw(&header[..]));
+            pages.push((0, header));
+        }
+        for (no, page) in &mut self.dirty {
+            raws.push(seal_once(*no, Arc::make_mut(page)));
         }
         pages.extend(self.dirty.iter().map(|(no, page)| (*no, &**page)));
-        let result = self.wal.append(self.disk.as_mut(), &pages, self.header);
+        let disk = self.disk.as_mut();
+        let result = self.wal.append(disk, &pages, Some(&raws), self.header);
         result.map_err(|e| self.append_failed(e))
     }
 

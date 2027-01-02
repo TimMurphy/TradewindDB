@@ -96,6 +96,15 @@ impl KeyChanges<'_> {
             if !index.is_usable() {
                 continue;
             }
+            if let (Some(old), Some(new)) = (old, new)
+                && index.has_same_values(old, new)
+            {
+                // The entry stays as it is, and only a unique index has a key.
+                if index.unique {
+                    keys.kept.extend(index.unique_key(new)?);
+                }
+                continue;
+            }
             let key = |row: Option<&[Value]>| match row {
                 Some(row) => index.unique_key(row),
                 None => Ok(None),
@@ -284,6 +293,12 @@ impl TableChanges {
                 };
                 for (number, target) in indexes.iter_mut().enumerate() {
                     if target.failed || !target.index.has_row(id) {
+                        continue;
+                    }
+                    if new
+                        .as_ref()
+                        .is_some_and(|new| target.index.has_same_values(&old, new))
+                    {
                         continue;
                     }
                     let old = target.index.entry(&old, id)?;

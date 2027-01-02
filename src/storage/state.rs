@@ -262,8 +262,15 @@ impl State {
 
     fn read_slots(disk: &mut dyn Disk) -> io::Result<[u8; 2 * SLOT]> {
         let mut file = [0; START + 2 * SLOT];
-        let length = disk.length(FileId::State)?.min(file.len() as u64) as usize;
-        disk.read(FileId::State, 0, &mut file[..length])?;
+        match disk.read(FileId::State, 0, &mut file) {
+            // It has only had one state so far.
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                file = [0; START + 2 * SLOT];
+                let length = disk.length(FileId::State)?.min(file.len() as u64) as usize;
+                disk.read(FileId::State, 0, &mut file[..length])?;
+            }
+            result => result?,
+        }
         let mut slots = [0; 2 * SLOT];
         slots.copy_from_slice(&file[START..]);
         Ok(slots)

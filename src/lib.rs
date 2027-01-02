@@ -717,9 +717,33 @@ impl Database {
         mut statement: Statement,
         again: &dyn Fn() -> Result<Command>,
     ) -> Result<QueryResult> {
+        // It is tried once in the way that is faster for a statement that changes little.
+        // A query in it could take long without reading many pages.
+        let mut alone = statement.changes_rows_without_query();
         loop {
-            self.begin()?;
-            match self.run_statement(statement) {
+            match std::mem::take(&mut alone) {
+                true => self.begin_alone()?,
+                false => self.begin()?,
+            }
+            let result = self.run_statement(statement);
+            let is_settled = match &result {
+                _ if !self.pager.is_alone() => true,
+                // It turned out to be large.
+                Err(Error::Conflict(_)) => false,
+                // If it found nothing to change, or failed, that may be because of what an
+                // open transaction is about to change. Then it waits for that one. Or
+                // because of a commit that a power failure could still undo, which it
+                // mustn't tell anybody about.
+                Err(_) => {
+                    !self.pager.sees_unsynced() && self.pager.claims_are_free().unwrap_or(true)
+                }
+                Ok(_) if self.changes.is_empty() => {
+                    !self.pager.sees_unsynced() && self.pager.claims_are_free()?
+                }
+                Ok(_) => true,
+            };
+            match result {
+                _ if !is_settled => self.rollback(),
                 Err(Error::Conflict(_)) => {
                     // If it has the rows, nobody is left to wait for. Otherwise
                     // it gave them up because of a circle.
@@ -940,6 +964,18 @@ impl Database {
         self.pager.begin()?;
         if !self.catalog.is_current(&self.pager) {
             self.catalog = Catalog::load(&mut self.pager)?;
+        }
+        Ok(())
+    }
+
+    /// The same for a statement that changes rows, as [`Pager::begin_alone`] says.
+    fn begin_alone(&mut self) -> Result<()> {
+        self.pager.begin_alone()?;
+        if !self.catalog.is_current(&self.pager) {
+            // Reading the definitions can take long, so others aren't kept from
+            // committing meanwhile.
+            self.pager.end();
+            return self.begin();
         }
         Ok(())
     }

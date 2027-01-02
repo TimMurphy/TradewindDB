@@ -42,9 +42,10 @@
 use std::collections::HashMap;
 use std::hash::BuildHasherDefault;
 use std::io;
+use std::sync::Arc;
 
 use super::cache::PageHasher;
-use super::checksum::crc32c;
+use super::checksum::{self, Zeros, crc32c};
 use super::disk::{Disk, FileId, LOGS};
 use super::pager::{Header as MainHeader, PAGE_SIZE, Page, PageNo, random};
 use super::state::{LogState, LogStatus, State};
@@ -73,6 +74,9 @@ pub struct Wal {
     read: [(u64, u64); 2],
     /// Where the versions of each page are, oldest first.
     pages: HashMap<PageNo, Vec<Version>, BuildHasherDefault<PageHasher>>,
+    /// Pages that other sessions committed, with their commits, from when this caught up
+    /// with them. It had to read them for that, and is likely to need some of them.
+    fresh: Vec<(PageNo, u64, Arc<Page>)>,
 }
 
 /// A version of a page in a log.
@@ -123,6 +127,9 @@ pub enum Outcome {
     Unknown,
 }
 
+/// How many pages of others' commits are kept when catching up with them.
+const FRESH_PAGES: usize = 256;
+
 struct Header {
     base: u64,
     generation: u64,
@@ -160,6 +167,7 @@ impl Wal {
             state: State::default(),
             read: [(0, 0); 2],
             pages: HashMap::default(),
+            fresh: Vec::new(),
         }
     }
 
@@ -269,6 +277,12 @@ impl Wal {
         Ok(Some(main_file))
     }
 
+    /// The pages that [`Wal::refresh`] has read since this was last called, with the
+    /// commits that wrote them. Their checksums were right.
+    pub fn take_fresh(&mut self) -> Vec<(PageNo, u64, Arc<Page>)> {
+        std::mem::take(&mut self.fresh)
+    }
+
     /// Compares a new state with the one that this session knew of.
     fn main_file(&self, state: &State) -> MainFile {
         if state.header.id == self.state.header.id {
@@ -311,6 +325,12 @@ impl Wal {
                 index,
                 offset + FRAME_HEADER as u64,
             );
+            if self.fresh.len() < FRESH_PAGES {
+                let mut page = Arc::new([0; PAGE_SIZE]);
+                let copy = Arc::get_mut(&mut page).expect("nothing else has it yet");
+                copy.copy_from_slice(&bytes[FRAME_HEADER..]);
+                self.fresh.push((frame.page_no, frame.commit, page));
+            }
             offset += bytes.len() as u64;
             self.read[index].1 = offset;
         }
@@ -539,10 +559,14 @@ impl Wal {
     /// lock for commits. `header` is the database's new one.
     ///
     /// If this fails, the log may be left busy, and has to be cleaned up.
+    ///
+    /// `raws` is what [`checksum::raw`] returns for each of the pages, if the caller has
+    /// been through them already.
     pub fn append(
         &mut self,
         disk: &mut dyn Disk,
         pages: &[(PageNo, &Page)],
+        raws: Option<&[u32]>,
         header: MainHeader,
     ) -> std::result::Result<(), AppendError> {
         let mut state = self.state;
@@ -551,9 +575,12 @@ impl Wal {
         });
         busy.map_err(unchanged)?;
 
-        let result = write_commit(disk, &mut state, pages);
+        let result = write_commit(disk, &mut state, pages, raws);
         // Even if it failed, the log may have been created, for example.
         let outcome = result.as_ref().err().map(|e| e.outcome);
+        // Where a sync does nothing, a commit is as safe as it gets once it is written, and
+        // there is no use in taking turns to sync.
+        let is_synced = outcome.is_none() && !disk.waits() && !state.syncing;
         let published = self.publish(disk, |published| {
             *published = State {
                 sequence: published.sequence,
@@ -570,6 +597,9 @@ impl Wal {
                 },
                 ..state
             };
+            if is_synced {
+                published.all_synced();
+            }
         });
         result?;
         // Without this, the next session to commit would take the commit for
@@ -603,6 +633,7 @@ fn write_commit(
     disk: &mut dyn Disk,
     state: &mut State,
     pages: &[(PageNo, &Page)],
+    raws: Option<&[u32]>,
 ) -> std::result::Result<(), AppendError> {
     // After a failed sync, there is no telling what is on the disk.
     let sync_failed = |error| AppendError {
@@ -679,7 +710,8 @@ fn write_commit(
             generation: log.generation,
             synced: state.synced,
         };
-        bytes.extend_from_slice(&encode_frame(&frame, page));
+        let raw = raws.map_or_else(|| checksum::raw(&page[..]), |raws| raws[i]);
+        bytes.extend_from_slice(&encode_frame(&frame, page, raw));
         if bytes.len() == AT_ONCE * FRAME || frame.last {
             let offset = start + (i * FRAME + FRAME - bytes.len()) as u64;
             disk.write(file, offset, &bytes).map_err(unchanged)?;
@@ -923,7 +955,9 @@ fn encode_header(header: &Header) -> [u8; HEADER] {
     bytes
 }
 
-fn encode_frame(frame: &Frame, page: &Page) -> [u8; FRAME] {
+/// `raw` is what [`checksum::raw`] returns for the page.
+fn encode_frame(frame: &Frame, page: &Page, raw: u32) -> [u8; FRAME] {
+    static PAGE: Zeros = Zeros::new(PAGE_SIZE);
     let mut bytes = [0; FRAME];
     bytes[..4].copy_from_slice(&frame.page_no.to_le_bytes());
     bytes[4..8].copy_from_slice(&u32::from(frame.last).to_le_bytes());
@@ -931,7 +965,7 @@ fn encode_frame(frame: &Frame, page: &Page) -> [u8; FRAME] {
     bytes[16..24].copy_from_slice(&frame.generation.to_le_bytes());
     bytes[24..32].copy_from_slice(&frame.synced.to_le_bytes());
     bytes[FRAME_HEADER..].copy_from_slice(page);
-    let checksum = frame_checksum(&bytes);
+    let checksum = checksum::joined(&[&bytes[..FRAME_HEADER - 4]], raw, &PAGE);
     bytes[FRAME_HEADER - 4..FRAME_HEADER].copy_from_slice(&checksum.to_le_bytes());
     bytes
 }
