@@ -114,7 +114,7 @@ pub fn insert_new<K: Key>(pager: &mut Pager, root: PageNo, key: &K, value: &[u8]
     let mut path = Vec::new();
     let (leaf, index, found) = find(pager, root, key, &mut path)?;
     if !found {
-        put(pager, root, path, leaf, index, key, value)?;
+        put(pager, root, path, leaf, index, key, value, false)?;
     }
     Ok(!found)
 }
@@ -123,19 +123,25 @@ pub fn insert_new<K: Key>(pager: &mut Pager, root: PageNo, key: &K, value: &[u8]
 /// this keeps the last leaf of the tree between calls, and has to be empty when
 /// something else may have changed the tree. An entry that belongs at the very end goes
 /// there without looking for its place from the root.
+///
+/// `spare` is how many bytes of a leaf this leaves free when it adds at the end, so that
+/// entries that come later, in any order, don't each split a full leaf.
 pub fn append_new<K: Key>(
     pager: &mut Pager,
     root: PageNo,
     last: &mut Option<PageNo>,
     key: &K,
     value: &[u8],
+    spare: usize,
 ) -> Result<bool> {
+    let needed = node::cell_size(key, value.len()) + spare;
     if let Some(leaf) = *last {
         let page = pager.page(leaf)?;
         let count = node::count(page)?;
         if count > 0
             && node::kind(page)? == K::LEAF
             && node::link(page) == 0
+            && node::free(page)? >= needed
             && key.compare(&node::cell_in::<K>(page, count - 1)?.0).is_gt()
         {
             key.check_size(value)?;
@@ -144,9 +150,20 @@ pub fn append_new<K: Key>(
             }
         }
     }
-    let added = insert_new(pager, root, key, value)?;
+    key.check_size(value)?;
+    let mut path = Vec::new();
+    let (leaf, index, found) = find(pager, root, key, &mut path)?;
+    if !found {
+        let page = pager.page(leaf)?;
+        // At the end of the tree, a leaf is left for the next one before it is full.
+        let early = index > 0
+            && index == node::count(page)?
+            && node::link(page) == 0
+            && node::free(page)? < needed;
+        put(pager, root, path, leaf, index, key, value, early)?;
+    }
     *last = Some(descend::<K>(pager, root, &mut Vec::new(), node::count)?);
-    Ok(added)
+    Ok(!found)
 }
 
 /// Adds entries that come in the order of their keys to an index whose keys are all
@@ -156,6 +173,7 @@ pub fn append_all<'e>(
     pager: &mut Pager,
     root: PageNo,
     entries: impl IntoIterator<Item = (&'e [u8], &'e [u8])>,
+    spare: usize,
 ) -> Result<bool> {
     let mut entries = entries.into_iter();
     let (mut last, mut key) = (None, Vec::new());
@@ -163,7 +181,7 @@ pub fn append_all<'e>(
     while let Some((mut previous, value)) = next {
         key.set(previous);
         // This finds the last leaf, and makes a new one when it is full.
-        if !append_new(pager, root, &mut last, &key, value)? {
+        if !append_new(pager, root, &mut last, &key, value, spare)? {
             return Ok(false);
         }
         let Some(leaf) = last else {
@@ -187,7 +205,8 @@ pub fn append_all<'e>(
             }
             key.set(bytes);
             key.check_size(value)?;
-            if !node::insert(page, count, &key, value)? {
+            let fits = node::free(page)? >= node::cell_size(&key, value.len()) + spare;
+            if !fits || !node::insert(page, count, &key, value)? {
                 break;
             }
             count += 1;
@@ -206,7 +225,7 @@ pub fn replace<K: Key>(pager: &mut Pager, root: PageNo, key: &K, value: &[u8]) -
         return Err(missing(key));
     }
     node::remove::<K>(pager.page_mut(leaf)?, index)?;
-    put(pager, root, path, leaf, index, key, value)
+    put(pager, root, path, leaf, index, key, value, false)
 }
 
 /// Takes an entry, which must be there, out of the tree. Pages that this
@@ -308,7 +327,9 @@ pub fn check_size(row: &[u8]) -> Result<()> {
 
 /// Puts an entry in the place that [`find`] found for it. While a page is
 /// full, splits it and inserts the separator between its halves into its
-/// parent.
+/// parent. `early` is whether the leaf is split even if it isn't full. The entry
+/// then has to belong at the end of a leaf that isn't empty.
+#[allow(clippy::too_many_arguments)]
 fn put<K: Key>(
     pager: &mut Pager,
     root: PageNo,
@@ -317,9 +338,10 @@ fn put<K: Key>(
     index: usize,
     key: &K,
     value: &[u8],
+    mut early: bool,
 ) -> Result<()> {
     let (mut no, mut index, mut key, mut payload) = (leaf, index, key.clone(), value.to_vec());
-    while !node::insert(pager.page_mut(no)?, index, &key, &payload)? {
+    while std::mem::take(&mut early) || !node::insert(pager.page_mut(no)?, index, &key, &payload)? {
         let split = split(pager, no, index, key, payload)?;
         let Some((parent, child_index)) = path.pop() else {
             return grow(pager, root, &split);
@@ -875,6 +897,59 @@ pub mod tests {
 
     /// Entries that come in order fill one leaf after the other, and the rest still finds
     /// its place.
+    /// Entries that come later, in any order, would each split a leaf that is full.
+    #[test]
+    fn sorted_entries_can_leave_room() {
+        let mut pager = Pager::open(Box::new(SimDisk::new())).unwrap();
+        let root = create::<Vec<u8>>(&mut pager).unwrap();
+        pager.set_catalog_root(root);
+        let numbers = (0..6000).filter(|number| number % 7 != 3);
+        let expected: BTreeMap<Vec<u8>, Vec<u8>> = numbers
+            .map(|number| (Vec::<u8>::from_number(number), vec![number as u8; 8]))
+            .collect();
+        let entries = |expected: &BTreeMap<Vec<u8>, Vec<u8>>| {
+            let entries = expected
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone()));
+            entries.collect::<Vec<_>>()
+        };
+        let all = entries(&expected);
+        fn borrowed(entries: &[(Vec<u8>, Vec<u8>)]) -> Vec<(&[u8], &[u8])> {
+            let entries = entries.iter().map(|(key, value)| (&key[..], &value[..]));
+            entries.collect()
+        }
+        let spare = crate::storage::pager::PAGE_SIZE / 10;
+        let mut pages = [0; 3];
+        for (which, (at_once, spare)) in [(true, 0), (true, spare), (false, spare)]
+            .into_iter()
+            .enumerate()
+        {
+            let other = create::<Vec<u8>>(&mut pager).unwrap();
+            if at_once {
+                assert!(append_all(&mut pager, other, borrowed(&all), spare).unwrap());
+            } else {
+                let mut last = None;
+                for (key, value) in &all {
+                    assert!(append_new(&mut pager, other, &mut last, key, value, spare).unwrap());
+                }
+            }
+            assert!(contents(&mut pager, other) == expected);
+            let mut used = BTreeSet::new();
+            add_pages::<Vec<u8>>(&mut pager, other, &mut used).unwrap();
+            pages[which] = used.len();
+            let first = |_: &Page| Ok(0);
+            let mut leaf = descend::<Vec<u8>>(&mut pager, other, &mut Vec::new(), first).unwrap();
+            while node::link(pager.page(leaf).unwrap()) != 0 {
+                assert!(node::free(pager.page(leaf).unwrap()).unwrap() >= spare);
+                leaf = node::link(pager.page(leaf).unwrap());
+            }
+        }
+        // With a tenth of each leaf left free, they take about a ninth more, either way.
+        let [full, roomy, one_by_one] = pages;
+        assert_eq!(roomy, one_by_one);
+        assert!(roomy > full * 21 / 20 && roomy < full * 6 / 5, "{pages:?}");
+    }
+
     #[test]
     fn sorted_entries_are_appended() {
         let mut pager = Pager::open(Box::new(SimDisk::new())).unwrap();
@@ -896,8 +971,8 @@ pub mod tests {
             entries.collect()
         }
         let (first, second) = all.split_at(4000);
-        assert!(append_all(&mut pager, root, borrowed(first)).unwrap());
-        assert!(append_all(&mut pager, root, borrowed(second)).unwrap());
+        assert!(append_all(&mut pager, root, borrowed(first), 0).unwrap());
+        assert!(append_all(&mut pager, root, borrowed(second), 0).unwrap());
         let pages = check_pages::<Vec<u8>>(&mut pager, root);
         assert!(contents(&mut pager, root) == expected);
 
@@ -905,7 +980,7 @@ pub mod tests {
         let other = create::<Vec<u8>>(&mut pager).unwrap();
         let mut last = None;
         for (key, value) in &all {
-            assert!(append_new(&mut pager, other, &mut last, key, value).unwrap());
+            assert!(append_new(&mut pager, other, &mut last, key, value, 0).unwrap());
         }
         assert!(contents(&mut pager, other) == expected);
         let mut used = BTreeSet::new();
@@ -917,17 +992,17 @@ pub mod tests {
         let between: Vec<_> = [5995, 3, 2999, 10, 6500]
             .map(|number: u64| (Vec::<u8>::from_number(number), vec![1; 8]))
             .into();
-        assert!(append_all(&mut pager, root, borrowed(&between)).unwrap());
+        assert!(append_all(&mut pager, root, borrowed(&between), 0).unwrap());
         expected.extend(between);
         assert!(contents(&mut pager, root) == expected);
         let again = [
             all[5000].clone(),
             (Vec::<u8>::from_number(7000), vec![2; 8]),
         ];
-        assert!(!append_all(&mut pager, root, borrowed(&again)).unwrap());
+        assert!(!append_all(&mut pager, root, borrowed(&again), 0).unwrap());
         let one = (Vec::<u8>::from_number(7000), vec![2; 8]);
-        assert!(append_all(&mut pager, root, borrowed(std::slice::from_ref(&one))).unwrap());
-        assert!(!append_new(&mut pager, root, &mut None, &one.0, &one.1).unwrap());
+        assert!(append_all(&mut pager, root, borrowed(std::slice::from_ref(&one)), 0).unwrap());
+        assert!(!append_new(&mut pager, root, &mut None, &one.0, &one.1, 0).unwrap());
         expected.extend([one]);
         assert!(contents(&mut pager, root) == expected);
         add_pages::<Vec<u8>>(&mut pager, root, &mut used).unwrap();

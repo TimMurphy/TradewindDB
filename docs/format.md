@@ -168,31 +168,60 @@ Columns are counted from 0 everywhere. Dropped ones count too.
 
 ## Logs
 
-A commit first goes to one of two files beside the database, whose names end with `-log` and `-log2`. Their pages are copied to the database later, at the latest when the last program closes it. The logs are then deleted. They have a version of their own, which is 1. They start with a header:
+A commit first goes to one of two files beside the database, whose names end with `-log` and `-log2`. Their pages are copied to the database later, at the latest when the last program closes it. The logs are then deleted. They have a version of their own, which is 2. They start with a header:
 
 | Bytes | | |
 | --- | --- | --- |
 | 0–7 | | The letters `TRADEWAL` |
-| 8–11 | `u32` | The version of the log: 1 |
+| 8–11 | `u32` | The version of the log: 2, or 1 |
 | 12–15 | `u32` | The size of a page: 4096 |
 | 16–23 | `u64` | What the log builds on: the random number in the header of the database, or that of the other log |
 | 24–31 | `u64` | The random number of this log. The database gets it when the log is copied |
 | 32–39 | `u64` | The number of the last commit before this log |
 | 40–43 | `u32` | The CRC-32C of the bytes before it |
 
-After that, there is a frame of 4132 bytes for each page that a commit has changed:
+After that, there is a frame for each page that a commit has changed. It has either the page, and then takes 4132 bytes, or only what the commit changed in it, in up to 1024 bytes:
 
 | Bytes | | |
 | --- | --- | --- |
 | 0–3 | `u32` | The number of the page |
-| 4–7 | `u32` | 1 in the last frame of a commit, otherwise 0 |
+| 4–7 | `u32` | Flags, and the length of the changes, as follows |
 | 8–15 | `u64` | The number of the commit. Each has the one after that of the commit before |
 | 16–23 | `u64` | The random number of the log |
 | 24–31 | `u64` | The last commit that was known to be safely on the disk |
 | 32–35 | `u32` | The CRC-32C of the rest of the frame |
-| 36–4131 | | The page |
+| 36– | | The page, or the changes |
 
-A commit counts if all of its frames are there and right, up to one that is the last. The first frame that isn't right ends the log, and zeros can follow. But if any frame says that a later commit was safely on the disk, the log is damaged.
+The second number has these bits, of which bit 0 is the lowest. The others are 0:
+
+| Bits | |
+| --- | --- |
+| 0 | 1 in the last frame of a commit |
+| 1 | 1 if the frame has changes, and not the page |
+| 2 | 1 in the frames of a commit that changes nothing, which a log can start with: see below |
+| 8–31 | The number of bytes that the changes take, or 0 if the frame has the page |
+
+A commit counts if all of its frames are there and right, up to one that is the last. The first frame that isn't right ends the log, and zeros can follow. But if any frame says that a later commit was safely on the disk, the log is damaged. Such a frame can start at any byte after the one that isn't right.
+
+### Changes
+
+Changes turn the page as it was before the commit into what it is after it, except for the last 4 bytes, the page's checksum, which they don't set. To read a page, take the newest frame that has it as a whole, or the page in the database if there is none, and make the changes of each later frame, in the order of the commits. Then work out the checksum.
+
+The changes are steps, one after the other. Each starts with two `u16`s. The upper 4 bits of the first say what to do, and its lower 12 bits where in the page. The second is a number of bytes.
+
+| Step | What follows | What to do |
+| --- | --- | --- |
+| 0 | That many bytes | Put them there |
+| 1 | Nothing | Put that many zeros there |
+| 2 | A `u16`: where from | Copy that many bytes there from that place in the page, as it is by then. The two parts can overlap |
+
+### From one log to the next
+
+The changes in a log can build on a page of the other log, or of the database. Before commits go to the other log, each page that the log only has changes to is written there as a whole, in a commit of its own that has bit 2 set in all of its frames. It is the first in its log, it has a number like any other, and its pages are as they were after the commit before.
+
+A log is copied to the database without the pages that it only has changes to. The log after it has them. So a page of the database is never needed for reading while it is being written, and one that a power failure leaves half written is in a log as a whole.
+
+Version 1 had only frames with pages and no flags but bit 0. A log of that version can be read as one of version 2.
 
 Later versions can also open a database that an earlier one has left with logs.
 

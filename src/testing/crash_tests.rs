@@ -6,6 +6,7 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::changes::tests::try_check_indexes;
+use crate::storage::checksum::crc32c;
 use crate::storage::disk::{Disk, FileId, LOGS};
 use crate::storage::pager::{PAGE_SIZE, seal};
 use crate::testing::Random;
@@ -639,6 +640,8 @@ fn a_commit_that_was_not_synced_is_not_trusted() {
         commit(&mut db, &rows).unwrap();
         drop(db);
         let mut db = open(&disk).unwrap();
+        // So that the lengths of the commits add up to that of the file.
+        db.pager.write_whole_pages();
         for id in 0..small {
             db.execute(&format!("INSERT INTO b VALUES ({id}, 'x')"))
                 .unwrap();
@@ -893,16 +896,19 @@ fn an_error_while_opening_does_not_lose_commits() {
 fn damage_to_the_log_is_noticed() {
     let (disk, states) = disk_with_log();
     let log = disk.content(FileId::Log);
-    // Each commit changes one page. Zeros follow the last.
-    let frame = 36 + PAGE_SIZE;
-    let end = 44 + 3 * frame;
-    assert!(log[end - PAGE_SIZE..end].iter().any(|&byte| byte != 0));
+    // Each commit changes one page, and writes what it changed in it. Zeros follow the
+    // last.
+    let ends = frame_ends(&log);
+    let &[_, second, end] = &ends[..] else {
+        panic!("{ends:?}")
+    };
+    assert!(end < 500);
     assert!(log.len() > end && log[end..].iter().all(|&byte| byte == 0));
     for at in (0..log.len()).step_by(7).chain(0..100) {
         let disk = SimDisk::with_content(disk.content(FileId::Main), log.clone(), Vec::new());
         disk.damage(FileId::Log, at, log[at] ^ 0x40);
         let result = open(&disk);
-        if at < 44 + 2 * frame {
+        if at < second {
             assert!(matches!(result, Err(Error::Corrupt(_))), "byte {at}");
         } else {
             // This looks the same as a commit that was never finished.
@@ -925,6 +931,170 @@ fn a_log_from_another_database_is_refused() {
         assert_eq!(disk.content(FileId::Main), main);
         assert_eq!(disk.content(FileId::Log), log);
     }
+}
+
+/// Version 1 of the log only had whole pages, and frames that are the same as now.
+#[test]
+fn a_log_of_version_1_is_recovered() {
+    let disk = SimDisk::new();
+    let mut db = open(&disk).unwrap();
+    db.execute("CREATE TABLE a (id INTEGER NOT NULL, name TEXT)")
+        .unwrap();
+    drop(db);
+    let mut db = open(&disk).unwrap();
+    db.pager.write_whole_pages();
+    for id in 0..3 {
+        db.execute(&format!("INSERT INTO a VALUES ({id}, 'x')"))
+            .unwrap();
+    }
+    let expected = contents(&mut db);
+    disk.set_fault(disk.operations(), Fault::Crash);
+    drop(db);
+    disk.revive();
+
+    let mut log = disk.content(FileId::Log);
+    assert_eq!(
+        frame_ends(&log),
+        [1, 2, 3].map(|frames| 44 + frames * (36 + PAGE_SIZE))
+    );
+    assert_eq!(log[8..12], [2, 0, 0, 0]);
+    log[8] = 1;
+    let checksum = crc32c(&[&log[..40]]);
+    log[40..44].copy_from_slice(&checksum.to_le_bytes());
+    let disk = SimDisk::with_content(disk.content(FileId::Main), log, Vec::new());
+    let mut db = open(&disk).unwrap();
+    assert_eq!(contents(&mut db), expected);
+    check_usable(db, &disk, "version 1");
+
+    // Changes are not part of that version.
+    let (disk, _) = disk_with_log();
+    let mut log = disk.content(FileId::Log);
+    log[8] = 1;
+    let checksum = crc32c(&[&log[..40]]);
+    log[40..44].copy_from_slice(&checksum.to_le_bytes());
+    let disk = SimDisk::with_content(disk.content(FileId::Main), log, Vec::new());
+    assert!(matches!(open(&disk), Err(Error::Corrupt(_))));
+}
+
+/// The next log has to start with every page that a log only has changes to, while
+/// nobody can commit. So a log only has changes to a limited number of pages.
+#[test]
+fn a_log_has_only_changes_to_few_pages() {
+    let disk = SimDisk::new();
+    let mut db = open(&disk).unwrap();
+    db.execute("CREATE TABLE a (id INTEGER NOT NULL, name TEXT)")
+        .unwrap();
+    let Step::Commit(rows) = insert("a", 0..48, 900) else {
+        unreachable!()
+    };
+    commit(&mut db, &rows).unwrap();
+    drop(db);
+    let mut db = open(&disk).unwrap();
+    // That is 7 pages.
+    db.pager.set_checkpoint_size(30_000);
+    // Four rows are in a page.
+    for id in (0..48).step_by(4) {
+        db.execute(&format!("UPDATE a SET id = id + 100 WHERE id = {id}"))
+            .unwrap();
+    }
+    let expected = contents(&mut db);
+    disk.set_fault(disk.operations(), Fault::Crash);
+    drop(db);
+    disk.revive();
+
+    let log = disk.content(FileId::Log);
+    let mut start = 44;
+    // The pages that it has whole, and those that it only has changes to.
+    let (mut whole, mut only_changes) = (Vec::new(), Vec::new());
+    for end in frame_ends(&log) {
+        let page = u32::from_le_bytes(*log[start..].first_chunk().unwrap());
+        if log[start + 4] & 2 == 0 {
+            whole.push(page);
+        } else if !whole.contains(&page) && !only_changes.contains(&page) {
+            only_changes.push(page);
+        }
+        start = end;
+    }
+    assert_eq!(only_changes.len(), 7, "{only_changes:?}");
+    assert!(whole.len() > 2, "{whole:?}");
+    assert!(only_changes.iter().all(|page| !whole.contains(page)));
+    assert!(disk.content(FileId::Log2).is_empty());
+    assert_eq!(contents(&mut open(&disk).unwrap()), expected);
+}
+
+/// If a change of logs fails after it has started the other log, that must not stay, or
+/// the two logs wouldn't fit together after the next commit.
+#[test]
+fn a_failed_change_of_logs_leaves_nothing_behind() {
+    let prepare = || {
+        let disk = SimDisk::new();
+        let mut db = open(&disk).unwrap();
+        db.execute("CREATE TABLE a (id INTEGER NOT NULL, name TEXT)")
+            .unwrap();
+        drop(db);
+        let mut db = open(&disk).unwrap();
+        db.pager.set_checkpoint_size(150);
+        // Both logs have been in use after this.
+        for id in 0..8 {
+            db.execute(&format!("INSERT INTO a VALUES ({id}, 'x')"))
+                .unwrap();
+        }
+        (disk, db)
+    };
+    let (disk, mut db) = prepare();
+    let before = disk.operations();
+    for id in 8..12 {
+        db.execute(&format!("INSERT INTO a VALUES ({id}, 'x')"))
+            .unwrap();
+    }
+    let operations = disk.operations() - before;
+    assert!(operations > 20);
+    drop(db);
+
+    // The power fails during the commits after the failure, which are in the log that was
+    // to be left.
+    let check = |fault: Fault, operation: u64, crash: u64| {
+        let case = format!("{fault:?} at operation {operation}, crash {crash} later");
+        let (disk, mut db) = prepare();
+        let start = disk.operations() + operation;
+        disk.set_fault(start, fault);
+        disk.set_fault(start + 1 + crash, Fault::Crash);
+        let mut safe = 8;
+        for id in 8..14 {
+            let result = db.execute(&format!("INSERT INTO a VALUES ({id}, 'x')"));
+            if disk.crashed() {
+                break;
+            }
+            // A change of logs that fails after the commit is not an error.
+            if result.is_ok() {
+                safe += 1;
+            } else if db.pager.check_usable().is_err() {
+                // Opening it again recovers the logs, which is another case.
+                return false;
+            }
+        }
+        if !disk.crashed() {
+            return false;
+        }
+        drop(db);
+        disk.revive();
+        let mut db = open(&disk).unwrap_or_else(|e| panic!("{case}: {e}"));
+        let found = contents(&mut db).tables[0].as_ref().map(Vec::len);
+        assert!(found >= Some(safe), "{case}: {found:?}");
+        check_usable(db, &disk, &case);
+        true
+    };
+    let cases = AtomicU32::new(0);
+    for_each_operation(operations, |operation| {
+        for fault in [Fault::Error, Fault::Full] {
+            for crash in 0..30 {
+                if check(fault, operation, crash) {
+                    cases.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+    });
+    assert!(cases.into_inner() > 100);
 }
 
 /// An old copy of the main file must not get pages from a newer log.
@@ -963,6 +1133,22 @@ fn a_log_does_not_apply_to_a_restored_backup() {
     assert_eq!(rows.unwrap().len(), 42);
 }
 
+/// Where the frames of a log end.
+fn frame_ends(log: &[u8]) -> Vec<usize> {
+    let mut ends = Vec::new();
+    let mut start = 44;
+    while log.len() >= start + 36 && log[start..start + 36].iter().any(|&byte| byte != 0) {
+        let flags = u32::from_le_bytes(*log[start + 4..].first_chunk().unwrap());
+        let length = match flags & 2 {
+            0 => PAGE_SIZE,
+            _ => (flags >> 8) as usize,
+        };
+        start += 36 + length;
+        ends.push(start);
+    }
+    ends
+}
+
 /// A disk with both logs in use, left behind by a killed program, and the
 /// contents before the first commit and after each. Two commits are in the
 /// first log, and two in the second.
@@ -973,7 +1159,8 @@ fn disk_with_both_logs() -> (SimDisk, Vec<Contents>) {
         .unwrap();
     drop(db);
     let mut db = open(&disk).unwrap();
-    db.pager.set_checkpoint_size(PAGE_SIZE as u64 * 3 / 2);
+    // A commit takes about 80 bytes for what it changed in a page.
+    db.pager.set_checkpoint_size(150);
     let mut holder = None;
     hold(&mut holder, &disk, &Step::Hold).unwrap();
     let mut states = vec![contents(&mut db)];
@@ -1022,10 +1209,24 @@ fn two_logs_are_recovered_in_order() {
 #[test]
 fn damage_to_either_log_is_noticed() {
     let (disk, states) = disk_with_both_logs();
-    let frame = 36 + PAGE_SIZE;
-    for (file, certain) in [(FileId::Log, 44 + 2 * frame), (FileId::Log2, 44 + frame)] {
+    // The second log starts with the page that the first only has changes to.
+    for (file, frames) in [(FileId::Log, 2), (FileId::Log2, 3)] {
         let content = disk.content(file);
-        for at in (0..44 + 2 * frame).step_by(11).chain(0..100) {
+        let ends = frame_ends(&content);
+        assert_eq!(ends.len(), frames);
+        // Whether a frame has changes, and whether it carries a page over.
+        let flags: Vec<u8> = std::iter::once(44)
+            .chain(ends.iter().copied())
+            .take(frames)
+            .map(|start| content[start + 4] & 6)
+            .collect();
+        match file {
+            FileId::Log => assert_eq!(flags, [2, 2]),
+            _ => assert_eq!(flags, [4, 2, 2]),
+        }
+        let certain = ends[1];
+        let end = ends[frames - 1];
+        for at in (0..end).step_by(11).chain(0..100).chain(end - 150..end) {
             let disk = disk.fork();
             disk.damage(file, at, content[at] ^ 0x40);
             let result = open(&disk);

@@ -455,6 +455,16 @@ pub fn search<K: Key>(page: &Page, key: &K) -> Result<usize> {
     Ok(low)
 }
 
+/// How many bytes are left for cells and their slots.
+pub fn free(page: &Page) -> Result<usize> {
+    let content = read_u16(page, 4);
+    let slots_end = HEADER + count(page)? * SLOT;
+    if content < slots_end || content > PAGE_END {
+        return Err(damaged());
+    }
+    Ok(content - slots_end)
+}
+
 /// Puts a cell at `index`, moving later ones up. Returns whether there was
 /// room for it; if not, the page is unchanged.
 pub fn insert<K: Key>(page: &mut Page, index: usize, key: &K, payload: &[u8]) -> Result<bool> {

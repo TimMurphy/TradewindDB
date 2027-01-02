@@ -6,6 +6,7 @@ mod cache;
 pub mod check;
 pub mod checksum;
 pub mod claims;
+mod delta;
 pub mod disk;
 pub mod entry;
 pub mod fixed;
