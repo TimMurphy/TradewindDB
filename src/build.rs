@@ -47,6 +47,10 @@ const TIME: Duration = Duration::from_millis(100);
 /// lock for commits again before any of those who wait for it had woken up.
 pub const PAUSE: Duration = Duration::from_millis(1);
 
+/// How many bytes of each leaf a build leaves free: a tenth of the page. Entries that come
+/// later go anywhere in the index, and each would split a leaf that is full.
+const SPARE: usize = crate::storage::pager::PAGE_SIZE / 10;
+
 /// What a commit of the build has done.
 pub enum Step {
     /// Added some rows.
@@ -196,7 +200,8 @@ impl Progress {
                 let [Value::Blob(key), Value::Blob(value)] = &entry[..] else {
                     return Err(Error::corrupt("an entry was sorted wrongly"));
                 };
-                if !btree::append_new(pager, index.root, &mut last, &key.to_vec(), value)? {
+                let key = key.to_vec();
+                if !btree::append_new(pager, index.root, &mut last, &key, value, SPARE)? {
                     return Ok(Err(table.duplicate(index)));
                 }
                 count += 1;
@@ -377,7 +382,7 @@ impl InMemory {
     fn add(&self, pager: &mut Pager, index: &Index) -> Result<bool> {
         let entries = self.places.iter();
         let entries = entries.map(|place| (self.key(place), self.value(place)));
-        btree::append_all(pager, index.root, entries)
+        btree::append_all(pager, index.root, entries, SPARE)
     }
 
     /// Makes them what a build that takes many commits goes by.

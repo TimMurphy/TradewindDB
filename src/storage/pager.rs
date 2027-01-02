@@ -9,22 +9,23 @@
 //! the other, and the first is copied. That has to wait for snapshots from
 //! before the switch, which may need what the main file has now.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
-use std::hash::{BuildHasher, Hasher, RandomState};
+use std::hash::{BuildHasher, BuildHasherDefault, Hasher, RandomState};
 use std::io::Write;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::cache::Cache;
+use super::cache::{Cache, PageHasher};
 use super::checksum::{self, Zeros, crc32c};
 use super::claims::{Claims, Kind};
+use super::delta;
 use super::disk::{Disk, FileId, LOGS, Lock, LockKind};
 use super::node;
 use super::state::{LogState, LogStatus, State};
 use super::temporary::{self, Block, Temporary};
-use super::wal::{AppendError, MainFile, Outcome, Place, Wal, damaged};
+use super::wal::{AppendError, Fresh, MainFile, Outcome, Place, Version, Wal, Written, damaged};
 use crate::error::{Error, Result};
 use crate::interrupt::Interrupter;
 
@@ -51,9 +52,19 @@ pub const CACHE_PAGES: usize = 4096;
 /// [`Pager::begin_alone`] says. Changing a row of a table with a few indexes takes about 30.
 const ALONE_PAGES: u32 = 128;
 
+/// The fewest pages that a log may have only changes to, however small it is.
+const ONLY_CHANGES: usize = 4;
+
+/// Of how many changed pages a commit keeps what they had before, so that it can write
+/// only what it changed in them. A commit that changes more pages than this is about as
+/// fast with whole pages.
+const BASES: usize = 64;
+
 /// How many pages a checkpoint writes to the main file at once, at most. The tests count
 /// the operations of the disk, which must not depend on which pages follow each other.
 const COPIED_AT_ONCE: usize = if cfg!(test) { 1 } else { 64 };
+/// How many pages a new log is started with at once.
+const CARRIED_AT_ONCE: usize = if cfg!(test) { 2 } else { 64 };
 
 /// Where page 0 has its checksum: next to the header rather than at the end.
 /// The rest of the page is zeros, so all that matters is in one disk sector,
@@ -202,6 +213,11 @@ pub struct Pager {
     clean: Cache,
     /// Pages changed since the last commit.
     dirty: BTreeMap<PageNo, Arc<Page>>,
+    /// What some of the pages in `dirty` had before they were changed, with the commits
+    /// that wrote that.
+    bases: HashMap<PageNo, (u64, Arc<Page>), BuildHasherDefault<PageHasher>>,
+    /// How many `bases` there can be.
+    bases_limit: usize,
     /// Whether the database is new and nothing has been committed yet.
     new: bool,
     /// Set if the state of the files has become unknown.
@@ -272,6 +288,8 @@ impl Pager {
             header: Header::default(),
             clean: Cache::new(CACHE_PAGES),
             dirty: BTreeMap::new(),
+            bases: HashMap::default(),
+            bases_limit: BASES,
             new: false,
             failed: false,
             gate: true,
@@ -471,6 +489,12 @@ impl Pager {
     #[cfg(test)]
     pub fn set_alone_limit(&mut self, pages: u32) {
         self.alone_limit = pages;
+    }
+
+    /// Makes every commit write the pages that it changes as a whole.
+    #[cfg(test)]
+    pub fn write_whole_pages(&mut self) {
+        self.bases_limit = 0;
     }
 
     /// Whether no open transaction has claimed anything that the statement has, after
@@ -749,8 +773,30 @@ impl Pager {
             }
             MainFile::Changed => self.clean.forget_main(),
         }
-        for (no, commit, page) in fresh {
-            self.clean.insert((no, commit), page);
+        // Whoever reads what has been synced, or has a snapshot, may need the older version.
+        let newest_read = match &self.snapshot {
+            // One that is just being taken has no commit yet.
+            Some(snapshot) if snapshot.commit > 0 => snapshot.commit.min(state.synced),
+            _ => state.synced,
+        };
+        for (no, commit, fresh) in fresh {
+            let page = match fresh {
+                Fresh::Page(page) => Some(page),
+                Fresh::Changes { base, changes } => {
+                    let page = match commit > newest_read {
+                        true => self.clean.use_page(&(no, base)).cloned(),
+                        false => self.clean.remove(&(no, base)),
+                    };
+                    // If the changes aren't valid, whoever reads the page finds out.
+                    page.filter(|_| no != 0).and_then(|mut page| {
+                        delta::apply(Arc::make_mut(&mut page), &changes)?;
+                        Some(page)
+                    })
+                }
+            };
+            if let Some(page) = page {
+                self.clean.insert((no, commit), page);
+            }
         }
         debug_assert!(
             self.dirty.is_empty() || before == state.last_commit,
@@ -1059,6 +1105,9 @@ impl Pager {
                 Some(page) => page,
                 None => self.read(no, self.view)?,
             };
+            if self.writing && self.bases.len() < self.bases_limit {
+                self.bases.insert(no, (version, page.clone()));
+            }
             self.dirty.insert(no, page);
         }
         let page = self.dirty.get_mut(&no).expect("the page was just inserted");
@@ -1168,6 +1217,7 @@ impl Pager {
             return Err(e);
         }
         let last = self.wal.last_commit();
+        self.bases.clear();
         for (no, page) in std::mem::take(&mut self.dirty) {
             self.clean.insert((no, self.wal.version(no, last)), page);
         }
@@ -1217,6 +1267,10 @@ impl Pager {
     /// Forgets all changes since the last commit, and ends the snapshot.
     pub fn rollback(&mut self) {
         self.dirty.clear();
+        for (no, (version, page)) in self.bases.drain() {
+            // It is still what the page has.
+            self.clean.insert((no, version), page);
+        }
         if !self.new {
             self.show_synced();
         }
@@ -1234,41 +1288,139 @@ impl Pager {
     /// Reads a page as it was after a commit. What the main file has must not
     /// be newer than that.
     fn read(&mut self, no: PageNo, commit: u64) -> Result<Arc<Page>> {
-        let mut shared = Arc::new([0; PAGE_SIZE]);
-        let page = Arc::get_mut(&mut shared).expect("nothing else has it yet");
-        let place = self.wal.read(self.disk.as_mut(), no, commit, page)?;
-        if let Place::Gone(log) = place {
-            let now = self.read_state()?;
-            if self.wal.is_same_log(log, &now) {
-                return Err(damaged(self.disk.as_ref(), LOGS[log]));
+        self.read_without(no, commit, None)
+    }
+
+    /// `copied` is a log that turned out to have been copied to the main file and emptied
+    /// since this session last looked. Then the main file has what the log had last of
+    /// every page that is read from it.
+    fn read_without(
+        &mut self,
+        no: PageNo,
+        commit: u64,
+        copied: Option<usize>,
+    ) -> Result<Arc<Page>> {
+        // The commits that only wrote what they changed, newest first, down to one that
+        // wrote the page, or to a version that is in memory or in the main file.
+        let mut changes: Vec<Version> = Vec::new();
+        let mut before = commit;
+        let mut shared = loop {
+            let version = self.wal.find(no, before);
+            let version = version.filter(|version| Some(version.log) != copied);
+            if !changes.is_empty() && (version.is_some() || copied.is_none()) {
+                // What this has of the main file in memory may be from before the copy.
+                let key = (no, version.map_or(0, |version| version.commit));
+                if let Some(page) = self.clean.use_page(&key) {
+                    break page.clone();
+                }
+            }
+            match version {
+                None => break self.read_main(no)?,
+                Some(version) if version.is_changes() && no != 0 => {
+                    changes.push(version);
+                    before = version.commit - 1;
+                }
+                Some(version) => {
+                    let mut shared = Arc::new([0; PAGE_SIZE]);
+                    let page = Arc::get_mut(&mut shared).expect("nothing else has it yet");
+                    let disk = self.disk.as_mut();
+                    if let Place::Gone(log) = self.wal.read_version(disk, no, &version, page)? {
+                        return self.read_copied(no, commit, log, copied);
+                    }
+                    check_seal(no, page)?;
+                    break shared;
+                }
+            }
+        };
+        if changes.is_empty() {
+            return Ok(shared);
+        }
+        let mut bytes = [0; PAGE_SIZE];
+        for version in changes.iter().rev() {
+            let disk = self.disk.as_mut();
+            if let Place::Gone(log) = self.wal.read_version(disk, no, version, &mut bytes)? {
+                return self.read_copied(no, commit, log, copied);
+            }
+            let page = Arc::make_mut(&mut shared);
+            if delta::apply(page, &bytes[..version.changes_length()]).is_none() {
+                return Err(damaged(self.disk.as_ref(), LOGS[version.log]));
             }
         }
-        if place != Place::Log {
-            let result = self.disk.read(FileId::Main, offset(no), &mut page[..]);
-            result.map_err(|e| match e.kind() {
-                std::io::ErrorKind::UnexpectedEof => too_short(),
-                _ => e.into(),
-            })?;
+        // Whatever is written from here has the checksum of what it is now.
+        seal(no, Arc::make_mut(&mut shared));
+        Ok(shared)
+    }
+
+    /// Reads a page again after something was missing from a log, which is as it should be
+    /// if the log has been copied to the main file since this session last looked.
+    /// Otherwise it is damage.
+    fn read_copied(
+        &mut self,
+        no: PageNo,
+        commit: u64,
+        log: usize,
+        copied: Option<usize>,
+    ) -> Result<Arc<Page>> {
+        let now = self.read_state()?;
+        if copied.is_some() || self.wal.is_same_log(log, &now) {
+            return Err(damaged(self.disk.as_ref(), LOGS[log]));
         }
+        self.read_without(no, commit, Some(log))
+    }
+
+    /// Reads a page from the main file.
+    fn read_main(&mut self, no: PageNo) -> Result<Arc<Page>> {
+        let mut shared = Arc::new([0; PAGE_SIZE]);
+        let page = Arc::get_mut(&mut shared).expect("nothing else has it yet");
+        let result = self.disk.read(FileId::Main, offset(no), &mut page[..]);
+        result.map_err(|e| match e.kind() {
+            std::io::ErrorKind::UnexpectedEof => too_short(),
+            _ => e.into(),
+        })?;
         check_seal(no, page)?;
         Ok(shared)
     }
 
-    /// Commits by adding the changed pages to the log.
+    /// Commits by adding the changed pages to the log, or what has changed in them.
     fn append_to_log(&mut self) -> Result<()> {
-        let mut raws = Vec::with_capacity(self.dirty.len() + 1);
         let header = (self.header != self.wal.state().header).then(|| self.header.encode());
-        let mut pages: Vec<(PageNo, &Page)> = Vec::with_capacity(self.dirty.len() + 1);
-        if let Some(header) = &header {
-            raws.push(checksum::raw(&header[..]));
-            pages.push((0, header));
-        }
+        let last = self.wal.last_commit();
+        // The next log starts with the pages that this one only has changes to, which
+        // keeps everybody from committing. So they may be as much as a full log.
+        let only_changes = (self.checkpoint_size as usize / PAGE_SIZE).max(ONLY_CHANGES);
+        // The changes to all pages, one after the other, and for each page where its own
+        // end, or the page's raw checksum if it is written as a whole.
+        let mut changes = Vec::new();
+        let mut parts: Vec<std::result::Result<usize, u32>> = Vec::with_capacity(self.dirty.len());
         for (no, page) in &mut self.dirty {
-            raws.push(seal_once(*no, Arc::make_mut(page)));
+            let start = changes.len();
+            let base = self.bases.get(no).filter(|(version, _)| {
+                *version == self.wal.version(*no, last) && !self.wal.needs_page(*no, only_changes)
+            });
+            match base {
+                Some((_, base)) if delta::encode(base, page, &mut changes) => {
+                    parts.push(Ok(changes.len()));
+                }
+                _ => {
+                    changes.truncate(start);
+                    parts.push(Err(seal_once(*no, Arc::make_mut(page))));
+                }
+            }
         }
-        pages.extend(self.dirty.iter().map(|(no, page)| (*no, &**page)));
+        let mut pages: Vec<(PageNo, Written)> = Vec::with_capacity(self.dirty.len() + 1);
+        if let Some(header) = &header {
+            pages.push((0, Written::Page(header, None)));
+        }
+        let mut start = 0;
+        for ((no, page), part) in self.dirty.iter().zip(parts) {
+            pages.push(match part {
+                Ok(end) => (*no, Written::Changes(&changes[start..end])),
+                Err(raw) => (*no, Written::Page(page, Some(raw))),
+            });
+            start = part.unwrap_or(start);
+        }
         let disk = self.disk.as_mut();
-        let result = self.wal.append(disk, &pages, Some(&raws), self.header);
+        let result = self.wal.append(disk, &pages, self.header);
         result.map_err(|e| self.append_failed(e))
     }
 
@@ -1312,7 +1464,7 @@ impl Pager {
     /// other log. Logs that a snapshot still needs are left for later.
     fn checkpoint(&mut self, limit: u64) -> Result<()> {
         debug_assert!(self.snapshot.is_none() && !self.writing);
-        while self.wal.older().is_some() || self.wal.length() > limit {
+        while self.wal.older().is_some() || self.wal.is_full(limit) {
             if !self.disk.try_lock(Lock::Checkpoint, LockKind::Exclusive)? {
                 // Another session is doing it.
                 return Ok(());
@@ -1373,13 +1525,59 @@ impl Pager {
     }
 
     /// Makes commits go to the other log, if nobody else has done that, and if
-    /// the current one is long enough.
+    /// the current one is long enough. Needs the locks for syncing and for commits.
     fn switch_logs(&mut self, limit: u64) -> Result<()> {
-        if self.wal.older().is_none() && self.wal.length() > limit {
-            let result = self.wal.switch(self.disk.as_mut());
-            result.map_err(|e| self.append_failed(e))?;
+        if self.wal.older().is_some() || !self.wal.is_full(limit) {
+            return Ok(());
         }
-        Ok(())
+        // The pages that the current log only has changes to. It can only be copied to the
+        // main file once the next log has them as a whole.
+        let pages = self.wal.to_carry();
+        let last = self.wal.last_commit();
+        let result = self.carry(&pages, last);
+        if result.is_err() {
+            self.wal.abandon_switch(self.disk.as_mut());
+            // The commit that they were kept for isn't there.
+            for no in pages {
+                self.clean.remove(&(no, last + 1));
+            }
+        }
+        result
+    }
+
+    /// Makes commits go to the other log, and starts it with `pages` as they were after
+    /// the commit `last`, which is the newest.
+    fn carry(&mut self, pages: &[PageNo], last: u64) -> Result<()> {
+        let begun = self.wal.begin_switch(self.disk.as_mut(), pages.len());
+        let mut switch = begun.map_err(|e| self.append_failed(e))?;
+        let mut carried = Vec::with_capacity(pages.len().min(CARRIED_AT_ONCE));
+        for pages in pages.chunks(CARRIED_AT_ONCE) {
+            for &no in pages {
+                carried.push((no, self.newest_sealed(no, last)?));
+            }
+            let pages: Vec<_> = carried.iter().map(|(no, page)| (*no, &**page)).collect();
+            let result = self.wal.carry(self.disk.as_mut(), &mut switch, &pages);
+            result.map_err(|e| self.append_failed(e))?;
+            for (no, page) in carried.drain(..) {
+                // It is the same as after the last commit, under the number of the next.
+                self.clean.remove(&(no, self.wal.version(no, last)));
+                self.clean.insert((no, last + 1), page);
+            }
+        }
+        let ended = self.wal.end_switch(self.disk.as_mut(), switch);
+        ended.map_err(|e| self.append_failed(e))
+    }
+
+    /// A page as it was after `commit`, with the checksum of what it has.
+    fn newest_sealed(&mut self, no: PageNo, commit: u64) -> Result<Arc<Page>> {
+        let version = self.wal.version(no, commit);
+        let Some(page) = self.clean.use_page(&(no, version)) else {
+            return self.read(no, commit);
+        };
+        // What was made of changes in memory has an old checksum.
+        let mut page = page.clone();
+        seal(no, Arc::make_mut(&mut page));
+        Ok(page)
     }
 
     /// Copies the pages in the older log to the main file, and returns the id
@@ -1399,7 +1597,10 @@ impl Pager {
         // Pages that follow each other are written at once, which takes less time.
         let mut bytes = Vec::new();
         let mut next = 0;
-        for (no, _) in self.wal.newest_in(older) {
+        if !self.wal.is_carried(older) {
+            return Err(damaged(self.disk.as_ref(), LOGS[older]));
+        }
+        for (no, _) in self.wal.copied(older) {
             if no == 0 {
                 continue;
             }
@@ -1409,9 +1610,18 @@ impl Pager {
                 bytes.clear();
             }
             // What this session has in memory of the log is what the log has.
-            let version = self.wal.version(no, last_commit);
-            match self.clean.use_page(&(no, version)) {
-                Some(page) => bytes.extend_from_slice(&page[..]),
+            let version = self.wal.find(no, last_commit);
+            let commit = version.map_or(0, |version| version.commit);
+            match self.clean.use_page(&(no, commit)) {
+                Some(page) => {
+                    bytes.extend_from_slice(&page[..]);
+                    if version.is_some_and(|version| version.is_changes()) {
+                        // What was made of changes in memory has an old checksum.
+                        let start = bytes.len() - PAGE_SIZE;
+                        let page = (&mut bytes[start..]).try_into();
+                        seal(no, page.expect("it is a page"));
+                    }
+                }
                 None => bytes.extend_from_slice(&self.read(no, last_commit)?[..]),
             }
             next = no + 1;
@@ -1642,7 +1852,6 @@ fn too_short() -> Error {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 
     use super::*;
@@ -1768,8 +1977,13 @@ mod tests {
             }
             pager.set_catalog_root(1);
             pager.commit().unwrap();
-            // What the pages have after each commit.
-            let history = Mutex::new(HashMap::from([(0, [0; PAGES as usize])]));
+            // What the pages have after each commit. The commits that start a log aren't
+            // here, because they change nothing.
+            let history = Mutex::new(BTreeMap::from([(0, [0; PAGES as usize])]));
+            let after = |commit: u64| {
+                let history = history.lock().unwrap();
+                *history.range(..=commit).next_back().unwrap().1
+            };
             interleave(&disk, seed, 4, |index, disk| {
                 let mut random = Random::new(seed * 4 + index as u64);
                 let mut pager = open(&disk);
@@ -1779,7 +1993,7 @@ mod tests {
                         let no = random.below(PAGES.into()) as u32 + 1;
                         pager.start_writing().unwrap();
                         let last = pager.wal.last_commit();
-                        let mut pages = history.lock().unwrap()[&last];
+                        let mut pages = after(last);
                         pages[no as usize - 1] = index as u8 * 100 + round + 1;
                         pager.page_mut(no).unwrap()[7] = pages[no as usize - 1];
                         // Others can see it before this returns.
@@ -1789,7 +2003,7 @@ mod tests {
                         pager.clean.clear();
                         pager.begin().unwrap();
                         let commit = pager.view;
-                        let expected = history.lock().unwrap()[&commit];
+                        let expected = after(commit);
                         for no in 1..=PAGES {
                             let found = pager.page(no).unwrap()[7];
                             assert_eq!(found, expected[no as usize - 1], "{seed}");

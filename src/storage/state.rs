@@ -36,7 +36,7 @@ pub const MAGIC: &[u8; 8] = b"TRADEWST";
 /// Has to change with anything that sessions have to agree on: the files in the
 /// lock folder, when which lock is taken, the formats of the logs and of the
 /// main file, and what a commit has to keep up to date.
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 /// The magic bytes, the version, and a checksum of both.
 const START: usize = MAGIC.len() + 8;

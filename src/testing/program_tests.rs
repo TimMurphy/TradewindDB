@@ -2317,7 +2317,7 @@ fn a_database_that_another_version_has_open_is_refused() {
     let mut state = vec![0; length];
     file.read(FileId::State, 0, &mut state).unwrap();
 
-    assert_eq!(state[..12], *b"TRADEWST\x01\0\0\0");
+    assert_eq!(state[..12], *b"TRADEWST\x02\0\0\0");
     let mut newer = state.clone();
     newer[8] += 1;
     for other in [newer, state[..8].to_vec()] {
